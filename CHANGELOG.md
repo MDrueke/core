@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.64] - 2026-12-12
+
 ### Added
 - **JMAP push over WebSocket** (RFC 8887). A JMAP account whose server offers WebSocket push gets mail changes over it, on the API server's own host and port and only over `wss`; the event stream, then polling, stay as fallbacks. Adds `tungstenite` (handshake only). Thanks, [Tsopic](https://github.com/Tsopic).
 
