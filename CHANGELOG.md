@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.71] - 2026-12-13
+
 ### Added
 - `listing::CountClock`, `listing::COUNT_EVERY` and `listing::counts_due`: when a connection last counted each label for the sidebar, in memory. `Provider::count_clock` gives a connection's (Gmail, IMAP and JMAP keep one; the default is `None`), and `Provider::counts` notes every label it answered for.
 
