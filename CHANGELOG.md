@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.68] - 2026-12-13
+
 ### Breaking
 - **`push::enable_gmail`, `push::enable_graph` and `push::renew_graph` take a `push::Folders`** (the inbox, or every folder), and `renew_graph` takes the kept `Registration` instead of a subscription id; `push::Registration` has two new fields, `folders` and `folders_subscription_id`. Crate only: the Swift and Kotlin API keep their signatures (see Added), and the Mac app does not use push.
 
