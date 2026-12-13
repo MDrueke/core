@@ -10,8 +10,8 @@ import Foundation
 import PackageDescription
 
 /// The release the package points at when there is no local build.
-let releaseURL = "https://github.com/nimbra-mail/core/releases/download/v0.1.65/NimbraFFI.xcframework.zip"
-let releaseChecksum = "5542b1e19fccc7e85cf1b2f5b4a46a78c4154ae1b14228c5550acd9d20e17824"
+let releaseURL = "https://github.com/nimbra-mail/core/releases/download/v0.1.66/NimbraFFI.xcframework.zip"
+let releaseChecksum = "9d314ddc03a8c80ed8a834304c874ff8610ce979418bd973fdc10a4ed5d1a859"
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let localBuild = FileManager.default.fileExists(atPath: "\(packageDir)/NimbraFFI.xcframework")

@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.66] - 2026-12-13
+
 ### Added
 - **Actions on many threads at once.** `Provider::change_many` and `Provider::relabel_many` take a selection and give one result for each thread, in order; in the Swift and Kotlin API, `Engine::apply_many` and `Engine::relabel_many`, with a `ThreadOutcome` (done, queued, or failed with a reason) for each, and threads that couldn't go out for the connection queued together (`outbox::queue_all`). Other servers still go one thread at a time behind the same call.
 - **`leaving::Step::run_all`** makes the steps of a selection together with `change_many`, each still after its thread's change before it (one that waits for a change that could not go out waits with it).
