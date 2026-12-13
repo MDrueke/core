@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.69] - 2026-12-13
+
 ### Added
 - `rich::Kind::Image` has `width` and `height`: the size the HTML gave a picture (its attributes, or its style in pixels), so a reader can draw a signature's icons as small as the mail meant. Blocks kept before have none (`serde(default)`).
 
