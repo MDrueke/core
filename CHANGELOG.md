@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.72] - 2026-12-13
+
 ### Breaking
 - **The window is the only limit on what is kept.** Messages no longer have a cap of 1 GB per account: `CONTENT_BUDGET` is gone, and inside "Keep mail on this Mac for" everything stays. `backfill::Progress::done` now also needs every thread's messages kept (`listed` is what `done` meant before), and `Progress` has three new fields. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
