@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::mapping::{self, Mailboxes};
+use super::scheduler::locked;
 use super::{Batch, Client, Email, back, emails_in, ids_in, refused_for};
 use crate::mail::{Changes, HistoryExpired};
 use crate::store::Store;
@@ -98,6 +100,30 @@ fn keep_newest<T>(map: &mut HashMap<String, (T, u64)>, keep: usize) {
     }
 }
 
+/// `Mailbox/get` of every mailbox, with what the sidebar shows of each.
+fn mailbox_query(account: &str) -> Value {
+    json!({
+        "accountId": account,
+        "ids": null,
+        "properties": ["id", "name", "parentId", "role", "sortOrder",
+            "totalThreads", "unreadThreads"],
+    })
+}
+
+/// `Email/get` of no message: only its `state`, the point in the change feed now.
+fn state_query(account: &str) -> Value {
+    json!({ "accountId": account, "ids": [], "properties": ["id"] })
+}
+
+/// The `state` of an `Email/get` answer.
+fn email_state(answer: &Value) -> Result<String> {
+    answer
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("The mail server did not say where its mail is at."))
+}
+
 impl Client {
     /// Takes up the index kept in the store, unless one is already in use.
     pub(super) fn take_up_index(&self, store: &Arc<Store>) {
@@ -127,26 +153,60 @@ impl Client {
 
     /// The mailboxes, as last fetched, or fetched now. Blocking (network, the first time).
     pub(super) fn mailboxes(&self) -> Result<Arc<Mailboxes>> {
-        if let Some(mailboxes) = self.mailboxes.lock().unwrap().clone() {
+        if let Some((_, mailboxes)) = self.mailboxes.lock().unwrap().clone() {
             return Ok(mailboxes);
         }
-        self.fresh_mailboxes()
+        self.load_mailboxes(0)
     }
 
-    /// The mailboxes, fetched now (with their counts). Blocking (network).
+    /// The mailboxes (with their counts) from a `Mailbox/get` that started after this was
+    /// called, so they show any change made before it: one another caller started meanwhile
+    /// is shared, one already out when this was called is not. Blocking (network, unless
+    /// such a fetch just ended).
     pub(super) fn fresh_mailboxes(&self) -> Result<Arc<Mailboxes>> {
-        let answer = self.call_one(
-            "Mailbox/get",
-            json!({
-                "accountId": self.account_id()?,
-                "ids": null,
-                "properties": ["id", "name", "parentId", "role", "sortOrder",
-                    "totalThreads", "unreadThreads"],
-            }),
-        )?;
+        // Any fetch that starts from now on takes at least this generation.
+        let wanted = self.mailbox_generation.load(Ordering::SeqCst) + 1;
+        self.load_mailboxes(wanted)
+    }
+
+    /// The mailboxes kept, if a fetch of generation `wanted` or later brought them (any
+    /// kept ones, for 0), or else fetched now. Fetches go one at a time, so callers waiting
+    /// here take what the one before them brought when it is recent enough. Blocking
+    /// (network, when they are fetched).
+    pub(super) fn load_mailboxes(&self, wanted: u64) -> Result<Arc<Mailboxes>> {
+        let _loading = locked(&self.loading_mailboxes);
+        if let Some((generation, current)) = self.mailboxes.lock().unwrap().clone()
+            && generation >= wanted
+        {
+            return Ok(current);
+        }
+        let generation = self.mailbox_fetch_started();
+        let answer = self.call_one("Mailbox/get", mailbox_query(&self.account_id()?))?;
         let mailboxes = Arc::new(Mailboxes::from_answer(&answer));
-        *self.mailboxes.lock().unwrap() = Some(mailboxes.clone());
+        self.keep_mailboxes(generation, &mailboxes);
         Ok(mailboxes)
+    }
+
+    /// A `Mailbox/get` starting now: its generation. Called holding `loading_mailboxes`.
+    pub(super) fn mailbox_fetch_started(&self) -> u64 {
+        self.mailbox_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Keeps the mailboxes a fetch of `generation` brought, unless they were forgotten
+    /// since it started: a change made meanwhile may not be in them.
+    pub(super) fn keep_mailboxes(&self, generation: u64, mailboxes: &Arc<Mailboxes>) {
+        let mut kept = self.mailboxes.lock().unwrap();
+        if self.mailbox_generation.load(Ordering::SeqCst) == generation {
+            *kept = Some((generation, mailboxes.clone()));
+        }
+    }
+
+    /// Drops the mailboxes kept (a mailbox was made, renamed or removed), and any a fetch
+    /// already out would keep: the next caller fetches them again.
+    pub(super) fn forget_mailboxes(&self) {
+        let mut kept = self.mailboxes.lock().unwrap();
+        self.mailbox_generation.fetch_add(1, Ordering::SeqCst);
+        *kept = None;
     }
 
     /// The sidebar counts of these labels (`Mailboxes::counts`). Blocking (network).
@@ -160,15 +220,34 @@ impl Client {
     /// The point in the change feed now: the server's state of its messages. Blocking
     /// (network: one `Email/get` of no message).
     pub(super) fn email_state(&self) -> Result<String> {
-        let answer = self.call_one(
-            "Email/get",
-            json!({ "accountId": self.account_id()?, "ids": [], "properties": ["id"] }),
-        )?;
-        answer
-            .get("state")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("The mail server did not say where its mail is at."))
+        email_state(&self.call_one("Email/get", state_query(&self.account_id()?))?)
+    }
+
+    /// The point in the change feed and the sidebar, in one request (`Email/get` of no
+    /// message and `Mailbox/get`), for a first listing (`Provider::listing_snapshot`). The
+    /// mailboxes are kept as `mailboxes` would fetch them. Blocking (network: one request).
+    pub(super) fn snapshot(&self) -> Result<crate::listing::Snapshot> {
+        let session = self.session()?;
+        let _loading = locked(&self.loading_mailboxes);
+        let generation = self.mailbox_fetch_started();
+        let mut batch = Batch::new();
+        let point = batch.add("Email/get", state_query(&session.account_id));
+        let boxes = batch.add("Mailbox/get", mailbox_query(&session.account_id));
+        let answers = self.call(&batch)?;
+        let history_id = email_state(answers.of(&point, "Email/get")?)?;
+        let answer = answers.of(&boxes, "Mailbox/get")?;
+        let mailboxes = Arc::new(Mailboxes::from_answer(answer));
+        let labels = mailboxes.labels();
+        let ids = crate::listing::count_ids(labels.iter().map(|label| label.id.as_str()));
+        let counts = mailboxes.counts(&ids);
+        *self.mailbox_state.lock().unwrap() = answer["state"].as_str().map(str::to_owned);
+        self.keep_mailboxes(generation, &mailboxes);
+        Ok(crate::listing::Snapshot {
+            email: self.email.clone(),
+            history_id,
+            labels,
+            counts,
+        })
     }
 
     /// What changed since `start` (`Provider::history`): every thread with a message
@@ -290,7 +369,7 @@ impl Client {
             }
         }
         if boxes_changed {
-            *self.mailboxes.lock().unwrap() = None;
+            self.forget_mailboxes();
         }
         // Once: new in the inbox too, it is the inbox's.
         let inbox = &changes.new_unread_inbox;

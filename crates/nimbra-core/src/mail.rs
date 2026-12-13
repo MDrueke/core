@@ -1965,6 +1965,13 @@ impl SearchCount {
 pub trait Provider: Send + Sync {
     /// The account's address, and the point in its change feed now.
     fn profile(&self) -> Result<(String, String)>;
+    /// The point in the change feed, the labels and their counts in one request, for a
+    /// first listing (`listing::first_page`, `mailstore::initial_page`). `None` (the
+    /// default) when the provider cannot batch them: callers then ask for each on its own.
+    /// Blocking (network).
+    fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
+        Ok(None)
+    }
     /// The account's own photo, where the provider has one.
     fn profile_photo(&self) -> Result<Photo> {
         Ok(Photo::NoPhoto)

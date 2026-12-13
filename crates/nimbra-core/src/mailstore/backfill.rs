@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::params;
@@ -125,7 +125,7 @@ fn step(client: &mail::Client, db: &MailStore, hold: Option<&Arc<AtomicBool>>) -
     if progress(db)?.done {
         return Ok(Step::Done);
     }
-    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH);
+    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH, None);
     let extended = match hold {
         Some(hold) => crate::quota::background_unless(hold, fill),
         None => crate::quota::background(fill),
@@ -185,6 +185,21 @@ impl Backfill {
     /// Starts filling the account's older mail, page by page at `pace`, back to the
     /// store's window.
     pub fn start(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, false)
+    }
+
+    /// For providers with their own request scheduler. After a successful page,
+    /// idle for its elapsed time, capped by the usual pause.
+    pub fn start_adaptive(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, true)
+    }
+
+    fn start_with(
+        client: Arc<mail::Client>,
+        db: Arc<MailStore>,
+        pace: Pace,
+        adaptive: bool,
+    ) -> Backfill {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 stop: false,
@@ -200,7 +215,7 @@ impl Backfill {
         let running = shared.clone();
         let started = std::thread::Builder::new()
             .name("nimbra-backfill".into())
-            .spawn(move || run(&*client, &db, pace, &running));
+            .spawn(move || run(&*client, &db, pace, &running, adaptive));
         if started.is_err() {
             locked(&shared.control).progress.running = false;
         }
@@ -244,7 +259,17 @@ impl Drop for Backfill {
     }
 }
 
-fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
+/// The pause after a page that came: adaptive, as long as the page took (at least 150 ms,
+/// at most `pace.pause`), so a fast server fills sooner and a slow one is given room.
+fn page_pause(pace: Pace, adaptive: bool, elapsed: Duration) -> Duration {
+    if adaptive {
+        elapsed.max(Duration::from_millis(150)).min(pace.pause)
+    } else {
+        pace.pause
+    }
+}
+
+fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adaptive: bool) {
     let mut wait = pace.pause;
     loop {
         {
@@ -257,6 +282,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 break;
             }
         }
+        let started = Instant::now();
         let step = step(client, db, Some(&shared.hold));
         let mut control = locked(&shared.control);
         if let Ok(now) = progress(db) {
@@ -276,7 +302,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
             }
             Ok(Step::More) => {
                 control.progress.error = None;
-                wait = pace.pause;
+                wait = page_pause(pace, adaptive, started.elapsed());
             }
             // Paused or stopped while it waited: asked again on resume, no error.
             Err(error) if error.is::<crate::quota::Held>() => {}
@@ -295,6 +321,9 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 }
                 // Slower after each failure, up to the longest wait.
                 wait = (wait.max(pace.pause) * 2).min(pace.longest_wait);
+                if adaptive && error.is::<mail::RateLimited>() {
+                    wait = wait.max(Duration::from_secs(5)).min(pace.longest_wait);
+                }
                 eprintln!(
                     "nimbra: older mail paused ({why}); trying again in {} s",
                     wait.as_secs()
@@ -314,13 +343,14 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
 }
 
 /// Why a step failed, in a few words (never what the server said about the mail), or
-/// `None` when it is only the server's rate limit.
+/// `None` when it is only the server's rate limit, or the account's other requests keeping
+/// its request slots taken (`jmap::Busy`).
 fn describe(error: &anyhow::Error) -> Option<String> {
     Some(if error.is::<mail::Offline>() {
         "offline".into()
     } else if error.is::<mail::SignedOut>() {
         "signed out".into()
-    } else if rate_limited(error) {
+    } else if rate_limited(error) || error.is::<crate::jmap::Busy>() {
         return None;
     } else {
         "the server did not answer".into()
@@ -340,8 +370,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adaptive_pause_tracks_successful_pages_within_bounds() {
+        let pace = Pace::default();
+        let ms = Duration::from_millis;
+        assert_eq!(page_pause(pace, true, ms(10)), ms(150));
+        assert_eq!(page_pause(pace, true, ms(420)), ms(420));
+        assert_eq!(page_pause(pace, true, ms(1500)), pace.pause);
+        assert_eq!(page_pause(pace, false, ms(10)), pace.pause);
+    }
+
+    #[test]
     fn a_rate_limit_is_no_error_to_show() {
         assert_eq!(describe(&mail::RateLimited.into()), None);
+        // Waiting on the account's own requests is no error to show either.
+        assert_eq!(describe(&crate::jmap::Busy.into()), None);
         let answered = mail::Answered {
             code: 429,
             text: String::new(),
