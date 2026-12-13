@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.70] - 2026-12-13
+
 ### Added
 - `Provider::listing_snapshot` and `listing::Snapshot`: the point in the change feed, the account's address, its labels and their counts in one request, for a provider that can batch them (JMAP does; the default is `None`, and `listing::first_page` then asks as before).
 - `mailstore::initial_page`: starts an empty store from a provider's `listing_snapshot` and the first page of a mailbox, so a cold inbox takes two requests. `None` for a store that already has a sync point or mailboxes, which go through `sync` so no change is skipped.
