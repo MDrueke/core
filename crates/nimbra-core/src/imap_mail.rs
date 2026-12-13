@@ -1955,7 +1955,14 @@ impl Client {
                 .filter(|f| Some(f.label().as_str()) == label_id)
                 .cloned()
                 .collect(),
-            View::Starred | View::AllMail | View::Search => capped(
+            // Every folder: the background fill keeps All Mail, so nothing is left out of
+            // the mail kept on the device, however many folders there are.
+            View::AllMail => folders
+                .iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                .cloned()
+                .collect(),
+            View::Starred | View::Search => capped(
                 &folders
                     .iter()
                     .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
@@ -8210,6 +8217,44 @@ mod live {
         c.rename_label(&moved.id, "Customers").unwrap();
         let listed = names(&c);
         assert!(listed.contains(&"Customers/Acme".to_string()), "{listed:?}");
+    }
+
+    /// The background fill keeps mail in every folder, past the first sixty-odd, with its
+    /// messages: it opens and is found by its words on the device.
+    #[test]
+    #[ignore]
+    fn live_the_fill_keeps_every_folders_mail_with_its_messages() {
+        use crate::mailstore::{MailStore, Step, backfill_step};
+        let user = format!("k{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        for n in 0..MAX_LABEL_FOLDERS + 10 {
+            c.create_label(&format!("F{n:03}")).unwrap();
+        }
+        let last = format!("F{:03}", MAX_LABEL_FOLDERS + 9);
+        put(
+            &c,
+            &last,
+            &mail("<far@x>", "Far away", "", "Tangerine."),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<near@x>", "Close by", "", "Hello."),
+            true,
+        );
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 20);
+        }
+        let found = db.search("Tangerine", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].loaded);
+        assert_eq!(db.counts().unwrap(), (2, 2));
+        std::fs::remove_file(db.path()).ok();
     }
 
     #[test]

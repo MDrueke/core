@@ -46,6 +46,9 @@ pub struct Fake {
     /// Changes to these threads fail as offline while the server answers the rest (a
     /// server that drops the connection on one request).
     pub unreachable_threads: Mutex<Vec<String>>,
+    /// These threads come with no messages, as an IMAP server answers a thread it no
+    /// longer has.
+    pub empty_threads: Mutex<Vec<String>>,
     /// Sending fails as offline while the server answers the rest (its SMTP server, say).
     pub sending_unreachable: AtomicBool,
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
@@ -73,6 +76,7 @@ impl Fake {
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
             unreachable_threads: Mutex::new(Vec::new()),
+            empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
@@ -260,6 +264,9 @@ impl Provider for Fake {
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;
+        if locked(&self.empty_threads).iter().any(|t| t == id) {
+            return Ok(Vec::new());
+        }
         let from = Person {
             name: summary.sender.clone(),
             address: format!("{id}@example.com"),

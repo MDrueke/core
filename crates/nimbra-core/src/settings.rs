@@ -115,10 +115,14 @@ pub struct Settings {
     /// languages never break an older one.
     #[serde(default)]
     pub language: Option<String>,
-    /// "Keep mail on this Mac for": how long each account's mail database keeps mail and
-    /// how far back the background fill goes (`MailStore::set_window` with it). One year
-    /// unless chosen (settings kept before it too).
+    /// "Keep mail on this Mac for": how long an account's mail database keeps mail and how
+    /// far back the background fill goes (`MailStore::set_window` with it), for every
+    /// account without one of its own in `keep_mail_for`. One year unless chosen (settings
+    /// kept before it too).
     pub keep_mail: crate::mailstore::Window,
+    /// "Keep mail on this Mac for", chosen for one account: by account id. Read and change
+    /// it through `keep_mail_of` and `set_keep_mail_of`.
+    pub keep_mail_for: std::collections::HashMap<String, crate::mailstore::Window>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -825,6 +829,7 @@ impl Default for Settings {
             interface_zoom: full_size(),
             language: None,
             keep_mail: crate::mailstore::Window::default(),
+            keep_mail_for: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
@@ -1198,6 +1203,19 @@ impl Settings {
         self.set_label_color(account, to, Some(&color))
     }
 
+    /// How long `account`'s mail is kept on the device: its own choice, else `keep_mail`.
+    pub fn keep_mail_of(&self, account: &str) -> crate::mailstore::Window {
+        self.keep_mail_for
+            .get(account)
+            .copied()
+            .unwrap_or(self.keep_mail)
+    }
+
+    /// Chooses how long `account`'s mail is kept. Returns whether it changed.
+    pub fn set_keep_mail_of(&mut self, account: &str, window: crate::mailstore::Window) -> bool {
+        self.keep_mail_for.insert(account.to_string(), window) != Some(window)
+    }
+
     /// Forgets the label colours of an account that was removed.
     pub fn forget_label_colors(&mut self, account: &str) {
         self.label_colors.remove(account);
@@ -1546,6 +1564,25 @@ mod tests {
         // Kept before label colours: none.
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.label_colors.is_empty());
+    }
+
+    #[test]
+    fn each_account_keeps_mail_for_its_own_window_or_the_shared_one() {
+        use crate::mailstore::Window;
+        let mut settings = Settings {
+            keep_mail: Window::TwoYears,
+            ..Default::default()
+        };
+        assert_eq!(settings.keep_mail_of("a"), Window::TwoYears);
+        assert!(settings.set_keep_mail_of("a", Window::Everything));
+        assert!(!settings.set_keep_mail_of("a", Window::Everything));
+        assert_eq!(settings.keep_mail_of("a"), Window::Everything);
+        assert_eq!(settings.keep_mail_of("b"), Window::TwoYears);
+        crate::accounts::remove(&mut settings, "a");
+        assert_eq!(settings.keep_mail_of("a"), Window::TwoYears);
+        // Kept before it: none of its own.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.keep_mail_for.is_empty());
     }
 
     #[test]
