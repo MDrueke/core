@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.74] - 2026-12-14
+
 ### Fixed
 - `composing::answer` gives a reply to a message with HTML an `Answered::quoted_html`: the message cleaned (`signature::clean_message`) in Gmail's reply block (`gmail_attr` attribution and `blockquote class="gmail_quote"`), so its links, emphasis and colours are kept, as a forward's already are. None when `quote_replies` is off; `quoted` keeps the text for the plain part. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
