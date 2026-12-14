@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.73] - 2026-12-14
+
 ### Breaking
 - **`MailStore::search` takes a parsed search.** It is `search(&Query, count, label)` now, `label` giving a label's id by its name for `in:`; `can_search(&Query)` says whether the kept mail can answer it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
