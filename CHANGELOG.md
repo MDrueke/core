@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.80] - 2026-12-15
+
 ### Added
 - `testing::keychain_in_memory` (with `test-support`): every keyring entry, the engine's and the app's, kept in memory for the rest of the test run, so an app's tests never read or write the system's keychain. It replaces the crate's own test helper.
 
