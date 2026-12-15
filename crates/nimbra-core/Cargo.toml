@@ -50,6 +50,21 @@ rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
 # The operating system's certificate check, for a certificate none of Mozilla's roots signed
 # (`tls::Trust`): roots that antivirus or a work network installed in the system.
 rustls-platform-verifier = "0.7"
+# S/MIME (`smime`): CMS, PKCS#12 and X.509. Linux links the system libcrypto SQLCipher
+# already uses; every other target builds OpenSSL from source (below).
+openssl = "0.10.82"
+
+# No system OpenSSL to link on Apple targets, Windows or Android: S/MIME's is built in. It
+# never reaches SQLCipher, which keeps CommonCrypto on Apple targets.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+openssl = { version = "0.10.82", features = ["vendored"] }
+
+# The certificate authorities S/MIME signatures are trusted through (`smime::trust`).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+schannel = "0.1.31"
 
 # Linux keeps sign-ins in the Secret Service (GNOME Keyring, KWallet) over D-Bus: zbus, in
 # Rust, so nothing links libdbus. Without these, keyring falls back to a store in memory and

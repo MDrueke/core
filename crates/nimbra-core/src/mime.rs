@@ -15,6 +15,7 @@ use crate::mail::{
     MAX_READ_HTML_BYTES, Message, Person, ReplyTo, clean_header, inline_image, is_address,
     is_message_id, paragraphs, prefix, safe_file_name, split_quote, unsubscribe_link,
 };
+use crate::smime;
 
 type Parsed<'a> = mail_parser::Message<'a>;
 
@@ -40,9 +41,16 @@ pub struct Headers {
 }
 
 /// One whole message. `message_key` is the backend's id for it, carried by its attachments.
-/// Its sender is vouched for only by results `receiver` added (`mail::Receiver`).
-pub fn message(raw: &[u8], message_key: &str, receiver: &mail::Receiver) -> Option<Message> {
-    let parsed = parse(raw)?;
+/// Its sender is vouched for only by results `receiver` added (`mail::Receiver`). An S/MIME
+/// message is read inside its signature and encryption, with `keys` (`smime::open`).
+pub fn message(
+    raw: &[u8],
+    message_key: &str,
+    receiver: &mail::Receiver,
+    keys: &smime::Keys,
+) -> Option<Message> {
+    let opened = smime::open(raw, keys);
+    let parsed = parse(&opened.raw)?;
     let from = from_of(&parsed);
     let to = people_of(parsed.all_to());
     let cc = people_of(parsed.all_cc());
@@ -74,7 +82,11 @@ pub fn message(raw: &[u8], message_key: &str, receiver: &mail::Receiver) -> Opti
         cc,
         bcc,
         reply_to: people_of(parsed.reply_to()).into_iter().next(),
-        attachments: attachments(&parsed, message_key),
+        // A message still encrypted has nothing to offer but the encryption itself.
+        attachments: match opened.security.encryption {
+            smime::Encryption::Locked => Vec::new(),
+            _ => attachments(&parsed, message_key),
+        },
         unsubscribe: parsed
             .header_raw("List-Unsubscribe")
             .and_then(unsubscribe_link),
@@ -91,26 +103,60 @@ pub fn message(raw: &[u8], message_key: &str, receiver: &mail::Receiver) -> Opti
         timestamp_ms: timestamp_ms(&parsed),
         blocks,
         html,
+        security: opened.security,
     })
 }
 
-/// The decoded bytes of one attachment, by the id `message` gave it.
-pub fn attachment(raw: &[u8], attachment_id: &str) -> Option<Vec<u8>> {
-    if attachment_id.is_empty()
-        || attachment_id.len() > 9
-        || !attachment_id.bytes().all(|b| b.is_ascii_digit())
-    {
+/// The decoded bytes of one attachment, by the id `message` gave it (read with the same
+/// `keys`).
+pub fn attachment(raw: &[u8], attachment_id: &str, keys: &smime::Keys) -> Option<Vec<u8>> {
+    if !is_part_index(attachment_id) {
         return None;
     }
     let index: usize = attachment_id.parse().ok()?;
-    let parsed = parse(raw)?;
+    let opened = smime::open(raw, keys);
+    let parsed = parse(&opened.raw)?;
     let part = parsed.parts.get(index)?;
     is_attachment(&parsed, part).then(|| part.contents().to_vec())
 }
 
-/// A saved draft, ready for editing.
-pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> Option<Draft> {
-    let parsed = parse(raw)?;
+/// Whether `id` is an attachment id `message` gives: a part's place.
+pub fn is_part_index(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 9 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a message of this content type is S/MIME as a whole: signed
+/// (`multipart/signed`) or signed or encrypted inside (`application/pkcs7-mime`).
+pub fn is_smime_type(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    [
+        "multipart/signed",
+        "application/pkcs7-mime",
+        "application/x-pkcs7-mime",
+    ]
+    .iter()
+    .any(|smime| kind.eq_ignore_ascii_case(smime))
+}
+
+/// A saved draft, ready for editing: an encrypted one decrypted with `keys`, and the
+/// protection it asks for read back (`smime::PROTECTION_HEADER`). `None` for one encrypted
+/// to a certificate this device does not have: opened empty, a save would replace it.
+pub fn draft(
+    raw: &[u8],
+    draft_id: &str,
+    message_key: &str,
+    thread_id: &str,
+    keys: &smime::Keys,
+) -> Option<Draft> {
+    let opened = smime::open(raw, keys);
+    if opened.security.encryption == smime::Encryption::Locked {
+        return None;
+    }
+    let parsed = parse(&opened.raw)?;
+    let protection = parsed
+        .header_raw(smime::PROTECTION_HEADER)
+        .map(smime::protection_of)
+        .unwrap_or_default();
     let (body, quoted) = split_quote(&body_text(&parsed));
     let in_reply_to = ids(parsed.header("In-Reply-To")).into_iter().next();
     let from = Some(from_of(&parsed)).filter(|from| is_address(&from.address));
@@ -131,6 +177,7 @@ pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> 
             references: answered_references(ids(parsed.header("References")), &message_id),
             message_id,
         }),
+        protection,
     })
 }
 
@@ -650,7 +697,7 @@ fn body_blocks(parsed: &Parsed) -> Vec<crate::rich::Block> {
     crate::rich::from_text(paragraphs(&body_text(parsed)))
 }
 
-fn blocks_text(blocks: &[crate::rich::Block]) -> String {
+pub(crate) fn blocks_text(blocks: &[crate::rich::Block]) -> String {
     blocks
         .iter()
         .map(|block| block.text.as_str())
@@ -815,12 +862,13 @@ mod tests {
     fn a_message_is_as_authentic_as_its_topmost_results_say() {
         let raw = b"Authentication-Results: mx.example.net; dmarc=fail header.from=bank.com\r\nAuthentication-Results: evil.example; dmarc=pass header.from=bank.com\r\nFrom: Bank <hi@bank.com>\r\nSubject: Hi\r\n\r\nBody\r\n";
         let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
-        let forged = message(raw, "k", &receiver).unwrap();
+        let forged = message(raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
         assert_eq!(forged.authenticity, crate::mail::Authenticity::Fail);
         let plain = message(
             b"From: Ana <ana@example.com>\r\nSubject: Hi\r\n\r\nBody\r\n",
             "k",
             &receiver,
+            &crate::smime::Keys::none(),
         )
         .unwrap();
         assert_eq!(plain.authenticity, crate::mail::Authenticity::Unknown);
@@ -831,7 +879,7 @@ mod tests {
         // The user's server added none: the topmost is the sender's own.
         let raw = b"Authentication-Results: mx.google.com; dmarc=pass header.from=paypal.com\r\nFrom: PayPal <service@paypal.com>\r\nSubject: Hi\r\n\r\nBody\r\n";
         let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
-        let message = message(raw, "k", &receiver).unwrap();
+        let message = message(raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
         assert_eq!(message.authenticity, crate::mail::Authenticity::Unknown);
     }
 
@@ -858,7 +906,13 @@ mod tests {
              On Mon, Nov 13 Luan wrote:\n\
              > earlier\n",
         );
-        let m = message(&raw, "42", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "42",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(m.from.name, "Ana Lima");
         assert_eq!(
             (m.address.as_str(), m.sender.as_str()),
@@ -907,7 +961,13 @@ mod tests {
              PHA+PGI+Qm9sZDwvYj4gdmVyc2lvbjwvcD4=\n\
              --b1--\n",
         );
-        let m = message(&raw, "7", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "7",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(m.sender, "ana@example.com");
         assert_eq!(m.snippet, "Plain version");
         assert_eq!(m.html.as_deref(), Some("<p><b>Bold</b> version</p>"));
@@ -946,24 +1006,37 @@ mod tests {
     #[test]
     fn mixed_message_lists_real_attachments_and_inlines_images() {
         let raw = crlf(MIXED);
-        let m = message(&raw, "uid-9", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "uid-9",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(m.attachments.len(), 1);
         let a = &m.attachments[0];
         assert_eq!(a.message_id, "uid-9");
         assert_eq!(a.name, "_.._Plan Q4.pdf");
         assert_eq!((a.mime.as_str(), a.size), ("application/pdf", 14));
         assert_eq!(
-            attachment(&raw, &a.attachment_id).as_deref(),
+            attachment(&raw, &a.attachment_id, &crate::smime::Keys::none()).as_deref(),
             Some(&b"%PDF-1.4\nhello"[..])
         );
         // The inline image is not an attachment, and is drawn from the message itself.
         let html = m.html.unwrap();
         assert!(html.contains("data:image/png;base64,iVBORw0K") && !html.contains("cid:"));
         let logo = m.attachments[0].attachment_id.parse::<usize>().unwrap() - 1;
-        assert_eq!(attachment(&raw, &logo.to_string()), None);
+        assert_eq!(
+            attachment(&raw, &logo.to_string(), &crate::smime::Keys::none()),
+            None
+        );
         // Ids that are not a plain index of an attachment part get nothing.
         for id in ["", "0", "1", "-2", "+2", " 2", "99", "99999999999999", "2a"] {
-            assert_eq!(attachment(&raw, id), None, "{id:?}");
+            assert_eq!(
+                attachment(&raw, id, &crate::smime::Keys::none()),
+                None,
+                "{id:?}"
+            );
         }
     }
 
@@ -1021,7 +1094,13 @@ mod tests {
     #[test]
     fn images_the_html_shows_are_not_files_whatever_their_disposition() {
         let raw = crlf(OUTLOOK);
-        let m = message(&raw, "uid-4", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "uid-4",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         // The two the HTML shows (one with no disposition, one called an attachment) are
         // in the body; the one it never shows and the PDF are files.
         let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
@@ -1050,10 +1129,15 @@ mod tests {
              --rel--\n",
             "<img src=\"cid:a\">".repeat(200)
         ));
-        let html = message(&raw, "uid-1", &crate::mail::Receiver::Nobody)
-            .unwrap()
-            .html
-            .unwrap();
+        let html = message(
+            &raw,
+            "uid-1",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap()
+        .html
+        .unwrap();
         assert!(
             html.len() <= MAX_HTML_BYTES + INLINE_IMAGE_BUDGET,
             "{} bytes",
@@ -1071,7 +1155,13 @@ mod tests {
              \n\
              <table>{body}</table><p>end</p>\n"
         ));
-        let m = message(&raw, "uid-1", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "uid-1",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert!(m.html.unwrap().contains("<p>end</p>"));
         assert!(!m.blocks.is_empty(), "the start is still read natively");
     }
@@ -1102,10 +1192,15 @@ mod tests {
              cG5n\n\
              --rel--\n"
         ));
-        let html = message(&raw, "uid-1", &crate::mail::Receiver::Nobody)
-            .unwrap()
-            .html
-            .unwrap();
+        let html = message(
+            &raw,
+            "uid-1",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap()
+        .html
+        .unwrap();
         assert!(html.contains("cid:large"));
         assert!(html.contains("data:image/png;base64,cG5n"));
     }
@@ -1119,7 +1214,13 @@ mod tests {
              \n\
              x\n",
         );
-        let m = message(&raw, "1", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "1",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(m.sender, "Mira Kovač");
         assert_eq!(m.to[0].name, "José Pérez");
         assert_eq!(headers(&raw).unwrap().subject, "Café ☕");
@@ -1140,7 +1241,7 @@ mod tests {
              On Tue, Nov 18 Jane wrote:\n\
              > the plan\n",
         );
-        let d = draft(&raw, "d1", "uid-3", "t9").unwrap();
+        let d = draft(&raw, "d1", "uid-3", "t9", &crate::smime::Keys::none()).unwrap();
         assert_eq!(d.id, "d1");
         assert_eq!(d.to, "jane@example.com, Bo <bo@example.com>");
         assert_eq!((d.cc.as_str(), d.bcc.as_str()), ("", "secret@example.com"));
@@ -1159,7 +1260,7 @@ mod tests {
         assert_eq!(d.from.unwrap().address, "me@example.com");
 
         let bad = crlf("To: a@example.com\nIn-Reply-To: not an id\n\nhi\n");
-        let bad = draft(&bad, "d2", "k", "t").unwrap();
+        let bad = draft(&bad, "d2", "k", "t", &crate::smime::Keys::none()).unwrap();
         assert!(bad.reply.is_none() && bad.from.is_none());
     }
 
@@ -1180,7 +1281,13 @@ mod tests {
         );
         let expected = ["luan@example.com", "Hello@Work.example"];
         assert_eq!(headers(&raw).unwrap().delivered_to, expected);
-        let m = message(&raw, "k", &crate::mail::Receiver::Nobody).unwrap();
+        let m = message(
+            &raw,
+            "k",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(m.delivered_to, expected);
         // Postfix's X-Original-To where there is no Delivered-To; none at all is empty.
         let postfix = crlf("X-Original-To: hello@work.example\nFrom: a@b.co\nTo: c@d.co\n\nhi\n");
@@ -1386,21 +1493,33 @@ mod tests {
             b"From: =?UTF-8?B?////?= <\x00@\xff>\r\nDate: 99 Foo 99999 99:99:99\r\n\r\n\xff\xfe",
         ];
         for raw in samples {
-            if let Some(m) = message(raw, "k", &crate::mail::Receiver::Nobody) {
+            if let Some(m) = message(
+                raw,
+                "k",
+                &crate::mail::Receiver::Nobody,
+                &crate::smime::Keys::none(),
+            ) {
                 assert!(m.snippet.chars().count() <= SNIPPET_CHARS);
                 assert!(m.timestamp_ms >= 0);
             }
-            let _ = draft(raw, "d", "k", "t");
+            let _ = draft(raw, "d", "k", "t", &crate::smime::Keys::none());
             let _ = headers(raw);
             for id in ["0", "1", "2", "3"] {
-                let _ = attachment(raw, id);
+                let _ = attachment(raw, id, &crate::smime::Keys::none());
             }
             assert!(snippet(raw).chars().count() <= SNIPPET_CHARS);
         }
         assert!(
-            message(b"", "k", &crate::mail::Receiver::Nobody).is_none() && headers(b"").is_none()
+            message(
+                b"",
+                "k",
+                &crate::mail::Receiver::Nobody,
+                &crate::smime::Keys::none()
+            )
+            .is_none()
+                && headers(b"").is_none()
         );
         assert_eq!(snippet(b""), "");
-        assert!(attachment(b"", "0").is_none());
+        assert!(attachment(b"", "0", &crate::smime::Keys::none()).is_none());
     }
 }

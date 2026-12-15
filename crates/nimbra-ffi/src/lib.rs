@@ -59,7 +59,13 @@ pub fn core_version() -> String {
 /// Memory only.
 #[uniffi::export]
 pub fn parse_message(raw: Vec<u8>) -> Option<MailMessage> {
-    mime::message(&raw, "local", &mail::Receiver::Nobody).map(|message| MailMessage::from(&message))
+    mime::message(
+        &raw,
+        "local",
+        &mail::Receiver::Nobody,
+        &nimbra_core::smime::Keys::none(),
+    )
+    .map(|message| MailMessage::from(&message))
 }
 
 /// The servers of a well-known provider for this address, without the network. `None`

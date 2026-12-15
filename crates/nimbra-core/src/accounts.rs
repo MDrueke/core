@@ -137,7 +137,7 @@ pub fn gmail_connection(
     account: &AccountRef,
 ) -> Arc<mail::Client> {
     contacts::wrap(
-        gmail::Client::new(config, token, account.id.clone()),
+        gmail::Client::new(config, token, account.id.clone()).with_address(&account.email),
         &account.email,
     )
 }
@@ -154,15 +154,16 @@ pub fn sign_out(id: &str) {
     forget_secrets_and_mail(id);
 }
 
-/// Deletes what the device keeps of an account: its sign-ins, password, API token and push
-/// key in the Keychain and its encrypted store. Nothing at the provider changes (`sign_out` ends the
-/// sign-in there first). Blocking (Keychain, disk).
+/// Deletes what the device keeps of an account: its sign-ins, password, API token, push
+/// key and S/MIME certificate in the Keychain, and its encrypted store. Nothing at the
+/// provider changes (`sign_out` ends the sign-in there first). Blocking (Keychain, disk).
 pub fn forget_secrets_and_mail(id: &str) {
     gmail::forget_refresh_token(id);
     servers::forget_password(id);
     microsoft::forget_refresh_token(id);
     jmap::forget_token(id);
     crate::push::forget_secrets(id);
+    crate::smime::remove(id);
     store::wipe(id);
 }
 
@@ -384,12 +385,14 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 }
 
 /// Takes an account out of the settings: its entry, its signatures, its label colours, its
-/// own "Keep mail on this Mac for", and its place as the default account.
+/// own "Keep mail on this Mac for", its S/MIME defaults, and its place as the default
+/// account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
     settings.keep_mail_for.remove(id);
+    settings.smime.remove(id);
     if settings.default_account.as_deref() == Some(id) {
         settings.default_account = None;
     }

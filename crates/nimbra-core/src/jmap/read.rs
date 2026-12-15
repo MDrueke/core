@@ -141,6 +141,7 @@ impl Client {
         };
         let mailboxes = self.mailboxes()?;
         let receiver = self.receiver();
+        let keys = self.keys();
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
@@ -171,7 +172,7 @@ impl Client {
                     return Ok(Some(message));
                 }
                 let raw = self.raw_of(email)?;
-                Ok(crate::mime::message(&raw, &email.id, &receiver))
+                Ok(crate::mime::message(&raw, &email.id, &receiver, &keys))
             },
             |copies, message| {
                 let email = copies[0];
@@ -216,7 +217,7 @@ impl Client {
             return Err(DraftGone.into());
         }
         let raw = self.raw_of(&email)?;
-        crate::mime::draft(&raw, id, id, &email.thread_id)
+        crate::mime::draft(&raw, id, id, &email.thread_id, &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
     }
 
@@ -238,7 +239,7 @@ impl Client {
             .max_by_key(|e| e.received_ms)
             .ok_or(DraftGone)?;
         let raw = self.raw_of(&email)?;
-        crate::mime::draft(&raw, &email.id, &email.id, thread_id)
+        crate::mime::draft(&raw, &email.id, &email.id, thread_id, &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
     }
 }

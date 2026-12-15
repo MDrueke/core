@@ -1315,6 +1315,40 @@ fn a_saved_draft_is_sent_as_saved_without_its_bcc() {
 }
 
 #[test]
+fn a_saved_draft_asking_for_smime_is_sealed_for_its_recipients_when_sent() {
+    use crate::smime::{Encryption, Protection, Verdict};
+    crate::smime::tests::imported("a1", super::fake::ME);
+    let ana = crate::smime::tests::correspondent("ana-sealed@x.test");
+    let fake = Fake::start();
+    let client = fake.client();
+    let mut message = outgoing("ana-sealed@x.test", "Sealed");
+    message.protection = Protection {
+        sign: true,
+        encrypt: true,
+    };
+    let saved = client.save_draft(None, &message).unwrap();
+    let read =
+        |raw: &[u8]| crate::mime::message(raw, "k", &crate::mail::Receiver::Nobody, &ana).unwrap();
+    // Saved for its writer alone: Ana cannot open the draft.
+    let draft = fake.model().emails[&saved.id].raw.clone();
+    assert!(String::from_utf8_lossy(&draft).contains("X-Nimbra-Protection: sign, encrypt"));
+    assert_eq!(read(&draft).security.encryption, Encryption::Locked);
+
+    client.send_saved_draft(&saved.id).unwrap();
+    let model = fake.model();
+    let sent = &model.emails[model.submissions[0]["emailId"].as_str().unwrap()];
+    assert!(!String::from_utf8_lossy(&sent.raw).contains("X-Nimbra-Protection"));
+    let opened = read(&sent.raw);
+    assert_eq!(opened.security.encryption, Encryption::Decrypted);
+    assert_eq!(
+        opened.security.signature.map(|signature| signature.verdict),
+        Some(Verdict::Trusted)
+    );
+    assert!(opened.snippet.contains("Hello there"));
+    assert!(!model.emails.contains_key(&saved.id), "the draft went");
+}
+
+#[test]
 fn drafts_deleted_here_reach_the_feed_with_their_threads() {
     use crate::mailstore::{self, MailStore};
     let fake = Fake::start();

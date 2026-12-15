@@ -132,6 +132,10 @@ pub struct Header {
     /// In Trash or Spam (`mail::Message::bin`). `None` for a message kept before it was read.
     #[serde(default)]
     pub bin: Option<mail::Bin>,
+    /// Its S/MIME signature and encryption (`mail::Message::security`). Not written for
+    /// mail without any.
+    #[serde(default, skip_serializing_if = "crate::smime::Security::is_none")]
+    pub security: crate::smime::Security,
 }
 
 impl Header {
@@ -152,6 +156,7 @@ impl Header {
             own_copy: message.own_copy,
             delivered_to: message.delivered_to.clone(),
             bin: message.bin,
+            security: message.security.clone(),
         }
     }
 
@@ -1699,6 +1704,7 @@ mod tests {
             unread: sender == "Ben",
             bin: None,
             delivered_to: Vec::new(),
+            security: Default::default(),
         };
         let mut row = Row::default();
         row.fill(vec![
@@ -1747,6 +1753,7 @@ mod tests {
             unread: false,
             bin,
             delivered_to: Vec::new(),
+            security: Default::default(),
         }
     }
 

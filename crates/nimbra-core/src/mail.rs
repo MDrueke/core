@@ -525,6 +525,34 @@ pub struct Draft {
     /// The draft's HTML, when it was written with formatting.
     pub html: Option<String>,
     pub reply: Option<ReplyTo>,
+    /// The S/MIME protection it was saved asking for.
+    pub protection: crate::smime::Protection,
+}
+
+impl From<&Draft> for Outgoing {
+    /// The draft as it is sent: what was written with what it quotes below, the files kept
+    /// on it, and the protection it asks for.
+    fn from(draft: &Draft) -> Self {
+        let mut body = draft.body.clone();
+        if let Some(quoted) = &draft.quoted {
+            body.push_str("\n\n");
+            body.push_str(quoted);
+        }
+        Outgoing {
+            to: draft.to.clone(),
+            cc: draft.cc.clone(),
+            bcc: draft.bcc.clone(),
+            subject: draft.subject.clone(),
+            body,
+            html: draft.html.clone(),
+            files: Vec::new(),
+            kept: draft.attachments.clone(),
+            reply: draft.reply.clone(),
+            from: draft.from.clone(),
+            reply_to: None,
+            protection: draft.protection,
+        }
+    }
 }
 
 /// Splits a draft's text into what the user wrote and the quoted earlier message.
@@ -591,6 +619,9 @@ pub struct Outgoing {
     /// Reply-To.
     #[serde(default)]
     pub reply_to: Option<Person>,
+    /// Signed and/or encrypted with S/MIME (`smime::seal`).
+    #[serde(default)]
+    pub protection: crate::smime::Protection,
 }
 
 /// A file to attach, read into memory.
@@ -888,13 +919,30 @@ impl Outgoing {
     /// Builds the RFC 5322 message, with `extra` files (the kept ones, downloaded), as
     /// Gmail takes it: From only when `from` is set (Gmail fills in the account's own, and
     /// takes an alias it has verified), and no Date. A draft may still have no (or
-    /// unfinished) recipients; a message being sent may not.
-    pub(crate) fn to_rfc822(&self, draft: bool, extra: &[OutgoingFile]) -> Result<Vec<u8>> {
-        self.build(self.from.as_ref(), draft, extra)
+    /// unfinished) recipients; a message being sent may not. Signed and encrypted with
+    /// `keys` as `protection` asks.
+    pub(crate) fn to_rfc822(
+        &self,
+        draft: bool,
+        extra: &[OutgoingFile],
+        keys: &crate::smime::Keys,
+    ) -> Result<Vec<u8>> {
+        let sender = self
+            .from
+            .as_ref()
+            .map_or(keys.address(), |from| from.address.as_str());
+        self.build(self.from.as_ref(), sender, draft, extra, keys)
     }
 
-    /// The message, with a From header for `from` when given.
-    fn build(&self, from: Option<&Person>, draft: bool, extra: &[OutgoingFile]) -> Result<Vec<u8>> {
+    /// The message, with a From header for `from` when given; sealed as from `sender`.
+    fn build(
+        &self,
+        from: Option<&Person>,
+        sender: &str,
+        draft: bool,
+        extra: &[OutgoingFile],
+        keys: &crate::smime::Keys,
+    ) -> Result<Vec<u8>> {
         use base64::engine::general_purpose::STANDARD;
         let (to, cc, bcc) = match self.recipients() {
             Ok(lists) => lists,
@@ -950,7 +998,16 @@ impl Outgoing {
                 reply.references_header().join("\r\n ")
             ));
         }
+        if draft && self.protection.any() {
+            message.push_str(&format!(
+                "{}: {}\r\n",
+                crate::smime::PROTECTION_HEADER,
+                self.protection.header_value()
+            ));
+        }
         message.push_str("MIME-Version: 1.0\r\n");
+        // The body, with its own Content-* headers: what S/MIME signs and encrypts.
+        let mut entity = String::new();
         let text = self.body.replace("\r\n", "\n").replace('\n', "\r\n");
         let body_part = |message: &mut String| -> Result<()> {
             match &html {
@@ -1001,14 +1058,14 @@ impl Outgoing {
             Ok(())
         };
         if files.is_empty() {
-            body_part(&mut message)?;
+            body_part(&mut entity)?;
         } else {
             let boundary = format!("mixed-{}", random_hex(12)?);
-            message.push_str(&format!(
+            entity.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
             ));
-            message.push_str(&format!("--{boundary}\r\n"));
-            body_part(&mut message)?;
+            entity.push_str(&format!("--{boundary}\r\n"));
+            body_part(&mut entity)?;
             for file in files {
                 let name = safe_file_name(&file.name);
                 // A content type that came from outside is only kept if it looks like one.
@@ -1033,25 +1090,36 @@ impl Outgoing {
                     _ => mime,
                 };
                 let encoded = encode_filename(&name);
-                message.push_str(&format!("--{boundary}\r\n"));
-                message.push_str(&format!("Content-Type: {mime}; name*=UTF-8''{encoded}\r\n"));
-                message.push_str(&format!(
+                entity.push_str(&format!("--{boundary}\r\n"));
+                entity.push_str(&format!("Content-Type: {mime}; name*=UTF-8''{encoded}\r\n"));
+                entity.push_str(&format!(
                     "Content-Disposition: attachment; filename*=UTF-8''{encoded}\r\n"
                 ));
                 match whole {
                     Some((encoding, text)) => {
-                        message.push_str(&format!("Content-Transfer-Encoding: {encoding}\r\n\r\n"));
-                        message.push_str(&text);
+                        entity.push_str(&format!("Content-Transfer-Encoding: {encoding}\r\n\r\n"));
+                        entity.push_str(&text);
                     }
                     None => {
-                        message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                        push_base64(&mut message, &file.bytes);
+                        entity.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                        push_base64(&mut entity, &file.bytes);
                     }
                 }
             }
-            message.push_str(&format!("--{boundary}--\r\n"));
+            entity.push_str(&format!("--{boundary}--\r\n"));
         }
-        Ok(message.into_bytes())
+        let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
+        let entity = crate::smime::seal(
+            entity.into_bytes(),
+            self.protection,
+            keys,
+            sender,
+            &recipients,
+            draft,
+        )?;
+        let mut message = message.into_bytes();
+        message.extend_from_slice(&entity);
+        Ok(message)
     }
 }
 
@@ -1066,12 +1134,14 @@ impl Outgoing {
         message_id: &str,
         draft: bool,
         extra: &[OutgoingFile],
+        keys: &crate::smime::Keys,
     ) -> Result<Vec<u8>> {
         if !is_message_id(message_id) {
             bail!("unexpected sender or message id");
         }
+        let sender = from.address.clone();
         let from = from_header(from)?;
-        let body = self.build(None, draft, extra)?;
+        let body = self.build(None, &sender, draft, extra, keys)?;
         let mut message = format!(
             "From: {from}\r\nDate: {}\r\nMessage-ID: {message_id}\r\n",
             chrono::Local::now().to_rfc2822()
@@ -1735,6 +1805,8 @@ pub struct Message {
     /// listed elsewhere sets these aside, as Gmail does, and one listed in Trash or Spam shows
     /// only those (`listing::Row::fill`).
     pub bin: Option<Bin>,
+    /// Its S/MIME signature and encryption, as checked when it was read.
+    pub security: crate::smime::Security,
 }
 
 /// The most an empty of Trash or Spam deletes at once (`Provider::empty_bin`): what is past
@@ -2532,7 +2604,9 @@ mod tests {
             )),
             ..Outgoing::default()
         };
-        let raw = mail.to_rfc822(false, &[]).unwrap();
+        let raw = mail
+            .to_rfc822(false, &[], &crate::smime::Keys::none())
+            .unwrap();
         let text = String::from_utf8(raw.clone()).unwrap();
         assert!(text.contains("Content-Type: multipart/related; boundary=\"rel-"));
         // One part per picture (the same one twice is one part), each with its Content-ID.
@@ -2550,7 +2624,7 @@ mod tests {
         assert_eq!(pictures[0].bytes, [137u8, 80, 78, 71, 1, 2, 3]);
         // Read back (a draft or the sent copy), the pictures show again.
         let receiver = Receiver::Imap("imap.example.net".into());
-        let read = crate::mime::message(&raw, "k", &receiver).unwrap();
+        let read = crate::mime::message(&raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
         let shown = read.html.unwrap();
         assert!(
             shown.contains(&format!("data:image/png;base64,{png}")),
@@ -2563,7 +2637,12 @@ mod tests {
             html: Some("<b>x</b>".into()),
             ..mail.clone()
         };
-        let text = String::from_utf8(plain.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            plain
+                .to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!text.contains("multipart/related"));
     }
 
@@ -2599,7 +2678,9 @@ mod tests {
             mime: original.mime,
             bytes: inner.to_vec(),
         };
-        let raw = mail.to_rfc822(false, &[file]).unwrap();
+        let raw = mail
+            .to_rfc822(false, &[file], &crate::smime::Keys::none())
+            .unwrap();
         (String::from_utf8_lossy(&raw).into_owned(), raw)
     }
 
@@ -2617,14 +2698,17 @@ mod tests {
         let crlf = inner.replace('\n', "\r\n");
         assert!(text.contains(&crlf));
         let receiver = Receiver::Imap("imap.example.net".into());
-        let read = crate::mime::message(&raw, "k", &receiver).unwrap();
+        let read = crate::mime::message(&raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
         assert_eq!(read.key, "k");
         assert_eq!(read.attachments.len(), 1, "{text}");
         let attached = &read.attachments[0];
         assert_eq!(attached.name, "Inner.eml");
         assert_eq!(attached.mime, "message/rfc822");
-        let bytes = crate::mime::attachment(&raw, &attached.attachment_id).unwrap();
-        let again = crate::mime::message(&bytes, "i", &receiver).unwrap();
+        let bytes =
+            crate::mime::attachment(&raw, &attached.attachment_id, &crate::smime::Keys::none())
+                .unwrap();
+        let again =
+            crate::mime::message(&bytes, "i", &receiver, &crate::smime::Keys::none()).unwrap();
         assert_eq!(again.message_id, "<inner@example.com>");
         assert_eq!(again.from.address, "ana@example.com");
         assert_eq!(again.snippet, "Hello there.");
@@ -2637,9 +2721,17 @@ mod tests {
         assert!(text.contains("Content-Type: message/rfc822;"));
         assert!(text.contains("Content-Transfer-Encoding: 8bit\r\n\r\n"));
         assert!(text.contains(inner));
-        let read = crate::mime::message(&raw, "k", &Receiver::Gmail).unwrap();
-        let bytes = crate::mime::attachment(&raw, &read.attachments[0].attachment_id).unwrap();
-        let again = crate::mime::message(&bytes, "i", &Receiver::Gmail).unwrap();
+        let read =
+            crate::mime::message(&raw, "k", &Receiver::Gmail, &crate::smime::Keys::none()).unwrap();
+        let bytes = crate::mime::attachment(
+            &raw,
+            &read.attachments[0].attachment_id,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
+        let again =
+            crate::mime::message(&bytes, "i", &Receiver::Gmail, &crate::smime::Keys::none())
+                .unwrap();
         assert_eq!(again.snippet, "Grüße aus Wien");
     }
 
@@ -2661,9 +2753,16 @@ mod tests {
             ));
             // The whole message is 7-bit, and the file reads back byte for byte.
             assert!(raw.is_ascii());
-            let read = crate::mime::message(&raw, "k", &Receiver::Gmail).unwrap();
+            let read =
+                crate::mime::message(&raw, "k", &Receiver::Gmail, &crate::smime::Keys::none())
+                    .unwrap();
             assert_eq!(
-                crate::mime::attachment(&raw, &read.attachments[0].attachment_id).unwrap(),
+                crate::mime::attachment(
+                    &raw,
+                    &read.attachments[0].attachment_id,
+                    &crate::smime::Keys::none()
+                )
+                .unwrap(),
                 inner
             );
         }
@@ -3193,13 +3292,21 @@ mod tests {
             name: String::new(),
             address: "me@example.org".into(),
         };
-        let sent = String::from_utf8(mail.to_rfc822_from(&me, &id, false, &[]).unwrap()).unwrap();
+        let sent = String::from_utf8(
+            mail.to_rfc822_from(&me, &id, false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(sent.starts_with("From: me@example.org\r\nDate: "));
         assert!(sent.contains(&format!("Message-ID: {id}\r\n")));
         assert!(id.ends_with("@example.org>"));
         assert!(sent.contains("To: ana@example.com\r\n"));
         assert!(!sent.contains("hidden@example.com"));
-        let draft = String::from_utf8(mail.to_rfc822_from(&me, &id, true, &[]).unwrap()).unwrap();
+        let draft = String::from_utf8(
+            mail.to_rfc822_from(&me, &id, true, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(draft.contains("Bcc: hidden@example.com\r\n"));
     }
 
@@ -3264,27 +3371,42 @@ mod tests {
             ..Default::default()
         };
         // Gmail's: From is written only when set.
-        let gmail = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let gmail = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(gmail.starts_with("From: \"Luan (Work)\" <luan@work.example>\r\nTo: "));
         let plain = Outgoing {
             from: None,
             ..mail.clone()
         };
-        let gmail = String::from_utf8(plain.to_rfc822(false, &[]).unwrap()).unwrap();
+        let gmail = String::from_utf8(
+            plain
+                .to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!gmail.contains("From:"));
         // SMTP's: one From, the alias's, and a Message-ID at its domain.
         let alias = mail.from.clone().unwrap();
         let id = new_message_id(&alias.address).unwrap();
         assert!(id.ends_with("@work.example>"));
-        let sent =
-            String::from_utf8(mail.to_rfc822_from(&alias, &id, false, &[]).unwrap()).unwrap();
+        let sent = String::from_utf8(
+            mail.to_rfc822_from(&alias, &id, false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(sent.starts_with("From: \"Luan (Work)\" <luan@work.example>\r\nDate: "));
         assert_eq!(sent.matches("From:").count(), 1);
         let bad = Outgoing {
             from: Some(person("", "nobody")),
             ..mail
         };
-        assert!(bad.to_rfc822(false, &[]).is_err());
+        assert!(
+            bad.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .is_err()
+        );
     }
 
     #[test]
@@ -3297,26 +3419,41 @@ mod tests {
             reply_to: Some(person("Équipe", "team@work.example")),
             ..Default::default()
         };
-        let gmail = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let gmail = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(gmail.starts_with(
             "From: luan@work.example\r\nReply-To: =?UTF-8?B?w4lxdWlwZQ==?= <team@work.example>\r\nTo: "
         ));
         let from = mail.from.clone().unwrap();
         let id = new_message_id(&from.address).unwrap();
-        let sent = String::from_utf8(mail.to_rfc822_from(&from, &id, false, &[]).unwrap()).unwrap();
+        let sent = String::from_utf8(
+            mail.to_rfc822_from(&from, &id, false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(sent.matches("Reply-To: ").count(), 1);
         let none = Outgoing {
             reply_to: None,
             ..mail.clone()
         };
-        let gmail = String::from_utf8(none.to_rfc822(false, &[]).unwrap()).unwrap();
+        let gmail = String::from_utf8(
+            none.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!gmail.contains("Reply-To:"));
         // Nothing typed breaks out of the header.
         let bad = Outgoing {
             reply_to: Some(person("", "x@y.co\r\nBcc: z@w.co")),
             ..mail
         };
-        assert!(bad.to_rfc822(false, &[]).is_err());
+        assert!(
+            bad.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .is_err()
+        );
     }
 
     #[test]

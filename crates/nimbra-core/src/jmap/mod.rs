@@ -967,6 +967,11 @@ impl Client {
 
     /// Whose `Authentication-Results` this account's mail is judged by: its API host's
     /// organisation (Fastmail's results are by `mx.messagingengine.com`, `mail::Receiver`).
+    /// The account's S/MIME certificates.
+    fn keys(&self) -> crate::smime::Keys {
+        crate::smime::Keys::of(&self.account, &self.email)
+    }
+
     fn receiver(&self) -> crate::mail::Receiver {
         let host = url::Url::parse(&self.server.session_url)
             .ok()
@@ -1188,7 +1193,7 @@ impl Provider for Client {
         if attachment_id == crate::mail::ORIGINAL {
             return Ok(raw.to_vec());
         }
-        crate::mime::attachment(&raw, attachment_id)
+        crate::mime::attachment(&raw, attachment_id, &self.keys())
             .ok_or_else(|| anyhow!("That attachment is not in the message any more."))
     }
 

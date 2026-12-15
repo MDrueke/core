@@ -125,6 +125,10 @@ pub struct Settings {
     /// "Keep mail on this Mac for", chosen for one account: by account id. Read and change
     /// it through `keep_mail_of` and `set_keep_mail_of`.
     pub keep_mail_for: std::collections::HashMap<String, crate::mailstore::Window>,
+    /// What new mail from an account asks for by default, signed and/or encrypted with its
+    /// S/MIME certificate: by account id, only those that chose it. Read and change it
+    /// through `smime_of` and `set_smime_of`.
+    pub smime: std::collections::HashMap<String, crate::smime::Protection>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -871,6 +875,7 @@ impl Default for Settings {
             language: None,
             keep_mail: crate::mailstore::Window::default(),
             keep_mail_for: Default::default(),
+            smime: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
@@ -1255,6 +1260,22 @@ impl Settings {
     /// Chooses how long `account`'s mail is kept. Returns whether it changed.
     pub fn set_keep_mail_of(&mut self, account: &str, window: crate::mailstore::Window) -> bool {
         self.keep_mail_for.insert(account.to_string(), window) != Some(window)
+    }
+
+    /// What new mail from `account` asks for by default (`smime`): nothing unless chosen.
+    pub fn smime_of(&self, account: &str) -> crate::smime::Protection {
+        self.smime.get(account).copied().unwrap_or_default()
+    }
+
+    /// Chooses what new mail from `account` asks for. Returns whether it changed.
+    pub fn set_smime_of(&mut self, account: &str, protection: crate::smime::Protection) -> bool {
+        let before = self.smime_of(account);
+        if protection.any() {
+            self.smime.insert(account.to_string(), protection);
+        } else {
+            self.smime.remove(account);
+        }
+        before != protection
     }
 
     /// Forgets the label colours of an account that was removed.

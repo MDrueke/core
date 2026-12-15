@@ -179,6 +179,7 @@ impl MailStore {
         migrate(&mut connection)?;
         index_quotes(&mut connection)?;
         refetch_html_cut_by_old_limits(&mut connection)?;
+        refetch_smime(&mut connection)?;
         tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
@@ -1006,28 +1007,47 @@ const HTML_LIMITS_RAISED: &str = "html_limits_raised";
 /// would never show as HTML. They are fetched again when opened; their search entries stay
 /// until then, as when a thread changes (`put_thread`).
 fn refetch_html_cut_by_old_limits(connection: &mut Connection) -> Result<()> {
+    // An earlier message's HTML is in `data` (`Earlier::html`).
+    once(
+        connection,
+        HTML_LIMITS_RAISED,
+        "DELETE FROM contents
+         WHERE html IS NULL OR html LIKE '%cid:%'
+            OR CAST(data AS TEXT) LIKE '%\"html\":null%'
+            OR CAST(data AS TEXT) LIKE '%cid:%'",
+    )
+}
+
+/// Set once the threads kept with an S/MIME message read before 0.1.79 are let go: they
+/// were kept with its signature as a file and no verdict, or still encrypted, and are read
+/// again, opened (`smime`).
+const SMIME_READ: &str = "smime_read";
+
+fn refetch_smime(connection: &mut Connection) -> Result<()> {
+    once(
+        connection,
+        SMIME_READ,
+        "DELETE FROM contents WHERE CAST(data AS TEXT) LIKE '%pkcs7%'",
+    )
+}
+
+/// Runs `sql` the first time a database is opened after `mark` came in, then never again.
+fn once(connection: &mut Connection, mark: &str, sql: &str) -> Result<()> {
     let tx = connection.transaction()?;
     let done: Option<String> = tx
         .query_row(
             "SELECT value FROM state WHERE key = ?1",
-            params![HTML_LIMITS_RAISED],
+            params![mark],
             |r| r.get(0),
         )
         .optional()?;
     if done.is_some() {
         return Ok(());
     }
-    // An earlier message's HTML is in `data` (`Earlier::html`).
-    tx.execute(
-        "DELETE FROM contents
-         WHERE html IS NULL OR html LIKE '%cid:%'
-            OR CAST(data AS TEXT) LIKE '%\"html\":null%'
-            OR CAST(data AS TEXT) LIKE '%cid:%'",
-        [],
-    )?;
+    tx.execute(sql, [])?;
     tx.execute(
         "INSERT INTO state (key, value) VALUES (?1, '1')",
-        params![HTML_LIMITS_RAISED],
+        params![mark],
     )?;
     tx.commit()?;
     Ok(())

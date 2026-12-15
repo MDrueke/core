@@ -163,7 +163,9 @@ impl Projection {
             raw.push_str("--nimbra_files\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"file\"\r\n\r\n\r\n");
         }
         raw.push_str("--nimbra_files--\r\n");
-        let mut message = crate::mime::message(raw.as_bytes(), id, receiver)?;
+        // Never S/MIME: a projection is only planned for `multipart/mixed` (`plan`).
+        let mut message =
+            crate::mime::message(raw.as_bytes(), id, receiver, &crate::smime::Keys::none())?;
         if message.attachments.len() != self.files.len() {
             return None;
         }

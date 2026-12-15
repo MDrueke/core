@@ -13,7 +13,9 @@
 //!   subscription.
 //! - `servers`, `discover`, `dns`: an account's servers, found from its address (`dns` can
 //!   be answered by the app: iOS).
-//! - `mime`, `rich`: raw mail into the model, and HTML or text as styled blocks.
+//! - `mime`, `rich`: raw mail into the model, and HTML or text as styled blocks. `smime`:
+//!   S/MIME, signing and encrypting what the user writes and checking and opening what
+//!   they read, with their certificate (kept in the keychain).
 //! - `avatars`, `bimi`, `svg`, `fetching`: sender pictures from the sources the user
 //!   orders (brand logos, Gravatar, site icons), SVG drawn into bitmaps, and the hardened
 //!   download they all go through.
@@ -80,6 +82,7 @@ pub mod settings;
 pub mod signature;
 pub mod signature_images;
 pub mod signin_page;
+pub mod smime;
 pub mod smtp;
 pub mod snooze;
 pub mod store;

@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- **S/MIME** ([desktop#478](https://github.com/nimbra-mail/desktop/discussions/478)), in the new `smime` module. Mail written can be signed and/or encrypted (`Outgoing::protection`, `smime::Protection`); mail read has its signature checked and its encryption undone (`Message::security`, `listing::Header::security`, `smime::Security`), on every provider. An account's certificate is imported from a PKCS#12 file (`smime::import`, `certificate`, `remove`) and kept in the Keychain only. Signatures are trusted through the system's certificate authorities (`Trusted`, `Untrusted`, `Mismatch`, `Invalid`); certificates that come in trusted signatures are kept to encrypt to (`smime::missing_certificates`). Encrypted mail is encrypted to the sender too, so the Sent copy stays readable; a draft is encrypted to its writer alone and sealed for its recipients when sent. Per-account defaults: `Settings::smime_of` and `set_smime_of`. OpenSSL is linked from the system on Linux and built in elsewhere.
+- `From<&Draft> for Outgoing`: a draft as it is sent. `gmail::Client::with_address`: the account's address, which S/MIME signs as when a message names no From. `mime::is_part_index` and `is_smime_type`.
+- Kept threads with an S/MIME message read before are read again once, opened.
+
+### Breaking
+- `mime::message`, `attachment` and `draft` take the account's `smime::Keys` (`Keys::none()` for a file); `Message` has `security` and `Draft` has `protection`. Saved drafts that ask for S/MIME and are encrypted to a certificate this device does not have do not open (`mime::draft` gives `None`).
+
 ## [0.1.78] - 2026-12-15
 
 ### Added

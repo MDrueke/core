@@ -53,7 +53,13 @@ fn the_same_numeric_attachments_open_from_a_cold_or_cached_original() {
         fake.model().body_parts.insert(id.clone(), fields);
         let projected = client.thread(&thread).unwrap().pop().unwrap();
         assert_eq!(downloads(&fake), 0);
-        let original = crate::mime::message(raw.as_bytes(), &id, &client.receiver()).unwrap();
+        let original = crate::mime::message(
+            raw.as_bytes(),
+            &id,
+            &client.receiver(),
+            &crate::smime::Keys::none(),
+        )
+        .unwrap();
         assert_eq!(projected.attachments.len(), 2);
         assert_eq!(projected.attachments, original.attachments);
         assert_eq!(projected.snippet, original.snippet);
@@ -178,7 +184,13 @@ fn truncated_values_download_the_original_once() {
     let id = fake.deliver(&raw, "inbox", &[], 1);
     let thread = fake.model().emails[&id].thread.clone();
     fake.model().body_parts.insert(id.clone(), fields);
-    let original = crate::mime::message(raw.as_bytes(), &id, &client.receiver()).unwrap();
+    let original = crate::mime::message(
+        raw.as_bytes(),
+        &id,
+        &client.receiver(),
+        &crate::smime::Keys::none(),
+    )
+    .unwrap();
     let message = client.thread(&thread).unwrap().pop().unwrap();
     assert_eq!(message.attachments, original.attachments);
     assert_eq!(message.html, original.html);

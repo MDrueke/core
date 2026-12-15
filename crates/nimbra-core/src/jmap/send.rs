@@ -175,7 +175,7 @@ impl Client {
         let extra = self.kept_files(outgoing)?;
         let from = self.sender(outgoing)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
-        let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra)?;
+        let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
         let (drafts, _) = self.drafts_and_sent()?;
         // Only a message that is still a draft is replaced: an id is never trusted to be one.
         let old = match id {
@@ -243,7 +243,7 @@ impl Client {
         let from = self.sender(outgoing).map_err(before_sending)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing
-            .to_rfc822_from(&from, &message_id, false, &extra)
+            .to_rfc822_from(&from, &message_id, false, &extra, &self.keys())
             .map_err(before_sending)?;
         let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
         self.submit(&raw, &recipients, &from.address, &message_id)
@@ -262,9 +262,20 @@ impl Client {
             return Err(before_sending(anyhow!("unexpected draft id")));
         }
         let raw = self.raw(&email.id).map_err(before_sending)?;
-        let draft = crate::mime::draft(&raw, id, id, "")
+        let draft = crate::mime::draft(&raw, id, id, "", &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
             .map_err(before_sending)?;
+        // A draft asking for S/MIME was saved for its writer alone (`smime::seal`): it is
+        // sealed for its recipients now.
+        if draft.protection.any() {
+            self.send_outgoing(&Outgoing::from(&draft))?;
+            if let Err(error) = self.destroy_draft(id)
+                && !crate::mail::is_gone(&error)
+            {
+                eprintln!("nimbra: a sent message's draft was left in Drafts");
+            }
+            return Ok(());
+        }
         let mut recipients = Vec::new();
         for list in [&draft.to, &draft.cc, &draft.bcc] {
             recipients.extend(crate::mail::addresses(list).map_err(before_sending)?);

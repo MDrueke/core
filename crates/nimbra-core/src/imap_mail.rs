@@ -669,6 +669,14 @@ fn has_attachment(structure: &imap_proto::BodyStructure) -> bool {
 /// `has_attachment` for one part, `related` when it sits in a multipart/related: there
 /// a part with a Content-ID is what the HTML shows (Outlook's `image001.png`, often with
 /// no disposition at all), as the reader finds through its `cid:` links.
+/// An S/MIME signature (`smime.p7s`): what signs the message, not a file sent with it.
+fn is_signature(ty: &imap_proto::ContentType) -> bool {
+    ty.ty.eq_ignore_ascii_case("application")
+        && ["pkcs7-signature", "x-pkcs7-signature"]
+            .iter()
+            .any(|subtype| ty.subtype.eq_ignore_ascii_case(subtype))
+}
+
 fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
     use imap_proto::BodyStructure as Part;
     match structure {
@@ -677,7 +685,9 @@ fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
             bodies.iter().any(|body| any_attached(body, related))
         }
         Part::Basic { common, other, .. } | Part::Text { common, other, .. } => {
-            is_attached(common, other) && !(related && other.id.is_some())
+            is_attached(common, other)
+                && !(related && other.id.is_some())
+                && !is_signature(&common.ty)
         }
         Part::Message { common, other, .. } => is_attached(common, other),
     }
@@ -1390,6 +1400,11 @@ impl Client {
     /// Whose `Authentication-Results` this account's mail is judged by: its IMAP host's.
     fn receiver(&self) -> crate::mail::Receiver {
         crate::mail::Receiver::Imap(self.servers.imap.host.clone())
+    }
+
+    /// The account's S/MIME certificates.
+    fn keys(&self) -> crate::smime::Keys {
+        crate::smime::Keys::of(&self.account, &self.email)
     }
 
     /// Connects, secures and signs in. A refused token is renewed and tried once more, on a
@@ -4228,7 +4243,9 @@ impl Provider for Client {
                 .map_or(0, |k| k.uid_validity);
             let key = message_key(&folder.name, validity, uid);
             let raw = self.raw(&key)?;
-            if let Some(mut message) = crate::mime::message(&raw, &key, &self.receiver()) {
+            if let Some(mut message) =
+                crate::mime::message(&raw, &key, &self.receiver(), &self.keys())
+            {
                 if message.timestamp_ms == 0 {
                     message.timestamp_ms = entry.timestamp_ms;
                 }
@@ -4247,7 +4264,7 @@ impl Provider for Client {
         if attachment_id == crate::mail::ORIGINAL {
             return Ok(raw.to_vec());
         }
-        crate::mime::attachment(&raw, attachment_id)
+        crate::mime::attachment(&raw, attachment_id, &self.keys())
             .ok_or_else(|| anyhow!("That attachment is not in the message any more."))
     }
 
@@ -4308,7 +4325,7 @@ impl Provider for Client {
             .map_or(0, |k| k.uid_validity);
         let key = message_key(&folder.name, validity, uid);
         let raw = self.raw(&key)?;
-        crate::mime::draft(&raw, &key, &key, thread_id)
+        crate::mime::draft(&raw, &key, &key, thread_id, &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
     }
 
@@ -4328,15 +4345,21 @@ impl Provider for Client {
                 error
             }
         })?;
-        crate::mime::draft(&raw, id, id, thread.as_deref().unwrap_or_default())
-            .ok_or_else(|| anyhow!("That draft could not be read."))
+        crate::mime::draft(
+            &raw,
+            id,
+            id,
+            thread.as_deref().unwrap_or_default(),
+            &self.keys(),
+        )
+        .ok_or_else(|| anyhow!("That draft could not be read."))
     }
 
     fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         let extra = self.kept_files(outgoing)?;
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
-        let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra)?;
+        let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
         let key = self
             .append(
                 Role::Drafts,
@@ -4377,9 +4400,14 @@ impl Provider for Client {
 
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         let raw = self.raw(id).map_err(crate::mail::before_sending)?;
-        let draft = crate::mime::draft(&raw, id, id, "")
+        let draft = crate::mime::draft(&raw, id, id, "", &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
             .map_err(crate::mail::before_sending)?;
+        // A draft asking for S/MIME was saved for its writer alone (`smime::seal`): it is
+        // sealed for its recipients now.
+        if draft.protection.any() {
+            return self.send_draft(id, &Outgoing::from(&draft));
+        }
         let mut recipients = Vec::new();
         for list in [&draft.to, &draft.cc, &draft.bcc] {
             recipients.extend(crate::mail::addresses(list).map_err(crate::mail::before_sending)?);
@@ -4411,7 +4439,7 @@ impl Provider for Client {
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing
-            .to_rfc822_from(&from, &message_id, false, &extra)
+            .to_rfc822_from(&from, &message_id, false, &extra, &self.keys())
             .map_err(crate::mail::before_sending)?;
         let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
         self.deliver(&raw, &recipients, &message_id)

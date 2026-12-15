@@ -605,6 +605,9 @@ pub struct Client {
     deadline: Option<Instant>,
     /// Which account's keychain entry holds the refresh token.
     account: String,
+    /// The account's address (`with_address`): who a message without a From is from, as
+    /// S/MIME signs it.
+    address: String,
     /// Changes asked of Gmail, so that what was listed before one is known to be old.
     writes: AtomicU64,
     /// List rows by thread (and whether they name the recipient), each with the thread's
@@ -637,6 +640,7 @@ impl Client {
             granted: Mutex::new(None),
             deadline: None,
             account,
+            address: String::new(),
             writes: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
             rows_kept_in: Mutex::new(None),
@@ -652,6 +656,17 @@ impl Client {
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
+    }
+
+    /// The same connection, knowing the account's address (`address`).
+    pub fn with_address(mut self, address: &str) -> Self {
+        self.address = address.to_string();
+        self
+    }
+
+    /// The account's S/MIME certificates.
+    fn keys(&self) -> crate::smime::Keys {
+        crate::smime::Keys::of(&self.account, &self.address)
     }
 
     /// How long the next request may take (`http::within`).
@@ -1792,11 +1807,12 @@ impl Client {
                 .query("format", "full"),
             None,
         )?;
-        let mut messages: Vec<Message> = thread.messages.iter().map(message_of).collect();
+        let mut messages: Vec<Message> = thread.messages.iter().map(|m| self.message(m)).collect();
         // Images embedded in the message itself (`cid:` links) are inlined as data URLs,
         // so the original view can show them without any network access.
         for (message, raw) in messages.iter_mut().zip(&thread.messages) {
             if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
+                && !raw.is_smime()
                 && html.contains("cid:")
             {
                 self.inline_images(html, payload, &raw.id);
@@ -1842,8 +1858,29 @@ impl Client {
         }
     }
 
+    /// One message of a thread. An S/MIME one is read from its original bytes, the only
+    /// ones its signature can be checked against and its encryption undone from (with its
+    /// labels from `m`); else, or when that fails, from Gmail's parts.
+    fn message(&self, m: &RawMessage) -> Message {
+        let opened = m.is_smime().then(|| {
+            let raw = self.download(&m.id, crate::mail::ORIGINAL).ok()?;
+            crate::mime::message(&raw, &m.id, &crate::mail::Receiver::Gmail, &self.keys())
+        });
+        match opened.flatten() {
+            Some(message) => Message {
+                own_copy: is_own_copy(&m.label_ids),
+                unread: m.label_ids.iter().any(|l| l == "UNREAD"),
+                bin: crate::mail::Bin::of_labels(&m.label_ids),
+                timestamp_ms: m.timestamp_ms(),
+                ..message
+            },
+            None => message_of(m),
+        }
+    }
+
     /// Downloads one attachment's bytes, or with `mail::ORIGINAL` the whole message as it
-    /// arrived (`format=raw`).
+    /// arrived (`format=raw`). An S/MIME message's attachments are its parts' places
+    /// (`mime::attachment`), read from the original.
     pub fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         #[derive(Deserialize)]
         struct Body {
@@ -1869,6 +1906,11 @@ impl Client {
             return URL_SAFE_NO_PAD
                 .decode(message.raw.trim_end_matches('='))
                 .context("reading the message");
+        }
+        if crate::mime::is_part_index(attachment_id) {
+            let raw = self.download(message_id, crate::mail::ORIGINAL)?;
+            return crate::mime::attachment(&raw, attachment_id, &self.keys())
+                .context("That attachment could not be read.");
         }
         if !is_id(message_id) || !is_attachment_id(attachment_id) {
             bail!("unexpected attachment id");
@@ -2147,6 +2189,12 @@ impl Client {
         } else {
             thread_id
         };
+        // An encrypted draft is read from its original bytes, decrypted.
+        if message.is_smime() {
+            let raw = self.download(&message.id, crate::mail::ORIGINAL)?;
+            return crate::mime::draft(&raw, &id, &message.id, thread_id, &self.keys())
+                .context("That draft could not be read.");
+        }
         let text = message.payload.as_ref().map(body_text).unwrap_or_default();
         let (body, quoted) = split_quote(&text);
         let in_reply_to = message.header("In-Reply-To").trim().to_string();
@@ -2181,6 +2229,9 @@ impl Client {
                 ),
                 message_id: in_reply_to,
             }),
+            protection: crate::smime::protection_of(
+                message.header(crate::smime::PROTECTION_HEADER),
+            ),
         })
     }
 
@@ -2199,7 +2250,7 @@ impl Client {
 
     fn save_draft_as_asked(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         let extra = self.kept_files(outgoing)?;
-        let raw = outgoing.to_rfc822(true, &extra)?;
+        let raw = outgoing.to_rfc822(true, &extra, &self.keys())?;
         let thread_id = thread_of(outgoing)?;
         let id = match id {
             Some(id) if is_draft_id(id) => Some(id),
@@ -2251,6 +2302,9 @@ impl Client {
     /// elsewhere: sending it as a new message could send it twice.
     pub fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
         outgoing.recipients()?;
+        if outgoing.protection.any() {
+            return self.send_sealed_draft(id, outgoing);
+        }
         let saved = self
             .save_draft(Some(id), outgoing)
             .map_err(before_sending)?;
@@ -2286,10 +2340,31 @@ impl Client {
         }
     }
 
-    /// Sends a draft exactly as it is saved in Gmail (scheduled sends).
+    /// A draft asking for S/MIME is saved only for its writer (`smime::seal`), so it is not
+    /// handed to Gmail to send as it is: it goes as a new message, sealed for its
+    /// recipients, in its thread, and the draft is deleted. [`DraftGone`] as `send_draft`.
+    fn send_sealed_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        if !self.draft_exists(id).map_err(before_sending)? {
+            return Err(before_sending(DraftGone.into()));
+        }
+        self.send_message(outgoing)?;
+        if let Err(error) = self.delete_draft(id)
+            && !is_gone(&error)
+        {
+            eprintln!("nimbra: a sent message's draft was left in Drafts");
+        }
+        Ok(())
+    }
+
+    /// Sends a draft exactly as it is saved in Gmail (scheduled sends); one asking for
+    /// S/MIME sealed for its recipients first (`send_sealed_draft`).
     pub fn send_saved_draft(&self, id: &str) -> Result<()> {
         if !is_draft_id(id) {
             bail!("unexpected draft id");
+        }
+        let draft = self.draft(id, "").map_err(before_sending)?;
+        if draft.protection.any() {
+            return self.send_sealed_draft(id, &Outgoing::from(&draft));
         }
         self.send::<serde_json::Value>(
             http().post(&format!("{API}/drafts/send")),
@@ -2317,7 +2392,7 @@ impl Client {
     /// Sends a message. Runs only when the user presses Send (or its undo window ends).
     pub fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         let extra = self.kept_files(outgoing).map_err(before_sending)?;
-        let raw = outgoing.to_rfc822(false, &extra)?;
+        let raw = outgoing.to_rfc822(false, &extra, &self.keys())?;
         let thread_id = thread_of(outgoing)?;
         if raw.len() > 1_000_000 {
             let mut metadata = serde_json::json!({});
@@ -3926,6 +4001,7 @@ fn message_of(m: &RawMessage) -> Message {
             // Very large bodies stay in the native reader only.
             .filter(|bytes| bytes.len() <= crate::mail::MAX_HTML_BYTES)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        security: crate::smime::Security::default(),
     }
 }
 
@@ -3937,6 +4013,13 @@ fn is_own_copy(label_ids: &[String]) -> bool {
 }
 
 impl RawMessage {
+    /// Whether it is S/MIME: signed or encrypted as a whole.
+    fn is_smime(&self) -> bool {
+        self.payload
+            .as_ref()
+            .is_some_and(|payload| crate::mime::is_smime_type(&payload.mime_type))
+    }
+
     /// Every value of a header, in order (topmost first).
     fn headers(&self, name: &str) -> Vec<String> {
         self.payload
@@ -5415,7 +5498,12 @@ mod tests {
         // Written from another account: no Gmail thread, still a reply for whoever gets it.
         message.reply.as_mut().unwrap().thread_id.clear();
         assert_eq!(thread_of(&message).unwrap(), None);
-        let raw = String::from_utf8(message.to_rfc822(false, &[]).unwrap()).unwrap();
+        let raw = String::from_utf8(
+            message
+                .to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(raw.contains("In-Reply-To: <m1@example.com>\r\n"));
         // Anything else that is not an id is refused, as before.
         message.reply.as_mut().unwrap().thread_id = "../x".into();
@@ -5440,7 +5528,11 @@ mod tests {
             mime: "application/pdf\r\nX-Evil: 1".into(),
             bytes: vec![1, 2, 3],
         });
-        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(text.contains("Bcc: hidden@example.com\r\n"));
         assert!(text.contains("Content-Type: multipart/mixed; boundary=\"mixed-"));
         // The odd content type is replaced and the file name is percent-encoded.
@@ -5452,7 +5544,11 @@ mod tests {
         assert!(!text.contains("X-Evil"));
         // A formatted message carries both a text and an HTML version.
         mail.html = Some("<div dir=\"ltr\"><b>Hi</b></div>".into());
-        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(text.contains("Content-Type: multipart/alternative; boundary=\"alt-"));
         assert!(text.find("text/plain").unwrap() < text.find("text/html").unwrap());
         assert!(
@@ -5460,7 +5556,10 @@ mod tests {
                 < text.find("application/octet-stream").unwrap()
         );
         mail.files[0].bytes = vec![0; (ATTACHMENT_LIMIT + 1) as usize];
-        assert!(mail.to_rfc822(false, &[]).is_err());
+        assert!(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .is_err()
+        );
     }
 
     #[test]
@@ -5503,8 +5602,17 @@ mod tests {
     #[test]
     fn a_draft_may_lack_a_recipient_but_a_sent_message_may_not() {
         let draft = outgoing("", "Idea");
-        assert!(draft.to_rfc822(false, &[]).is_err());
-        let text = String::from_utf8(draft.to_rfc822(true, &[]).unwrap()).unwrap();
+        assert!(
+            draft
+                .to_rfc822(false, &[], &crate::smime::Keys::none())
+                .is_err()
+        );
+        let text = String::from_utf8(
+            draft
+                .to_rfc822(true, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!text.contains("To:") && text.contains("Subject: =?UTF-8?B?"));
     }
 
@@ -5544,7 +5652,11 @@ mod tests {
             message_id: "<C@outlook.com>".into(),
             references: vec!["<A@me.example>".into(), "<B@me.example>".into()],
         });
-        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         let (headers, _) = text.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("In-Reply-To: <C@outlook.com>\r\n"));
         assert!(
@@ -5589,7 +5701,11 @@ mod tests {
             message_id: "<abc@mail.example.com>".into(),
             references: Vec::new(),
         });
-        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         let (headers, body) = text.split_once("\r\n\r\n").unwrap();
         // The typed line break never becomes a real header line.
         assert!(
@@ -5605,7 +5721,11 @@ mod tests {
         assert_eq!(String::from_utf8(decoded).unwrap(), "Hello\r\nthere");
 
         mail.reply.as_mut().unwrap().message_id = "<a>\r\nBcc: evil@x.co".into();
-        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let text = String::from_utf8(
+            mail.to_rfc822(false, &[], &crate::smime::Keys::none())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!text.contains("In-Reply-To") && !text.to_lowercase().contains("bcc"));
     }
 

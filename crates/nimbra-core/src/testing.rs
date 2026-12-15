@@ -297,6 +297,7 @@ impl Provider for Fake {
             unread: false,
             bin: crate::mail::Bin::of_labels(&summary.labels),
             delivered_to: Vec::new(),
+            security: Default::default(),
         }])
     }
     fn download(&self, _: &str, _: &str) -> Result<Vec<u8>> {
@@ -356,6 +357,7 @@ impl Provider for Fake {
             quoted: None,
             html: out.html,
             reply: out.reply,
+            protection: out.protection,
         })
     }
     /// Over a draft that is gone (sent or discarded) it fails with `DraftGone`, as Gmail's

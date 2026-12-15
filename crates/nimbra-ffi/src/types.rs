@@ -1597,6 +1597,8 @@ impl From<&OutgoingMessage> for mail::Outgoing {
                 name: to.name.clone(),
                 address: to.address.clone(),
             }),
+            // No S/MIME in the iOS app yet.
+            protection: Default::default(),
         }
     }
 }
