@@ -3786,6 +3786,7 @@ impl Client {
             }
         })?;
         self.writes.fetch_add(1, Ordering::Relaxed);
+        crate::mail::delivered();
         // Gmail files what goes through its SMTP server in Sent Mail itself.
         if self.servers.is_gmail() {
             return Ok(());

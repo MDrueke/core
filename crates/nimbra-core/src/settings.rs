@@ -88,6 +88,9 @@ pub struct Settings {
     /// A conversation is marked done once a reply to it, or a forward of it, has been
     /// sent. Off unless chosen.
     pub done_after_answer: bool,
+    /// Before a message goes (or is scheduled), it asks when what was written mentions an
+    /// attachment and none is attached. On unless turned off.
+    pub attachment_reminder: bool,
     /// New-mail notifications play a sound.
     pub notify_sound: bool,
     /// The first screen's hello has played (it plays once, ever).
@@ -862,6 +865,7 @@ impl Default for Settings {
             undo_send: 6,
             quote_replies: true,
             done_after_answer: false,
+            attachment_reminder: true,
             notify_sound: true,
             welcomed: false,
             dock_badge: true,

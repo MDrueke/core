@@ -886,6 +886,9 @@ pub struct Preferences {
     /// app does it when the send succeeds; the engine only keeps the choice.
     #[uniffi(default = false)]
     pub done_after_answer: bool,
+    /// Ask before sending when the message mentions an attachment and has none.
+    #[uniffi(default = true)]
+    pub attachment_reminder: bool,
     /// Unread mail counts on the app icon.
     pub badge: bool,
     /// New mail notifications play a sound.
@@ -1693,6 +1696,7 @@ impl From<&settings::Settings> for Preferences {
             undo_send_seconds: settings.undo_send,
             quote_replies: settings.quote_replies,
             done_after_answer: settings.done_after_answer,
+            attachment_reminder: settings.attachment_reminder,
             badge: settings.dock_badge,
             badge_all_folders: settings.badge_count == settings::BadgeCount::AllFolders,
             notify_all_folders: settings.notify_about == settings::NotifyAbout::AllFolders,
@@ -1719,6 +1723,7 @@ impl Preferences {
         settings.undo_send = self.undo_send_seconds.min(60);
         settings.quote_replies = self.quote_replies;
         settings.done_after_answer = self.done_after_answer;
+        settings.attachment_reminder = self.attachment_reminder;
         settings.dock_badge = self.badge;
         settings.badge_count = if self.badge_all_folders {
             settings::BadgeCount::AllFolders

@@ -457,6 +457,44 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+std::thread_local! {
+    static DELIVERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `send` with `hook` called (once, on this thread) as soon as the server has taken
+/// the message: on IMAP before what follows it (filing it in Sent, deleting its draft), so
+/// the app can say it was sent while that still runs; on the others, which do nothing
+/// after, when `send` returns `Ok`. Never when it fails.
+pub fn when_delivered<T, E>(
+    hook: impl FnMut() + 'static,
+    send: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    /// Takes the hook back however `send` ends (a panic too), so a later send on this
+    /// thread never calls it.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            DELIVERED.with(|d| d.borrow_mut().take());
+        }
+    }
+    DELIVERED.with(|d| *d.borrow_mut() = Some(Box::new(hook)));
+    let _clear = Clear;
+    let result = send();
+    if result.is_ok() {
+        // Still here when the provider did not say so itself (it was taken with the reply).
+        delivered();
+    }
+    result
+}
+
+/// The server took the message being sent (see [`when_delivered`]).
+pub(crate) fn delivered() {
+    if let Some(mut hook) = DELIVERED.with(|d| d.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// Whether what was asked for is not on the server (sent or deleted, say).
 pub fn is_gone(error: &anyhow::Error) -> bool {
     error.is::<DraftGone>()
@@ -2578,6 +2616,37 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivered_is_called_once_and_only_after_a_send_that_worked() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let calls = Rc::new(Cell::new(0));
+        let count = |calls: &Rc<Cell<u32>>| {
+            let calls = calls.clone();
+            move || calls.set(calls.get() + 1)
+        };
+        // The provider says so itself (IMAP), then returns Ok: once.
+        let sent: Result<(), ()> = when_delivered(count(&calls), || {
+            delivered();
+            Ok(())
+        });
+        assert!(sent.is_ok());
+        assert_eq!(calls.get(), 1);
+        // It doesn't (Gmail, Microsoft, JMAP): once, on Ok.
+        let _: Result<(), ()> = when_delivered(count(&calls), || Ok(()));
+        assert_eq!(calls.get(), 2);
+        // A send that failed: never.
+        let _: Result<(), ()> = when_delivered(count(&calls), || Err(()));
+        assert_eq!(calls.get(), 2);
+        // A send that panicked leaves nothing for the next one on this thread.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), ()> = when_delivered(count(&calls), || panic!("lost"));
+        }));
+        assert!(caught.is_err());
+        delivered();
+        assert_eq!(calls.get(), 2);
+    }
 
     #[test]
     fn in_anywhere_is_one_word_in_any_case() {

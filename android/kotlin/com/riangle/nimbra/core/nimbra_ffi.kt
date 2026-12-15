@@ -10665,6 +10665,11 @@ data class Preferences (
     var `doneAfterAnswer`: kotlin.Boolean = false 
     , 
     /**
+     * Ask before sending when the message mentions an attachment and has none.
+     */
+    var `attachmentReminder`: kotlin.Boolean = true 
+    , 
+    /**
      * Unread mail counts on the app icon.
      */
     var `badge`: kotlin.Boolean
@@ -10742,6 +10747,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterTypeTextSize.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
@@ -10761,6 +10767,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterUInt.allocationSize(value.`undoSendSeconds`) +
             FfiConverterBoolean.allocationSize(value.`quoteReplies`) +
             FfiConverterBoolean.allocationSize(value.`doneAfterAnswer`) +
+            FfiConverterBoolean.allocationSize(value.`attachmentReminder`) +
             FfiConverterBoolean.allocationSize(value.`badge`) +
             FfiConverterBoolean.allocationSize(value.`notificationSound`) +
             FfiConverterBoolean.allocationSize(value.`newestFirst`) +
@@ -10783,6 +10790,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterUInt.write(value.`undoSendSeconds`, buf)
             FfiConverterBoolean.write(value.`quoteReplies`, buf)
             FfiConverterBoolean.write(value.`doneAfterAnswer`, buf)
+            FfiConverterBoolean.write(value.`attachmentReminder`, buf)
             FfiConverterBoolean.write(value.`badge`, buf)
             FfiConverterBoolean.write(value.`notificationSound`, buf)
             FfiConverterBoolean.write(value.`newestFirst`, buf)

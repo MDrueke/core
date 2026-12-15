@@ -358,6 +358,7 @@ preferences! {
     undo_send: u32,
     quote_replies: bool,
     done_after_answer: bool,
+    attachment_reminder: bool,
     keep_mail: crate::mailstore::Window,
     avatar_sources: Vec<AvatarSourceSetting>,
     secure_dns: bool,

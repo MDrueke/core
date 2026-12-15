@@ -284,6 +284,13 @@ impl Job {
 
     /// Sends it, once however often it is called: `None` if it was not waiting. Blocking.
     pub fn send(&self) -> Option<anyhow::Result<()>> {
+        self.send_then(|| {})
+    }
+
+    /// The same, with `delivered` called as soon as the server has taken it, which can be
+    /// seconds before this returns (an IMAP account files it in Sent after). Once that is
+    /// called, the result is `Ok`.
+    pub fn send_then(&self, delivered: impl FnMut() + 'static) -> Option<anyhow::Result<()>> {
         {
             let mut state = self.state();
             if state.stage != Stage::Held {
@@ -294,10 +301,10 @@ impl Job {
         // On disk as possibly sent before the request leaves.
         self.write();
         let (draft_id, outgoing) = self.mail();
-        let result = match &draft_id {
+        let result = mail::when_delivered(delivered, || match &draft_id {
             Some(id) => self.client.send_draft(id, &outgoing),
             None => self.client.send_message(&outgoing),
-        };
+        });
         let mut state = self.state();
         if state.stage == Stage::Out {
             state.stage = match &result {
