@@ -666,9 +666,6 @@ fn has_attachment(structure: &imap_proto::BodyStructure) -> bool {
     any_attached(structure, false)
 }
 
-/// `has_attachment` for one part, `related` when it sits in a multipart/related: there
-/// a part with a Content-ID is what the HTML shows (Outlook's `image001.png`, often with
-/// no disposition at all), as the reader finds through its `cid:` links.
 /// An S/MIME signature (`smime.p7s`): what signs the message, not a file sent with it.
 fn is_signature(ty: &imap_proto::ContentType) -> bool {
     ty.ty.eq_ignore_ascii_case("application")
@@ -677,6 +674,9 @@ fn is_signature(ty: &imap_proto::ContentType) -> bool {
             .any(|subtype| ty.subtype.eq_ignore_ascii_case(subtype))
 }
 
+/// `has_attachment` for one part, `related` when it sits in a multipart/related: there
+/// a part with a Content-ID is what the HTML shows (Outlook's `image001.png`, often with
+/// no disposition at all), as the reader finds through its `cid:` links.
 fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
     use imap_proto::BodyStructure as Part;
     match structure {

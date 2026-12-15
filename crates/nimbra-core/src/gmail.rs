@@ -2308,7 +2308,8 @@ impl Client {
         let saved = self
             .save_draft(Some(id), outgoing)
             .map_err(before_sending)?;
-        self.send_saved_draft(&saved.id)
+        // Saved just now from `outgoing`, which asks for no S/MIME: sent as it is.
+        self.send_draft_as_saved(&saved.id)
     }
 
     /// Whether Drafts still has the draft `id`: a light request, for a composer to find out
@@ -2365,6 +2366,15 @@ impl Client {
         let draft = self.draft(id, "").map_err(before_sending)?;
         if draft.protection.any() {
             return self.send_sealed_draft(id, &Outgoing::from(&draft));
+        }
+        self.send_draft_as_saved(id)
+    }
+
+    /// Asks Gmail to send draft `id` exactly as it is saved, which also removes it from
+    /// Drafts.
+    fn send_draft_as_saved(&self, id: &str) -> Result<()> {
+        if !is_draft_id(id) {
+            bail!("unexpected draft id");
         }
         self.send::<serde_json::Value>(
             http().post(&format!("{API}/drafts/send")),

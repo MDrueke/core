@@ -42,6 +42,10 @@ pub(crate) fn open<'a>(raw: &'a [u8], keys: &Keys) -> Opened<'a> {
                 opened.security.encryption = Encryption::Locked;
                 break;
             }
+            Peeled::Unopened(signature) => {
+                opened.security.signature = opened.security.signature.or(Some(signature));
+                break;
+            }
             Peeled::Layer { inner, signature } => {
                 if signature.is_some() {
                     // The outermost signature speaks for the message; one inside it signs
@@ -62,6 +66,9 @@ enum Peeled {
     Plain,
     /// Encrypted to a key this device does not have.
     Locked,
+    /// Signed with what it signs inside the signature, which does not hold: what it says
+    /// cannot be taken out, so the message stays as it came (its `smime.p7m` a file).
+    Unopened(Signature),
     /// One layer taken off: the message inside, and the signature when it was signed.
     Layer {
         inner: Vec<u8>,
@@ -120,6 +127,9 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
     match cms::kind(der) {
         Kind::Signed => {
             let checked = cms::verify(der, None);
+            if checked.verdict == Verdict::Invalid {
+                return Peeled::Unopened(signature_of(raw, checked.verdict, checked.signer));
+            }
             Peeled::Layer {
                 inner: spliced(raw, body, &checked.content),
                 signature: Some(signature_of(raw, checked.verdict, checked.signer)),

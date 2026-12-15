@@ -335,7 +335,9 @@ fn an_encrypted_message_opens_for_its_recipient_and_its_sender_only() {
     for outsider in [Keys::none(), keys(&carl, "carl-enc@example.com")] {
         let message = read(&raw, &outsider);
         assert_eq!(message.security.encryption, Encryption::Locked);
-        assert!(message.attachments.is_empty());
+        // As before S/MIME was read: the encrypted message is its one file.
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "smime.p7m");
         assert!(!text(&message).contains("Bring the map."));
     }
 }
@@ -487,6 +489,32 @@ fn the_content_type_says_what_a_structure_holds() {
     assert_eq!(cms::kind(&enveloped), cms::Kind::Enveloped);
     assert_eq!(cms::kind(b"\x30\x03\x06\x01\x00"), cms::Kind::Other);
     assert_eq!(cms::kind(b""), cms::Kind::Other);
+}
+
+#[test]
+fn an_opaque_signature_that_does_not_hold_keeps_the_message_as_it_came() {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    let address = "ana-broken@example.com";
+    let ana = person(authority(), address);
+    let entity = b"Content-Type: text/plain\r\n\r\nInside the signature.\r\n";
+    let chain = openssl::stack::Stack::new().unwrap();
+    let p7 = Pkcs7::sign(&ana.cert, &ana.key, &chain, entity, Pkcs7Flags::BINARY).unwrap();
+    let mut der = p7.to_der().unwrap();
+    let at = der
+        .windows(6)
+        .position(|w| w == b"Inside")
+        .expect("the content is in the signature");
+    der[at] = b'O';
+    let mut raw = format!(
+        "From: {address}\r\nSubject: Opaque\r\nMIME-Version: 1.0\r\n\
+         Content-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7m\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    );
+    crate::mail::push_base64(&mut raw, &der);
+    let message = read(raw.as_bytes(), &Keys::none());
+    assert_eq!(verdict(&message), Some(Verdict::Invalid));
+    assert_eq!(message.attachments.len(), 1);
+    assert_eq!(message.attachments[0].name, "smime.p7m");
 }
 
 #[test]

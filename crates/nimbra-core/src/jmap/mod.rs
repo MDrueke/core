@@ -965,13 +965,13 @@ impl Client {
         Ok(session)
     }
 
-    /// Whose `Authentication-Results` this account's mail is judged by: its API host's
-    /// organisation (Fastmail's results are by `mx.messagingengine.com`, `mail::Receiver`).
     /// The account's S/MIME certificates.
     fn keys(&self) -> crate::smime::Keys {
         crate::smime::Keys::of(&self.account, &self.email)
     }
 
+    /// Whose `Authentication-Results` this account's mail is judged by: its API host's
+    /// organisation (Fastmail's results are by `mx.messagingengine.com`, `mail::Receiver`).
     fn receiver(&self) -> crate::mail::Receiver {
         let host = url::Url::parse(&self.server.session_url)
             .ok()

@@ -15,9 +15,9 @@
 #
 # Needs the Android NDK (Android Studio's SDK Manager, or ANDROID_NDK_HOME), cargo-ndk
 # (`cargo install cargo-ndk`) and rustup with the Android targets
-# (`rustup target add aarch64-linux-android x86_64-linux-android`). SQLCipher's OpenSSL is
-# built from source, which needs perl. It builds with rustup's stable toolchain even when
-# another Rust (Homebrew's) comes first on PATH.
+# (`rustup target add aarch64-linux-android x86_64-linux-android`). The OpenSSL that
+# SQLCipher and S/MIME share is built from source, which needs perl. It builds with
+# rustup's stable toolchain even when another Rust (Homebrew's) comes first on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

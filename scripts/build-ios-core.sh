@@ -13,8 +13,9 @@
 #   NimbraFFI.xcframework.zip             with --release-zip only (ignored by git)
 #
 # Needs Xcode and rustup with the aarch64-apple-ios and aarch64-apple-ios-sim targets
-# (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`). It builds with rustup's
-# stable toolchain even when another Rust (Homebrew's) comes first on PATH.
+# (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`). S/MIME's OpenSSL is built
+# from source, which needs perl and make (macOS has both). It builds with rustup's stable
+# toolchain even when another Rust (Homebrew's) comes first on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

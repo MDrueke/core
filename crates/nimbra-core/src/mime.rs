@@ -82,11 +82,9 @@ pub fn message(
         cc,
         bcc,
         reply_to: people_of(parsed.reply_to()).into_iter().next(),
-        // A message still encrypted has nothing to offer but the encryption itself.
-        attachments: match opened.security.encryption {
-            smime::Encryption::Locked => Vec::new(),
-            _ => attachments(&parsed, message_key),
-        },
+        // Still encrypted, its one file is the encrypted message (`smime.p7m`), as it was
+        // before S/MIME was read: it can be saved, to open where its certificate is.
+        attachments: attachments(&parsed, message_key),
         unsubscribe: parsed
             .header_raw("List-Unsubscribe")
             .and_then(unsubscribe_link),

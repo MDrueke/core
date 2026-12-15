@@ -10,7 +10,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Kept threads with an S/MIME message read before are read again once, opened.
 
 ### Breaking
-- `mime::message`, `attachment` and `draft` take the account's `smime::Keys` (`Keys::none()` for a file); `Message` has `security` and `Draft` has `protection`. Saved drafts that ask for S/MIME and are encrypted to a certificate this device does not have do not open (`mime::draft` gives `None`).
+- `mime::message`, `attachment` and `draft` take the account's `smime::Keys` (`Keys::none()` for a file); `Message` has `security` and `Draft` has `protection`. Saved drafts that ask for S/MIME and are encrypted to a certificate this device does not have do not open (`mime::draft` gives `None`). A message encrypted to a certificate this device does not have reads as before, its `smime.p7m` a file, with `security.encryption` `Locked`; so does one signed with its content inside a signature that does not hold, with the verdict `Invalid`.
 
 ## [0.1.78] - 2026-12-15
 
