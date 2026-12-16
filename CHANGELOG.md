@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- IMAP: where the server has LIST-STATUS (RFC 5819), a look at the folders asks every folder's numbers in one command, and with CONDSTORE opens only the folders where something moved. Folders other than the inbox are then looked at with every check rather than every five minutes, so a read or a filed message elsewhere shows within the check interval. The sidebar's counts take one command too. Servers without LIST-STATUS work as before. Measured on a local server with 45 folders and 120 ms round trips: a look where nothing moved went from 46 commands and 5.6 s to 2 commands and 0.3 s.
+
 ## [0.1.85] - 2026-12-16
 
 ### Breaking

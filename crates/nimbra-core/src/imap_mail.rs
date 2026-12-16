@@ -591,6 +591,8 @@ struct Abilities {
     qresync: bool,
     /// PREVIEW (RFC 8970): the server makes a message's preview from all of it.
     preview: bool,
+    /// LIST-STATUS (RFC 5819): every folder's STATUS in one command (`list_statuses`).
+    list_status: bool,
 }
 
 /// What SELECT said of a folder, as the feed compares it with what is known.
@@ -833,6 +835,38 @@ fn unchanged(known: &Indexed, now: Seen) -> bool {
         && known.mod_seq == now.mod_seq
         && known.uid_next == now.next
         && known.exists == Some(now.exists)
+}
+
+/// Whether a look at a folder can stop at what SELECT (or STATUS) said: numbered as indexed,
+/// every message's attachments looked at, and nothing moved (`unchanged`).
+fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
+    known.uid_validity == validity
+        && known.uid_next != 0
+        && !known.messages.values().any(|e| e.has_attachments.is_none())
+        && unchanged(known, now)
+}
+
+/// Every folder's STATUS `items` in one LIST-STATUS (RFC 5819), by folder name, where the
+/// server has it; none without it, or when it fails (a broken connection then fails the
+/// next command, as it would have). The selected folder is left out: STATUS is not for it
+/// (RFC 3501), so it goes on its own as before.
+fn list_statuses<S: std::io::Read + std::io::Write>(
+    session: &mut ::imap::Session<S>,
+    can: bool,
+    selected: Option<&str>,
+    items: &str,
+) -> Option<HashMap<String, ::imap::types::Mailbox>> {
+    if !can {
+        return None;
+    }
+    let names = session.list_status(Some(""), Some("*"), items).ok()?;
+    Some(
+        names
+            .iter()
+            .filter(|(name, _)| selected != Some(name.name()))
+            .filter_map(|(name, status)| Some((name.name().to_string(), status.clone()?)))
+            .collect(),
+    )
 }
 
 /// Seconds since 1970, as a folder's last look is kept (0 on a clock set before it).
@@ -1560,6 +1594,7 @@ impl Client {
                 condstore: c("CONDSTORE") || c("QRESYNC"),
                 qresync: false,
                 preview: c("PREVIEW"),
+                list_status: c("LIST-STATUS"),
             },
             c("IDLE"),
             c("ENABLE"),
@@ -1714,6 +1749,37 @@ impl Client {
         self.sync_folder_changed(connection, folder).map(|_| ())
     }
 
+    /// Notes a look at `folder` that found nothing moved.
+    fn looked_at(&self, name: &str) {
+        if let Some(known) = self.state.lock().unwrap().folders.get_mut(name) {
+            known.synced = Some(now_secs());
+        }
+    }
+
+    /// Whether LIST-STATUS's `status` of `folder` (`list_statuses`) shows nothing moved since
+    /// its last look, so the look needs no SELECT: only with CONDSTORE, as `unchanged`.
+    fn stands_by_status(&self, folder: &Folder, status: &::imap::types::Mailbox) -> bool {
+        let now = Seen {
+            next: status.uid_next.unwrap_or(0),
+            exists: status.exists,
+            mod_seq: status.highest_mod_seq,
+        };
+        let validity = status.uid_validity.unwrap_or(0);
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        let still = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .is_some_and(|known| stands(known, validity, now));
+        if still {
+            self.looked_at(&folder.name);
+        }
+        still
+    }
+
     fn sync_folder_changed(&self, connection: &mut Connection, folder: &Folder) -> Result<bool> {
         let started = std::time::Instant::now();
         let lock = self.folder_lock(&folder.name);
@@ -1736,14 +1802,12 @@ impl Client {
             .get(&folder.name)
             .cloned()
             .unwrap_or_default();
-        let fresh = known.uid_validity != validity || known.uid_next == 0;
-        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
-        if !fresh && !uncounted && unchanged(&known, now) {
-            if let Some(known) = self.state.lock().unwrap().folders.get_mut(&folder.name) {
-                known.synced = Some(now_secs());
-            }
+        if stands(&known, validity, now) {
+            self.looked_at(&folder.name);
             return Ok(false);
         }
+        let fresh = known.uid_validity != validity || known.uid_next == 0;
+        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
         let mut touched: Vec<(String, bool)> = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
         // listed, except to threads already indexed elsewhere (a label they have, a reply).
@@ -2362,14 +2426,26 @@ impl Client {
 
     /// Whether `folder` has had mail since it was indexed: its UIDNEXT (STATUS, one line,
     /// no SELECT) is past the index's. Unknown (a failed STATUS) is no.
-    fn mail_came(&self, connection: &mut Connection, folder: &Folder) -> bool {
-        if connection.selected.as_deref() == Some(folder.name.as_str()) {
-            // STATUS is not for the selected folder (RFC 3501).
-            connection.selected = None;
-            let _ = connection.session.close();
-        }
-        let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
-            return false;
+    /// `listed` is what LIST-STATUS said of every folder, where it did (`list_statuses`).
+    fn mail_came(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        listed: Option<&HashMap<String, ::imap::types::Mailbox>>,
+    ) -> bool {
+        let next = match listed.and_then(|listed| listed.get(&folder.name)) {
+            Some(status) => status.uid_next,
+            None => {
+                if connection.selected.as_deref() == Some(folder.name.as_str()) {
+                    // STATUS is not for the selected folder (RFC 3501).
+                    connection.selected = None;
+                    let _ = connection.session.close();
+                }
+                let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
+                    return false;
+                };
+                status.uid_next
+            }
         };
         let known = self
             .state
@@ -2378,7 +2454,7 @@ impl Client {
             .folders
             .get(&folder.name)
             .map_or(0, |k| k.uid_next);
-        status.uid_next.is_some_and(|next| next > known)
+        next.is_some_and(|next| next > known)
     }
 
     /// Whether an unread message arriving in `folder` is mail filed away
@@ -4198,33 +4274,71 @@ impl Client {
             let prev_heard = *self.inbox_heard.lock().unwrap();
             let retrying = *self.inbox_retry.lock().unwrap();
             let quiet = heard.is_some() && prev_heard == heard && !retrying;
-            for folder in &folders {
-                let (indexed, due) = {
-                    let state = self.state.lock().unwrap();
-                    match state.folders.get(&folder.name) {
-                        Some(known) => (true, looked_long_ago(known.synced, now_secs())),
-                        None => (false, false),
-                    }
-                };
-                let look = Look {
-                    role: folder.role,
-                    indexed,
-                    due,
-                    everything,
-                    listening: heard.is_some(),
-                    quiet,
-                };
-                // Watched for filed mail: looked at when new mail came (its UIDNEXT moved).
-                let wanted = look.wanted()
-                    || (indexed
-                        && self.elsewhere.load(std::sync::atomic::Ordering::Relaxed)
-                        && self.files_mail(folder)
-                        && self.mail_came(connection, folder));
+            let elsewhere = self.elsewhere.load(std::sync::atomic::Ordering::Relaxed);
+            // With LIST-STATUS and CONDSTORE a look at a folder where nothing moved costs no
+            // command of its own, so every folder but the inbox (which IDLE watches) is
+            // looked at each time, not every `SLOW_SYNC`.
+            let cheap = connection.abilities.list_status && connection.abilities.condstore;
+            // Each folder: whether it is indexed, whether this look is for it, and whether
+            // it is watched for filed mail (looked at when its UIDNEXT moved).
+            let plan: Vec<(&Folder, bool, bool, bool)> = folders
+                .iter()
+                .map(|folder| {
+                    let (indexed, due) = {
+                        let state = self.state.lock().unwrap();
+                        match state.folders.get(&folder.name) {
+                            Some(known) => (
+                                true,
+                                (cheap && folder.role != Role::Inbox && known.mod_seq.is_some())
+                                    || looked_long_ago(known.synced, now_secs()),
+                            ),
+                            None => (false, false),
+                        }
+                    };
+                    let look = Look {
+                        role: folder.role,
+                        indexed,
+                        due,
+                        everything,
+                        listening: heard.is_some(),
+                        quiet,
+                    };
+                    let filed = indexed && elsewhere && self.files_mail(folder);
+                    (folder, indexed, look.wanted(), filed)
+                })
+                .collect();
+            // Two folders or more to ask (one, where looks are `cheap`): every folder's
+            // numbers in one command where the server can, so a folder where nothing moved
+            // needs no SELECT, and filed mail no STATUS of its own.
+            let asks = plan
+                .iter()
+                .filter(|(_, _, look, filed)| *look || *filed)
+                .count();
+            let items = if connection.abilities.condstore {
+                "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)"
+            } else {
+                "(UIDNEXT)"
+            };
+            let listed = list_statuses(
+                &mut connection.session,
+                connection.abilities.list_status && asks > usize::from(!cheap),
+                connection.selected.as_deref(),
+                items,
+            );
+            for (folder, indexed, look, filed) in plan {
+                let wanted = look || (filed && self.mail_came(connection, folder, listed.as_ref()));
                 if wanted {
-                    let changed = match self.sync_folder_changed(connection, folder) {
-                        Ok(changed) => changed,
-                        Err(error) if self.passed_over(folder, &error) => continue,
-                        Err(error) => return Err(error),
+                    let still = listed
+                        .as_ref()
+                        .and_then(|listed| listed.get(&folder.name))
+                        .is_some_and(|status| indexed && self.stands_by_status(folder, status));
+                    let changed = match still {
+                        true => false,
+                        false => match self.sync_folder_changed(connection, folder) {
+                            Ok(changed) => changed,
+                            Err(error) if self.passed_over(folder, &error) => continue,
+                            Err(error) => return Err(error),
+                        },
                     };
                     if folder.role == Role::Inbox {
                         let (next_heard, next_retry) = after_inbox_look(prev_heard, heard, changed);
@@ -5059,8 +5173,7 @@ impl Provider for Client {
         self.relabel_all(&items)
     }
 
-    /// Each folder's STATUS (MESSAGES UNSEEN), one folder at a time (`folder_by_folder`):
-    /// a request someone is waiting for goes between two.
+    /// Each folder's STATUS (MESSAGES UNSEEN) (`folder_by_folder`).
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         let Ok(folders) = self.with(true, |connection| self.folders(connection)) else {
             return HashMap::new();
@@ -5104,8 +5217,8 @@ impl Provider for Client {
     /// Junk and Archive are not the user's own, and Blocked's mail is put away. On Gmail's
     /// servers a message is in the folder of each of its labels, so there it is one search
     /// of All Mail instead; without All Mail (unticked in Gmail's "Show in IMAP"), the same
-    /// search in each label's folder (`gmail_elsewhere_by_folder`). One folder at a time:
-    /// a request someone is waiting for goes between two.
+    /// search in each label's folder (`gmail_elsewhere_by_folder`). Elsewhere, each
+    /// folder's STATUS UNSEEN (`folder_by_folder`).
     fn unread_elsewhere(&self) -> Result<u32> {
         let (folders, hierarchy) = self.with(true, |connection| {
             Ok((
@@ -5165,18 +5278,36 @@ impl Provider for Client {
 }
 
 impl Client {
-    /// STATUS `items` of each of `folders`, handed to `found` as it comes: each folder's on
-    /// the connection on its own (`with`), so a request someone is waiting for (the next
-    /// page, a change) goes between two folders rather than after all of them; opening a
-    /// message does not wait at all (`with_free`). A folder whose STATUS fails is left out;
-    /// a connection that fails stops it (what was found stays).
+    /// STATUS `items` of each of `folders`, handed to `found` as it comes: all in one
+    /// LIST-STATUS where the server has it, else each folder's on the connection on its own
+    /// (`with`), so a request someone is waiting for (the next page, a change) goes between
+    /// two folders rather than after all of them; opening a message does not wait at all
+    /// (`with_free`). A folder whose STATUS fails is left out; a connection that fails
+    /// stops it (what was found stays).
     fn folder_by_folder<'a>(
         &self,
         folders: impl IntoIterator<Item = &'a Folder>,
         items: &str,
         mut found: impl FnMut(&Folder, &::imap::types::Mailbox),
     ) {
+        // Every folder at once where the server can (`list_statuses`); the rest on their own.
+        let mut listed = self
+            .with(true, |connection| {
+                Ok(list_statuses(
+                    &mut connection.session,
+                    connection.abilities.list_status,
+                    connection.selected.as_deref(),
+                    items,
+                ))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         for folder in folders {
+            if let Some(status) = listed.remove(&folder.name) {
+                found(folder, &status);
+                continue;
+            }
             let status = self.with(true, |connection| {
                 if connection.selected.as_deref() == Some(folder.name.as_str()) {
                     // STATUS is not for the selected folder (RFC 3501).
@@ -8664,6 +8795,66 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_stands_only_as_indexed_with_every_attachment_looked_at() {
+        let mut counted = entry("<a@x>", "t1", 1, true);
+        counted.has_attachments = Some(false);
+        let known = Indexed {
+            uid_validity: 7,
+            uid_next: 50,
+            exists: Some(1),
+            mod_seq: Some(900),
+            messages: BTreeMap::from([(49, counted.clone())]),
+            ..Default::default()
+        };
+        let now = Seen {
+            next: 50,
+            exists: 1,
+            mod_seq: Some(900),
+        };
+        assert!(stands(&known, 7, now));
+        // Numbered anew, never looked at, a message's files not looked at, or a change.
+        assert!(!stands(&known, 8, now));
+        let unlooked = Indexed {
+            uid_next: 0,
+            ..known.clone()
+        };
+        assert!(!stands(&unlooked, 7, now));
+        let mut uncounted = known.clone();
+        uncounted.messages.get_mut(&49).unwrap().has_attachments = None;
+        assert!(!stands(&uncounted, 7, now));
+        assert!(!stands(&known, 7, Seen { next: 51, ..now }));
+    }
+
+    #[test]
+    fn every_folder_status_comes_in_one_list_status_where_the_server_has_it() {
+        let (mut session, sent) = scripted(
+            "* LIST () \"/\" INBOX\r\n* STATUS INBOX (MESSAGES 3 UIDNEXT 10 HIGHESTMODSEQ 5)\r\n\
+             * LIST () \"/\" Work\r\n* STATUS Work (MESSAGES 1 UIDNEXT 4 HIGHESTMODSEQ 2)\r\n\
+             * LIST (\\Noselect) \"/\" Old\r\na3 OK done\r\n",
+        );
+        let items = "(MESSAGES UIDNEXT HIGHESTMODSEQ)";
+        let listed = list_statuses(&mut session, true, Some("INBOX"), items).unwrap();
+        assert_eq!(
+            sent_after_sign_in(&sent),
+            "a3 LIST \"\" * RETURN (STATUS (MESSAGES UIDNEXT HIGHESTMODSEQ))"
+        );
+        // The selected folder goes on its own (STATUS is not for it); one with no STATUS too.
+        assert_eq!(listed.len(), 1);
+        let work = &listed["Work"];
+        assert_eq!(
+            (work.exists, work.uid_next, work.highest_mod_seq),
+            (1, Some(4), Some(2))
+        );
+
+        // Without LIST-STATUS nothing is sent; a refusal is none, for the folder-by-folder way.
+        let (mut session, sent) = scripted("");
+        assert!(list_statuses(&mut session, false, None, items).is_none());
+        assert_eq!(sent_after_sign_in(&sent), "");
+        let (mut session, _) = scripted("a3 BAD unknown\r\n");
+        assert!(list_statuses(&mut session, true, None, items).is_none());
+    }
+
+    #[test]
     fn the_count_says_when_messages_may_have_gone() {
         // 20, then 2 came: 22 means none went, 21 that one did.
         assert!(!may_have_gone(Some(20), 2, 22));
@@ -10555,6 +10746,68 @@ mod live {
         assert!(counts.contains_key("INBOX"));
     }
 
+    /// A look at every folder asks each one's numbers in one LIST-STATUS where the server
+    /// has it, and opens only the folders where something moved: a flag changed elsewhere
+    /// and mail filed there still come.
+    #[test]
+    #[ignore]
+    fn live_a_look_opens_only_the_folders_where_something_moved() {
+        let user = format!("ls{}@example.org", std::process::id());
+        let c = client(&user);
+        let names: Vec<String> = (0..10).map(|n| format!("Pile {n}")).collect();
+        c.with(false, |connection| {
+            for name in &names {
+                connection.session.create(name)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (n, name) in names.iter().enumerate() {
+            put(
+                &c,
+                name,
+                &mail(&format!("<ls{n}@x>"), "Filed", "", "Hi."),
+                false,
+            );
+        }
+        c.with(false, |connection| {
+            for folder in c.folders(connection)? {
+                c.sync_folder(connection, &folder)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        c.sync_watched(true).unwrap();
+        let before = commands_sent(&c);
+        c.sync_watched(true).unwrap();
+        let quiet = commands_since(&c, before);
+        assert!(
+            quiet <= 2,
+            "{quiet} commands for a look where nothing moved"
+        );
+
+        // Read on another device, and new mail filed: both come with the next look, as
+        // looks at folders where nothing moved cost nothing (not only every `SLOW_SYNC`).
+        let other = client(&user);
+        other
+            .with(false, |connection| {
+                connection.session.select("Pile 3")?;
+                connection.session.uid_store("1:*", "+FLAGS (\\Seen)")?;
+                Ok(())
+            })
+            .unwrap();
+        put(
+            &other,
+            "Pile 7",
+            &mail("<ls-new@x>", "Filed later", "", "Hi."),
+            false,
+        );
+        c.sync_watched(false).unwrap();
+        let state = c.state.lock().unwrap();
+        assert!(state.folders["Pile 3"].messages.values().all(|e| e.seen));
+        assert_eq!(state.folders["Pile 7"].messages.len(), 2);
+    }
+
     /// A message just sent comes with the next look for changes, also while IDLE listens
     /// (when Sent is otherwise looked at only every `SLOW_SYNC`).
     #[test]
@@ -11621,12 +11874,13 @@ mod live {
         assert!(!c.wait_for_change(Duration::from_secs(3)));
 
         // While IDLE listens and has heard nothing, a look opens no folder: only the NOOP
-        // that reads the tag is sent between the two.
+        // that reads the tag is sent between the two, and the LIST-STATUS that looks at
+        // the other folders.
         let at = changes.latest;
         let before = c.with(false, tag).unwrap();
         assert_eq!(c.history(&at).unwrap().latest, at);
         let after = c.with(false, tag).unwrap();
-        assert_eq!(after - before, 1, "the look sent commands");
+        assert_eq!(after - before, 2, "the look sent commands");
 
         // The client gone, the thread ends (and lets go of what it shared).
         let watch = c.watch.clone();
