@@ -42,7 +42,7 @@ pub use backfill::{
     Backfill, Pace, Progress, Step, Window, backfill_step, progress as backfill_progress,
 };
 pub use network::{
-    Page, Synced, attachment_flags, initial_page, messages_page, page, recheck, sync,
+    Page, Synced, attachment_flags, initial_page, messages_page, page, recheck, relist_kept, sync,
 };
 
 /// The schema's version, in `PRAGMA user_version`: 2 added `threads.authenticity`

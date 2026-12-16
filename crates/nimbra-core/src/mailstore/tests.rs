@@ -1766,3 +1766,27 @@ fn a_message_row_is_checked_again_with_its_conversation() {
     assert_eq!(a1.id, row("a", "a1"));
     remove_db(&db);
 }
+
+#[test]
+fn a_reload_puts_right_what_the_feed_never_named() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["Label_1"], 1_000), ("c", &["Label_1"], 3_000)]);
+    page(&*fake, &db, View::Label(0), Some("Label_1"), None, 10).unwrap();
+    let list = || {
+        ids(&db
+            .page(View::Label(0), Some("Label_1"), None, 10)
+            .unwrap()
+            .rows)
+    };
+    assert_eq!(list(), ["c", "a"]);
+    // Filed and taken out on the server, and the feed names neither.
+    fake.add(Fake::thread("b", &["Label_1"], now_ms() - DAY + 2_000));
+    fake.relabel("c", &["INBOX"], &["Label_1"]).unwrap();
+    changed(&fake, &[]);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(list(), ["c", "a"]);
+    assert!(relist_kept(&*fake, &db, View::Label(0), Some("Label_1"), false).unwrap());
+    assert_eq!(list(), ["b", "a"]);
+    assert!(!relist_kept(&*fake, &db, View::Label(1), Some("Label_2"), false).unwrap());
+    remove_db(&db);
+}

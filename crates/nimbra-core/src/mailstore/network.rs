@@ -882,32 +882,7 @@ fn relist(
 ) -> Result<Synced> {
     let (_, point) = client.profile()?;
     for listed in kept {
-        let (threads, next) = list(
-            client,
-            listed.messages,
-            listed.view,
-            listed.label_id.as_deref(),
-            FETCH,
-            None,
-        )?;
-        db.write(move |tx| {
-            tx.execute(
-                "UPDATE mailboxes SET stale = 1 WHERE name = ?1",
-                params![listed.name],
-            )?;
-            let cutoff = cutoff_of(tx)?;
-            land(
-                tx,
-                &listed.name,
-                listed.view,
-                &threads,
-                None,
-                next.as_deref(),
-                cutoff,
-                true,
-            )?;
-            Ok(())
-        })?;
+        relist_mailbox(client, db, listed)?;
     }
     db.write(move |tx| set_value(tx, HISTORY, &point))?;
     Ok(Synced {
@@ -915,6 +890,58 @@ fn relist(
         counts: (!count_ids.is_empty()).then(|| client.counts(count_ids)),
         ..Default::default()
     })
+}
+
+/// Lists a kept mailbox's first page afresh: its rows as the server has them now, and
+/// those the store had there that the server no longer lists taken out (`reconcile`); the
+/// rest is checked again as it is paged through.
+fn relist_mailbox(client: &mail::Client, db: &MailStore, listed: Mailbox) -> Result<()> {
+    let (threads, next) = list(
+        client,
+        listed.messages,
+        listed.view,
+        listed.label_id.as_deref(),
+        FETCH,
+        None,
+    )?;
+    db.write(move |tx| {
+        tx.execute(
+            "UPDATE mailboxes SET stale = 1 WHERE name = ?1",
+            params![listed.name],
+        )?;
+        let cutoff = cutoff_of(tx)?;
+        land(
+            tx,
+            &listed.name,
+            listed.view,
+            &threads,
+            None,
+            next.as_deref(),
+            cutoff,
+            true,
+        )?;
+        Ok(())
+    })
+}
+
+/// Checks a kept mailbox against the server, for when the user reloads it: its first page
+/// is listed afresh (`relist_mailbox`), so a row the store has wrong (a change the feed
+/// never named) is put right. Whether the store keeps it. Blocking (network).
+pub fn relist_kept(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    messages: bool,
+) -> Result<bool> {
+    let Some(name) = stored_name_of(view, label_id, messages) else {
+        return Ok(false);
+    };
+    let Some(kept) = db.read(move |db| mailbox(db, &name))? else {
+        return Ok(false);
+    };
+    relist_mailbox(client, db, kept)?;
+    Ok(true)
 }
 
 /// Each thread's row now, in the order of `ids`, `None` for one the server no longer has:
