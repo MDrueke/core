@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.83] - 2026-12-16
+
 ### Breaking
 - Keychain errors in an error's chain are `keyring_core::Error` (was `keyring::Error`): an app that tells them apart (`is::<keyring::Error>()`) checks `keyring_core::Error` instead. The variants are the same (`NoEntry`, `NoStorageAccess`, `PlatformFailure`).
 
