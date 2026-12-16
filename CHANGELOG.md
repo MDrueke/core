@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.87] - 2026-12-16
+
 ### Breaking
 - `mailstore::Progress` has two new fields, `messages` and `step_since` (below): code that builds one as a struct literal adds them, or ends with `..Default::default()`.
 - The offline queue holds `outbox::Action` rather than `mail::Change`: a change as before, labels added and taken off together (`Relabel`, a label or a move), a delete for good (`Delete`) or an emptied Trash or Spam (`Empty`). `Outbox::changes`, `outbox::queue_all`, `outbox::with_caught_up`, `leaving::Step::change` and `leaving::Changes::unsaved` take it; `outbox::queue` and `leaving::Steps::start` take anything that turns into one. A change is kept as before, so queues written by earlier versions still read. `catch_up` makes each batch with `Action::make_many`. Thanks, [kwinchester531](https://github.com/kwinchester531).
