@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.85] - 2026-12-16
+
 ### Breaking
 - `mail::Label` has a new field, `proton` (below): code that builds one as a struct literal adds `proton: None`, or uses `Label::new`. In Swift and Kotlin, `Label` gains `proton` with a default of `nil`/`null`, so existing calls still build.
 
