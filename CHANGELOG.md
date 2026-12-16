@@ -10,6 +10,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 - `Progress::messages`: how many rows of the messages' All Mail the fill has listed so far, so an app can say how far that step is (it was shown as the conversations' count, which does not move then). `Progress::stage()` names the step the fill is at ("listing conversations", "listing messages", "downloading messages"), and `Progress::step_since` says when the step under way started.
 - `Provider::fill_page`: how many rows the fill lists a step. 50 by default; 500 on IMAP, where a page is a pass over the whole index whatever its size, so a large account is listed in a tenth of the passes (a 30,000-conversation account's messages in about 60 steps rather than 600).
+- `Provider::watch_open(open)`: the mailbox the user has open, or none. IMAP looks at its folder with every check for changes, not only every five minutes, so a change made elsewhere (read on the phone) shows while it is open on servers without LIST-STATUS and CONDSTORE. The inbox (IDLE watches it), searches and mailboxes of several folders are left as they are. Gmail and JMAP ignore it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Changed
 - The fill says in the log what it is at when it starts and each time it moves on to another step, with how far it has come, and says any step that took a minute or more. Never anything of the mail itself.

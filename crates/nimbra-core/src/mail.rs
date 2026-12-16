@@ -2251,6 +2251,11 @@ pub trait Provider: Send + Sync {
     /// next looks at those folders. IMAP then asks each of them for new mail on every look;
     /// Gmail and JMAP report it anyway. Not blocking.
     fn watch_elsewhere(&self, _on: bool) {}
+    /// The mailbox the user has open (`None`: none of this account's), for a change made
+    /// to it elsewhere (read on the phone) to show while it is open: IMAP looks at its
+    /// folder on every look, not only every few minutes. Gmail and JMAP report every change
+    /// anyway. Not blocking.
+    fn watch_open(&self, _open: Option<(View, Option<&str>)>) {}
     /// A page of a mailbox's threads, newest first, and where the next page starts.
     fn threads_page(
         &self,

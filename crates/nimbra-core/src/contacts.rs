@@ -856,6 +856,9 @@ impl<P: Provider> Provider for Learning<P> {
     fn watch_elsewhere(&self, on: bool) {
         self.inner.watch_elsewhere(on)
     }
+    fn watch_open(&self, open: Option<(View, Option<&str>)>) {
+        self.inner.watch_open(open)
+    }
     fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
         self.inner.people_page(sent, page)
     }

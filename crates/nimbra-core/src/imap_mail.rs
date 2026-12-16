@@ -886,6 +886,8 @@ struct Look {
     due: bool,
     /// Every indexed folder is wanted (a reload).
     everything: bool,
+    /// It is the one the user has open (`Client::open_folder`).
+    open: bool,
     /// The IDLE connection is listening to the inbox.
     listening: bool,
     /// It has announced nothing since the inbox was last looked at.
@@ -893,15 +895,16 @@ struct Look {
 }
 
 impl Look {
-    /// The inbox, Sent and Drafts are looked at every time, other folders when due. While
-    /// the IDLE connection listens, the inbox only when it announced a change, and Sent
-    /// and Drafts only when due: what changes there comes from this app mostly, and the
-    /// rest within `SLOW_SYNC`. Each SELECT is a round trip, slow on a slow link.
+    /// The inbox, Sent and Drafts are looked at every time, other folders when due or open.
+    /// While the IDLE connection listens, the inbox only when it announced a change, and
+    /// Sent and Drafts only when due or open: what changes there comes from this app
+    /// mostly, and the rest within `SLOW_SYNC`. Each SELECT is a round trip, slow on a
+    /// slow link.
     fn wanted(&self) -> bool {
         if !self.indexed {
             return matches!(self.role, Role::Inbox | Role::Sent | Role::Drafts);
         }
-        if self.everything || self.due {
+        if self.everything || self.due || self.open {
             return true;
         }
         match self.role {
@@ -1291,6 +1294,9 @@ pub struct Client {
     /// What the server's IMAP ID said, once asked: whether it is Proton's
     /// (`says_proton`). Asked only of a server laid out as Bridge is.
     said_proton: Mutex<Option<bool>>,
+    /// The mailbox the user has open, its folder looked at on every look
+    /// (`Provider::watch_open`).
+    open: Mutex<Option<(View, Option<String>)>>,
     /// When each label was last counted (`Provider::count_clock`).
     clock: crate::listing::CountClock,
     /// The log already said Gmail's All Mail is not shown in IMAP (`unread_elsewhere`).
@@ -1513,6 +1519,7 @@ impl Client {
             elsewhere: std::sync::atomic::AtomicBool::new(false),
             proton: std::sync::atomic::AtomicBool::new(false),
             said_proton: Mutex::new(None),
+            open: Mutex::new(None),
             clock: crate::listing::CountClock::default(),
             no_all_mail_said: std::sync::atomic::AtomicBool::new(false),
             elsewhere_kept: Mutex::default(),
@@ -2453,6 +2460,22 @@ impl Client {
                 .cloned()
                 .collect(),
         )
+    }
+
+    /// The folder of the mailbox the user has open (`Provider::watch_open`), when it lists
+    /// from one: not the inbox, which IDLE watches, nor a search or a mailbox of many.
+    fn open_folder(&self, connection: &mut Connection) -> Result<Option<String>> {
+        let Some((view, label)) = self.open.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        if view.base() == View::Search {
+            return Ok(None);
+        }
+        let mut folders = self.view_folders(connection, view, label.as_deref())?;
+        Ok(match (folders.pop(), folders.is_empty()) {
+            (Some(folder), true) if folder.role != Role::Inbox => Some(folder.name),
+            _ => None,
+        })
     }
 
     /// The folders a mailbox lists from.
@@ -4473,6 +4496,7 @@ impl Client {
             // command of its own, so every folder but the inbox (which IDLE watches) is
             // looked at each time, not every `SLOW_SYNC`.
             let cheap = connection.abilities.list_status && connection.abilities.condstore;
+            let open = self.open_folder(connection)?;
             // Each folder: whether it is indexed, whether this look is for it, and whether
             // it is watched for filed mail (looked at when its UIDNEXT moved).
             let plan: Vec<(&Folder, bool, bool, bool)> = folders
@@ -4494,6 +4518,7 @@ impl Client {
                         indexed,
                         due,
                         everything,
+                        open: open.as_deref() == Some(folder.name.as_str()),
                         listening: heard.is_some(),
                         quiet,
                     };
@@ -4681,6 +4706,10 @@ impl Provider for Client {
     fn watch_elsewhere(&self, on: bool) {
         self.elsewhere
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn watch_open(&self, open: Option<(View, Option<&str>)>) {
+        *self.open.lock().unwrap() = open.map(|(view, label)| (view, label.map(String::from)));
     }
 
     fn wait_for_change(&self, timeout: Duration) -> bool {
@@ -9176,6 +9205,7 @@ mod tests {
             indexed: true,
             due: false,
             everything: false,
+            open: false,
             listening,
             quiet,
         };
@@ -9203,6 +9233,16 @@ mod tests {
             assert!(
                 Look {
                     everything: true,
+                    ..look(role, true, true)
+                }
+                .wanted()
+            );
+        }
+        // Open: each time, not only when due.
+        for role in [Role::Archive, Role::Sent] {
+            assert!(
+                Look {
+                    open: true,
                     ..look(role, true, true)
                 }
                 .wanted()
@@ -11582,6 +11622,61 @@ mod live {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Marked unread elsewhere in a folder looked at every few minutes (a server without
+    /// LIST-STATUS): the next look finds it while the folder is open, and only then.
+    #[test]
+    #[ignore]
+    fn live_the_open_folder_is_looked_at_each_time() {
+        let user = format!("o{}@example.org", std::process::id());
+        let c = client(&user);
+        let other = client(&user);
+        other.profile().unwrap();
+        let mut known = other.watch.known().unwrap();
+        known.after.retain(|a| a != "LIST-STATUS");
+        c.watch.keep_known(Some(known));
+        c.create_label("Ideas").unwrap();
+        put(&other, "Ideas", &mail("<o1@x>", "Note", "", "Hi"), true);
+        let label = c
+            .labels()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "Ideas")
+            .unwrap()
+            .id;
+        let (_, start) = c.profile().unwrap();
+        let (rows, _) = c
+            .threads_page(View::Label(0), Some(&label), 30, None)
+            .unwrap();
+        assert!(!rows[0].unread);
+        let at = c.history(&start).unwrap().latest;
+        let unread_elsewhere = || {
+            other
+                .with(false, |o| {
+                    Client::select(o, "Ideas")?;
+                    o.session.uid_store("1:*", "-FLAGS.SILENT (\\Seen)")?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        unread_elsewhere();
+        // Not open, and looked at moments ago: not yet.
+        assert!(c.history(&at).unwrap().threads.is_empty());
+        c.watch_open(Some((View::Label(0), Some(&label))));
+        let changes = c.history(&at).unwrap();
+        assert_eq!(changes.threads, vec![rows[0].id.clone()]);
+        assert!(c.summary(&rows[0].id, false).unwrap().unread);
+        // Another folder open: this one waits for its turn again.
+        c.watch_open(Some((View::Inbox, None)));
+        other
+            .with(false, |o| {
+                Client::select(o, "Ideas")?;
+                o.session.uid_store("1:*", "+FLAGS.SILENT (\\Seen)")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(c.history(&changes.latest).unwrap().threads.is_empty());
     }
 
     /// A message sent to oneself: read in Sent, unread in the Inbox. The row is unread, and
