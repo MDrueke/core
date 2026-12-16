@@ -10,12 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A label other than run-ci runs alone (and skips everything), so it never cancels the real run.
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'run-ci' && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   # Pull requests from people outside .github/VOUCHED.td wait for the run-ci label.
   vouch:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-ci'
     uses: ./.github/workflows/vouch-gate.yml
 
   check:
