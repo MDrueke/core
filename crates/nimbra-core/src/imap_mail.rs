@@ -2426,6 +2426,20 @@ impl Client {
         Ok(self.gmail_way(&folders).unwrap_or_else(|| capped(&folders)))
     }
 
+    /// The folders a row's labels are read from: every one but Trash and Junk (on Gmail's
+    /// servers its own few, `gmail_way`), of those indexed so far; none is indexed for it.
+    /// As many as the feed reads (`Provider::summaries`), so a row listed and kept never
+    /// leaves out a folder past `label_folders`' limit, and takes the thread out of it.
+    fn row_folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
+        let folders = self.folders(connection)?;
+        Ok(self.gmail_way(&folders).unwrap_or_else(|| {
+            folders
+                .into_iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk))
+                .collect()
+        }))
+    }
+
     /// Gmail's own folders, where it has All Mail: the inbox, Sent, Drafts and All Mail.
     /// `None` elsewhere.
     fn gmail_way(&self, folders: &[Folder]) -> Option<Vec<Folder>> {
@@ -2921,7 +2935,7 @@ impl Client {
     ) -> Result<Vec<Folder>> {
         let mut wanted = self.view_folders(connection, view, label_id)?;
         // A thread's other messages (your replies in Sent, its labels) come from these.
-        for folder in self.label_folders(connection)? {
+        for folder in self.row_folders(connection)? {
             if !wanted.iter().any(|f| f.name == folder.name) {
                 wanted.push(folder);
             }
@@ -3182,16 +3196,10 @@ impl Client {
             return Ok(Vec::new());
         };
         let folders = self.search_places(connection, &query)?;
-        // A row's labels: every folder indexed so far but Trash and Junk (Gmail's servers:
-        // its own few), and Trash and Spam too when the search looks there. None is indexed
-        // for this: a large account's folders would take minutes the first time.
-        let every = self.folders(connection)?;
-        let mut all = self.gmail_way(&every).unwrap_or_else(|| {
-            every
-                .into_iter()
-                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk))
-                .collect()
-        });
+        // A row's labels (`row_folders`), and Trash and Spam too when the search looks
+        // there. None is indexed for this: a large account's folders would take minutes the
+        // first time.
+        let mut all = self.row_folders(connection)?;
         for folder in &folders {
             if !all.iter().any(|f| f.name == folder.name) {
                 all.push(folder.clone());
@@ -10965,6 +10973,45 @@ mod live {
         assert!(found[0].loaded);
         assert_eq!(db.counts().unwrap(), (2, 2));
         std::fs::remove_file(db.path()).ok();
+    }
+
+    /// A conversation in a folder past the first sixty-odd, with your reply in Sent: listed
+    /// in Sent, its row still says that folder, so keeping the row there (the mail kept on
+    /// the device) leaves it in the folder rather than taking it out.
+    #[test]
+    #[ignore]
+    fn live_a_row_listed_elsewhere_keeps_a_far_folders_label() {
+        let user = format!("r{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        for n in 0..MAX_LABEL_FOLDERS + 10 {
+            c.create_label(&format!("F{n:03}")).unwrap();
+        }
+        // One the server lists past the limit (`label_folders`).
+        let near = c.with(false, |conn| c.label_folders(conn)).unwrap();
+        let far = (0..MAX_LABEL_FOLDERS + 10)
+            .map(|n| format!("F{n:03}"))
+            .find(|name| !near.iter().any(|f| &f.name == name))
+            .unwrap();
+        put(&c, &far, &mail("<idea@x>", "Idea", "", "A thought."), false);
+        let reply = mail("<re@x>", "Re: Idea", "References: <idea@x>\r\n", "Yes.")
+            .replace("23 Nov 2026 10:00", "23 Nov 2026 11:00");
+        put(&c, "Sent", &reply, true);
+        let label = c
+            .labels()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == far)
+            .unwrap()
+            .id;
+        // Opened: the folder is indexed.
+        let (rows, _) = c
+            .threads_page(View::Label(0), Some(&label), 20, None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (rows, _) = c.threads_page(View::Sent, None, 20, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].labels.contains(&label), "{:?}", rows[0].labels);
+        assert!(View::Label(0).takes(&rows[0], Some(&label)));
     }
 
     #[test]

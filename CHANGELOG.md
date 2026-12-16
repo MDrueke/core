@@ -14,6 +14,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - The fill says in the log what it is at when it starts and each time it moves on to another step, with how far it has come, and says any step that took a minute or more. Never anything of the mail itself.
 
+### Fixed
+- IMAP: a row listed in the inbox, Sent or Trash read its labels from the first 66 folders only, while the change feed reads every folder indexed. On an account with more folders, keeping such a row in the mail store took its conversation out of a folder past the limit, so that folder listed only some of its mail (a conversation with your reply in Sent, for one). A row's labels now come from every folder indexed but Trash and Junk, as search already had them. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.86] - 2026-12-16
 
 ### Added
