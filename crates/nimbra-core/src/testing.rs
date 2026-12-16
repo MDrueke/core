@@ -615,6 +615,7 @@ impl Provider for Fake {
             id: format!("Label_{}", self.serial.fetch_add(1, Ordering::SeqCst)),
             name: name.to_string(),
             color: None,
+            proton: None,
         };
         locked(&self.labels).push(label.clone());
         Ok(label)

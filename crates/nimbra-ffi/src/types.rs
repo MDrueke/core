@@ -260,6 +260,28 @@ pub struct Label {
     /// server keeps it (Gmail's labels). `None` for none. Set with `set_label_color`.
     #[uniffi(default = None)]
     pub color: Option<String>,
+    /// On Proton Mail Bridge, which of its places it is in: its folders or its labels.
+    /// `name` is the whole one ("Folders/Work"); show it without Bridge's part ("Work").
+    /// `None` on any other server.
+    #[uniffi(default = None)]
+    pub proton: Option<ProtonPlace>,
+}
+
+/// Proton Mail Bridge's two places for the user's own (`mail::Proton`): its folders, a
+/// message in one at most, and its labels, any number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ProtonPlace {
+    Folders,
+    Labels,
+}
+
+impl From<mail::Proton> for ProtonPlace {
+    fn from(place: mail::Proton) -> Self {
+        match place {
+            mail::Proton::Folders => ProtonPlace::Folders,
+            mail::Proton::Labels => ProtonPlace::Labels,
+        }
+    }
 }
 
 /// One colour an account or a label can be given (`color_palette`).
@@ -1378,6 +1400,7 @@ impl From<mail::Label> for Label {
             id: label.id,
             name: label.name,
             color: label.color,
+            proton: label.proton.map(ProtonPlace::from),
         }
     }
 }

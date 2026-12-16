@@ -1813,6 +1813,12 @@ pub struct Label {
     /// the device (`Settings::label_colors`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// On Proton Mail Bridge, which of its two places it is in: its folders ("Folders/Work",
+    /// where a message is in one at most) or its labels ("Labels/Todo", any number). Its
+    /// name is the whole one; `Proton::shown` is it without Bridge's part. `None` on any
+    /// other server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton: Option<Proton>,
 }
 
 impl Label {
@@ -1822,6 +1828,62 @@ impl Label {
             id: id.into(),
             name: name.into(),
             color: None,
+            proton: None,
+        }
+    }
+}
+
+/// Proton Mail Bridge's two places for the user's own mailboxes. Bridge lists "Folders" and
+/// "Labels" themselves as not selectable, with each of the user's folders inside the first
+/// ("Folders/Work") and each label inside the second ("Labels/Todo"). A message is in one
+/// folder at most (the inbox, Archive, Sent, Spam and Trash are folders too) and has any
+/// number of labels: copied into a label it keeps its folder, and taken out of one it
+/// loses that label alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proton {
+    Folders,
+    Labels,
+}
+
+impl Proton {
+    pub const BOTH: [Proton; 2] = [Proton::Folders, Proton::Labels];
+
+    /// Its name on the server, which its mailboxes' names start with, then "/".
+    pub fn holder(self) -> &'static str {
+        match self {
+            Proton::Folders => "Folders",
+            Proton::Labels => "Labels",
+        }
+    }
+
+    /// The one named `name` on the server.
+    pub fn named(name: &str) -> Option<Proton> {
+        Self::BOTH.into_iter().find(|place| place.holder() == name)
+    }
+
+    /// Which of the two a mailbox is in, and its name there: (Folders, "Work/Clients") for
+    /// "Folders/Work/Clients". None for the two themselves and anything else.
+    pub fn part(name: &str) -> Option<(Proton, &str)> {
+        Self::BOTH.into_iter().find_map(|place| {
+            let rest = name.strip_prefix(place.holder())?.strip_prefix('/')?;
+            (!rest.is_empty()).then_some((place, rest))
+        })
+    }
+
+    /// A mailbox's name as the apps show it: without Bridge's part ("Work" for
+    /// "Folders/Work"); any other name as it is.
+    pub fn shown(name: &str) -> &str {
+        Self::part(name).map_or(name, |(_, rest)| rest)
+    }
+
+    /// `name` (a path, "Work" or "Work/Clients") inside this one: "Folders/Work". One
+    /// already inside either stays as it is.
+    pub fn inside(self, name: &str) -> String {
+        if Self::part(name).is_some() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", self.holder())
         }
     }
 }
@@ -3561,6 +3623,32 @@ mod tests {
         for bad in ["", "hello", "a@b.co>\r\nBcc: c@d.co", "Ana <a@b.co>"] {
             assert!(from_header(&person("Ana", bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn proton_bridges_folders_and_labels_are_named_without_its_part() {
+        assert_eq!(
+            Proton::part("Folders/Work/Clients"),
+            Some((Proton::Folders, "Work/Clients"))
+        );
+        assert_eq!(Proton::part("Labels/Todo"), Some((Proton::Labels, "Todo")));
+        assert_eq!(Proton::part("Labels"), None);
+        assert_eq!(Proton::part("Labels/"), None);
+        assert_eq!(Proton::part("folders/Work"), None);
+        assert_eq!(Proton::named("Folders"), Some(Proton::Folders));
+        assert_eq!(Proton::shown("Folders/Work"), "Work");
+        assert_eq!(Proton::shown("Archive"), "Archive");
+        assert_eq!(
+            Proton::Folders.inside("Work/Clients"),
+            "Folders/Work/Clients"
+        );
+        assert_eq!(Proton::Folders.inside("Labels/Todo"), "Labels/Todo");
+        let label: Label =
+            serde_json::from_str(r#"{"id":"f1","name":"Labels/Todo","proton":"labels"}"#).unwrap();
+        assert_eq!(label.proton, Some(Proton::Labels));
+        // Kept before there was a place: none.
+        let label: Label = serde_json::from_str(r#"{"id":"f1","name":"Work"}"#).unwrap();
+        assert_eq!(label.proton, None);
     }
 
     #[test]

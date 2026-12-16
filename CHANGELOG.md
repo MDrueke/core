@@ -4,6 +4,16 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `mail::Label` has a new field, `proton` (below): code that builds one as a struct literal adds `proton: None`, or uses `Label::new`. In Swift and Kotlin, `Label` gains `proton` with a default of `nil`/`null`, so existing calls still build.
+
+### Added
+- Proton Mail Bridge support. The IMAP engine knows Bridge by its folders (`Folders` and `Labels` at the top, neither selectable) and by its IMAP `ID`, which has to name Proton (a server with the same folders, such as Dovecot holding mail copied from Proton, is not Bridge), and each label it lists says which of the two it is in: `mail::Label::proton`, `Some(mail::Proton::Folders)` for "Folders/Work" and `Some(mail::Proton::Labels)` for "Labels/Todo", `None` on every other server. `mail::Proton::shown` gives a name without Bridge's part ("Work"), and `part`, `named`, `holder` and `inside` the rest. Swift and Kotlin: `Label.proton`, a `ProtonPlace`. On Bridge, `create_label` makes a folder unless the name starts with `Labels/` (`"Labels/Todo"` makes a label); a label cannot nest, and a rename cannot turn a folder into a label or a label into a folder. Thanks, [chrisonline](https://github.com/chrisonline).
+
+### Fixed
+- **Proton Mail Bridge: a label no longer moves the message out of its folder.** Bridge keeps each message in one folder and in any number of labels. Once Bridge was seen moving a copy into a folder, every change afterwards was treated as a move, so giving a conversation a label took it out of the Inbox, and archiving one with a label expunged its Inbox copy. Now a label is copied in beside the message and taken off by expunging only that label's copy, and a folder (the Inbox, Archive, Trash, Spam and `Folders/…`) is always a move that leaves the labels alone. A folder made or renamed without `Folders/` or `Labels/` in its name goes in `Folders`, as Bridge makes none outside them. A label's copy that is the only one known of its message is never expunged: it moves to Archive instead. Thanks, [chrisonline](https://github.com/chrisonline).
+- `listing::same_labels` compares a label's Bridge place too, so labels kept from before an app knew it (with none) are replaced by the ones listed now.
+
 ## [0.1.84] - 2026-12-16
 
 ### Added

@@ -6588,6 +6588,12 @@ public struct Label: Equatable, Hashable {
      * server keeps it (Gmail's labels). `None` for none. Set with `set_label_color`.
      */
     public var color: String?
+    /**
+     * On Proton Mail Bridge, which of its places it is in: its folders or its labels.
+     * `name` is the whole one ("Folders/Work"); show it without Bridge's part ("Work").
+     * `None` on any other server.
+     */
+    public var proton: ProtonPlace?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -6595,10 +6601,16 @@ public struct Label: Equatable, Hashable {
         /**
          * Its colour (`#rrggbb`), as the Mac shows it: picked on this device, else as the
          * server keeps it (Gmail's labels). `None` for none. Set with `set_label_color`.
-         */color: String? = nil) {
+         */color: String? = nil, 
+        /**
+         * On Proton Mail Bridge, which of its places it is in: its folders or its labels.
+         * `name` is the whole one ("Folders/Work"); show it without Bridge's part ("Work").
+         * `None` on any other server.
+         */proton: ProtonPlace? = nil) {
         self.id = id
         self.name = name
         self.color = color
+        self.proton = proton
     }
 
     
@@ -6619,7 +6631,8 @@ public struct FfiConverterTypeLabel: FfiConverterRustBuffer {
             try Label(
                 id: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
-                color: FfiConverterOptionString.read(from: &buf)
+                color: FfiConverterOptionString.read(from: &buf), 
+                proton: FfiConverterOptionTypeProtonPlace.read(from: &buf)
         )
     }
 
@@ -6627,6 +6640,7 @@ public struct FfiConverterTypeLabel: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterOptionString.write(value.color, into: &buf)
+        FfiConverterOptionTypeProtonPlace.write(value.proton, into: &buf)
     }
 }
 
@@ -11946,6 +11960,76 @@ public func FfiConverterTypeNimbraError_lift(_ buf: RustBuffer) throws -> Nimbra
 
 
 /**
+ * Proton Mail Bridge's two places for the user's own (`mail::Proton`): its folders, a
+ * message in one at most, and its labels, any number.
+ */
+
+public enum ProtonPlace: Equatable, Hashable {
+    
+    case folders
+    case labels
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ProtonPlace: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeProtonPlace: FfiConverterRustBuffer {
+    typealias SwiftType = ProtonPlace
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProtonPlace {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .folders
+        
+        case 2: return .labels
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ProtonPlace, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .folders:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .labels:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProtonPlace_lift(_ buf: RustBuffer) throws -> ProtonPlace {
+    return try FfiConverterTypeProtonPlace.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeProtonPlace_lower(_ value: ProtonPlace) -> RustBuffer {
+    return FfiConverterTypeProtonPlace.lower(value)
+}
+
+
+
+/**
  * Which APNs environment the device token is for (the app's provisioning profile says).
  */
 
@@ -13693,6 +13777,30 @@ fileprivate struct FfiConverterOptionTypeMessageBin: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMessageBin.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeProtonPlace: FfiConverterRustBuffer {
+    typealias SwiftType = ProtonPlace?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeProtonPlace.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeProtonPlace.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

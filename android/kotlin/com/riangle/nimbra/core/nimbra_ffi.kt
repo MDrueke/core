@@ -9690,6 +9690,13 @@ data class Label (
      * server keeps it (Gmail's labels). `None` for none. Set with `set_label_color`.
      */
     var `color`: kotlin.String? = null 
+    , 
+    /**
+     * On Proton Mail Bridge, which of its places it is in: its folders or its labels.
+     * `name` is the whole one ("Folders/Work"); show it without Bridge's part ("Work").
+     * `None` on any other server.
+     */
+    var `proton`: ProtonPlace? = null 
     
 ){
     
@@ -9709,19 +9716,22 @@ public object FfiConverterTypeLabel: FfiConverterRustBuffer<Label> {
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeProtonPlace.read(buf),
         )
     }
 
     override fun allocationSize(value: Label) = (
             FfiConverterString.allocationSize(value.`id`) +
             FfiConverterString.allocationSize(value.`name`) +
-            FfiConverterOptionalString.allocationSize(value.`color`)
+            FfiConverterOptionalString.allocationSize(value.`color`) +
+            FfiConverterOptionalTypeProtonPlace.allocationSize(value.`proton`)
     )
 
     override fun write(value: Label, buf: ByteBuffer) {
             FfiConverterString.write(value.`id`, buf)
             FfiConverterString.write(value.`name`, buf)
             FfiConverterOptionalString.write(value.`color`, buf)
+            FfiConverterOptionalTypeProtonPlace.write(value.`proton`, buf)
     }
 }
 
@@ -14008,6 +14018,44 @@ public object FfiConverterTypeNimbraError : FfiConverterRustBuffer<NimbraExcepti
 
 
 /**
+ * Proton Mail Bridge's two places for the user's own (`mail::Proton`): its folders, a
+ * message in one at most, and its labels, any number.
+ */
+
+enum class ProtonPlace {
+    
+    FOLDERS,
+    LABELS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeProtonPlace: FfiConverterRustBuffer<ProtonPlace> {
+    override fun read(buf: ByteBuffer) = try {
+        ProtonPlace.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ProtonPlace) = 4UL
+
+    override fun write(value: ProtonPlace, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
  * Which APNs environment the device token is for (the app's provisioning profile says).
  */
 
@@ -15522,6 +15570,38 @@ public object FfiConverterOptionalTypeMessageBin: FfiConverterRustBuffer<Message
         } else {
             buf.put(1)
             FfiConverterTypeMessageBin.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeProtonPlace: FfiConverterRustBuffer<ProtonPlace?> {
+    override fun read(buf: ByteBuffer): ProtonPlace? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeProtonPlace.read(buf)
+    }
+
+    override fun allocationSize(value: ProtonPlace?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeProtonPlace.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ProtonPlace?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeProtonPlace.write(value, buf)
         }
     }
 }

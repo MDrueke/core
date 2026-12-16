@@ -1113,12 +1113,14 @@ pub fn find_kept(store: &crate::store::Store, thread_id: &str) -> Option<Row> {
         .find(|row| row.id.as_deref() == Some(thread_id))
 }
 
-/// The same labels under the same names, in any order: a label made or renamed elsewhere
-/// is a change.
+/// The same labels under the same names (and on Proton Mail Bridge in the same places), in
+/// any order: a label made or renamed elsewhere is a change.
 pub fn same_labels(a: &[Label], b: &[Label]) -> bool {
     a.len() == b.len()
-        && a.iter()
-            .all(|x| b.iter().any(|y| y.id == x.id && y.name == x.name))
+        && a.iter().all(|x| {
+            b.iter()
+                .any(|y| y.id == x.id && y.name == x.name && y.proton == x.proton)
+        })
 }
 
 /// Labels as they are listed: by name, in any case.
@@ -1509,6 +1511,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             color: None,
+            proton: None,
         };
         let labels = [
             label("1", "Finance"),
@@ -2016,6 +2019,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             color: None,
+            proton: None,
         };
         let one = [label("L1", "Receipts"), label("L2", "Travel")];
         let two = [label("L9", "receipts"), label("L1", "Work")];
@@ -2287,6 +2291,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             color: None,
+            proton: None,
         }
     }
 
@@ -2336,6 +2341,13 @@ mod tests {
         let renamed = [label("Label_1", "Blocked"), label("Label_2", "Soon")];
         assert!(!same_labels(&here, &renamed));
         assert!(!same_labels(&here, &here[..1]));
+        // Known now to be in Proton Mail Bridge's Folders or Labels: kept from before
+        // without it, the list is not the same.
+        let placed = here.clone().map(|l| crate::mail::Label {
+            proton: Some(crate::mail::Proton::Folders),
+            ..l
+        });
+        assert!(!same_labels(&here, &placed));
         assert_eq!(
             label_named(&here, " later ").map(|l| l.id.as_str()),
             Some("Label_2")
