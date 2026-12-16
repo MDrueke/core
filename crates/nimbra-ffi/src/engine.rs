@@ -1125,7 +1125,7 @@ impl Engine {
                 Ok(()) => ThreadOutcome::Done,
                 // Offline, or the server too busy for it now: it waits.
                 Err(error) if mail::retry_later(&error) => {
-                    waiting.push((id.clone(), change));
+                    waiting.push((id.clone(), change.into()));
                     ThreadOutcome::Queued
                 }
                 Err(error) => ThreadOutcome::Failed {

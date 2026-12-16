@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
 use crate::mail;
+use crate::outbox::Action;
 use crate::scheduled::{self, Scheduled};
 use crate::sending::{self, Job};
 use crate::store::Store;
@@ -60,7 +61,7 @@ pub enum End {
 pub struct Step {
     pub account: String,
     pub id: String,
-    pub change: mail::Change,
+    pub change: Action,
     before: Mutex<Option<Arc<Step>>>,
     end: Mutex<Option<End>>,
     ended: Condvar,
@@ -69,7 +70,12 @@ pub struct Step {
 impl Step {
     /// Waits for the thread's change before it, then makes this one. Blocking.
     pub fn run(&self, client: &mail::Client) -> anyhow::Result<()> {
-        self.run_with(|| client.change(&self.id, self.change))
+        self.run_with(|| {
+            self.change
+                .make_many(client, std::slice::from_ref(&self.id))
+                .pop()
+                .expect("one result for one thread")
+        })
     }
 
     fn run_with(&self, make: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -83,11 +89,11 @@ impl Step {
     /// still waits for its thread's change before it. One result for each, in order.
     /// Blocking.
     pub fn run_all(steps: &[Arc<Step>], client: &mail::Client) -> Vec<anyhow::Result<()>> {
-        let Some(change) = steps.first().map(|step| step.change) else {
+        let Some(change) = steps.first().map(|step| step.change.clone()) else {
             return Vec::new();
         };
         debug_assert!(steps.iter().all(|step| step.change == change));
-        Self::run_all_with(steps, |ids| client.change_many(ids, change))
+        Self::run_all_with(steps, |ids| change.make_many(client, ids))
     }
 
     fn run_all_with<S: std::borrow::Borrow<Step>>(
@@ -156,7 +162,8 @@ impl Step {
 pub struct Steps(Vec<Arc<Step>>);
 
 impl Steps {
-    pub fn start(&mut self, account: String, id: String, change: mail::Change) -> Arc<Step> {
+    pub fn start(&mut self, account: String, id: String, change: impl Into<Action>) -> Arc<Step> {
+        let change = change.into();
         let before = self
             .0
             .iter()
@@ -220,7 +227,7 @@ pub struct Changes {
     pub account: String,
     pub store: Option<Arc<Store>>,
     /// Made offline before the store was open, so not on disk yet.
-    pub unsaved: Vec<(String, mail::Change)>,
+    pub unsaved: Vec<(String, Action)>,
     pub steps: Vec<Arc<Step>>,
 }
 
@@ -330,7 +337,7 @@ impl Unfinished {
 /// An account's offline queue as quitting leaves it.
 struct Queue {
     store: Arc<Store>,
-    before: Vec<(String, mail::Change)>,
+    before: Vec<(String, Action)>,
     steps: Vec<Arc<Step>>,
 }
 
@@ -361,14 +368,24 @@ impl Queue {
             self.steps
                 .iter()
                 .filter(|step| step.end() != Some(End::Through))
-                .map(|step| (step.id.clone(), step.change)),
+                .map(|step| (step.id.clone(), step.change.clone())),
         );
         let saved = self
             .store
             .update("outbox", |outbox: &mut crate::outbox::Outbox| {
                 outbox.changes = all
             });
-        if saved.is_err() {
+        // Through, or in the queue now: not for the next run to make again (`outbox::recover`).
+        let settled = || {
+            let steps = self.steps.iter();
+            crate::outbox::settled_now(
+                &self.store,
+                steps
+                    .map(|step| (step.id.clone(), step.change.clone()))
+                    .collect(),
+            )
+        };
+        if saved.is_err() || settled().is_err() {
             eprintln!("nimbra: could not save the offline queue");
         }
     }
@@ -438,7 +455,9 @@ mod tests {
     fn quitting_keeps_what_was_queued_while_the_stored_queue_was_read_after_it() {
         let (store, release) = Store::temp_held();
         let mut stored = crate::outbox::Outbox::default();
-        stored.changes.push(("a".into(), mail::Change::Archive));
+        stored
+            .changes
+            .push(("a".into(), mail::Change::Archive.into()));
         store.save_soon("outbox", stored);
         let quitting = std::thread::spawn({
             let store = store.clone();
@@ -446,7 +465,7 @@ mod tests {
                 Queue::keep(Changes {
                     account: String::new(),
                     store: Some(store),
-                    unsaved: vec![("b".into(), mail::Change::MarkRead)],
+                    unsaved: vec![("b".into(), mail::Change::MarkRead.into())],
                     steps: Vec::new(),
                 })
                 .is_some()

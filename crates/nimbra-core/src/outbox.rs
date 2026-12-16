@@ -29,10 +29,56 @@ pub const TRIES: u32 = 4;
 /// The longest a sent message can still be taken back.
 pub const LONGEST_UNDO: Duration = Duration::from_secs(60);
 
+/// Something done to a thread that waits for the server, or is on its way to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    /// Labels added and taken off in one change: a label, or a move (`Provider::relabel`).
+    Relabel {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// Deleted for good (`Provider::delete_thread`).
+    Delete,
+    /// Everything in Trash or Spam deleted for good (`Provider::empty_bin`). Its thread id
+    /// is empty.
+    Empty(mail::Bin),
+    /// Read, star, archive, trash, spam and their undos. Untagged, as earlier versions kept
+    /// them, so queues they left still read.
+    #[serde(untagged)]
+    Change(mail::Change),
+}
+
+impl From<mail::Change> for Action {
+    fn from(change: mail::Change) -> Self {
+        Action::Change(change)
+    }
+}
+
+impl Action {
+    /// Makes it to each of `ids`, in one request where the provider can. One result for
+    /// each, in order. Blocking (network).
+    pub fn make_many(&self, client: &mail::Client, ids: &[String]) -> Vec<anyhow::Result<()>> {
+        fn names(labels: &[String]) -> Vec<&str> {
+            labels.iter().map(String::as_str).collect()
+        }
+        match self {
+            Action::Change(change) => client.change_many(ids, *change),
+            Action::Relabel { add, remove } => {
+                client.relabel_many(ids, &names(add), &names(remove))
+            }
+            Action::Delete => ids.iter().map(|id| client.delete_thread(id)).collect(),
+            Action::Empty(bin) => ids
+                .iter()
+                .map(|_| client.empty_bin(*bin).map(drop))
+                .collect(),
+        }
+    }
+}
+
 /// Changes and messages made while offline, sent once the server can be reached again.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Outbox {
-    pub changes: Vec<(String, mail::Change)>,
+    pub changes: Vec<(String, Action)>,
     /// Only as earlier versions saved it: waiting mail has records of its own now (see
     /// `sending`), and these become such records when the store opens.
     #[serde(default)]
@@ -46,16 +92,98 @@ pub fn load(store: &Store) -> Outbox {
 
 /// Puts a change that could not be made into the account's offline queue, after what waits
 /// there. Blocking (disk).
-pub fn queue(store: &Store, thread_id: &str, change: mail::Change) -> anyhow::Result<()> {
+pub fn queue(store: &Store, thread_id: &str, change: impl Into<Action>) -> anyhow::Result<()> {
     store.update(RECORD, |outbox: &mut Outbox| {
-        outbox.changes.push((thread_id.to_string(), change))
+        outbox.changes.push((thread_id.to_string(), change.into()))
     })?;
     Ok(())
 }
 
 /// `queue` for many changes, in one write. Blocking (disk).
-pub fn queue_all(store: &Store, changes: Vec<(String, mail::Change)>) -> anyhow::Result<()> {
+pub fn queue_all(store: &Store, changes: Vec<(String, Action)>) -> anyhow::Result<()> {
     store.update(RECORD, |outbox: &mut Outbox| outbox.changes.extend(changes))?;
+    Ok(())
+}
+
+/// The record of changes on their way to the server (`setting_out`).
+pub const ON_THE_WAY: &str = "on-the-way";
+
+/// Changes on their way to the server, each with the run of the app that sent it.
+#[derive(Default, Serialize, Deserialize)]
+struct OnTheWay(Vec<(u64, String, Action)>);
+
+/// This run of the app, to tell the changes it sent from those an earlier run left.
+fn this_run() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        let mut run = [0u8; 8];
+        getrandom::fill(&mut run).ok();
+        u64::from_le_bytes(run)
+    })
+}
+
+/// Writes changes down before they go to the server, so that one the app never hears back
+/// about (it crashed, was forced to quit, or lost power) is not lost: the next run queues
+/// it (`recover`). Blocking (disk).
+pub fn setting_out(store: &Store, changes: &[(String, Action)]) -> anyhow::Result<()> {
+    let run = this_run();
+    store.update(ON_THE_WAY, |on: &mut OnTheWay| {
+        let changes = changes.iter().cloned();
+        on.0.extend(changes.map(|(id, change)| (run, id, change)))
+    })?;
+    Ok(())
+}
+
+/// Takes changes that `setting_out` wrote down off the record once they are settled: made,
+/// refused, or in the offline queue (handed to the writer before this).
+pub fn settled(store: &Arc<Store>, changes: Vec<(String, Action)>) {
+    let run = this_run();
+    drop(store.update_soon(ON_THE_WAY, move |on: &mut OnTheWay| {
+        on.take_off(run, changes)
+    }));
+}
+
+/// `settled`, at once: quitting has put those that are not through in the offline queue
+/// (`leaving`). Blocking (disk).
+pub fn settled_now(store: &Store, changes: Vec<(String, Action)>) -> anyhow::Result<()> {
+    let run = this_run();
+    store.update(ON_THE_WAY, |on: &mut OnTheWay| on.take_off(run, changes))?;
+    Ok(())
+}
+
+impl OnTheWay {
+    fn take_off(&mut self, run: u64, changes: Vec<(String, Action)>) {
+        for (id, change) in changes {
+            if let Some(at) = self
+                .0
+                .iter()
+                .position(|(r, i, c)| *r == run && *i == id && *c == change)
+            {
+                self.0.remove(at);
+            }
+        }
+    }
+}
+
+/// Puts the changes an earlier run sent but never heard back about into the offline queue,
+/// after what waits there, to be made again: making a change twice does no harm. Call it
+/// as the store opens, before the queue is read. Blocking (disk).
+pub fn recover(store: &Store) -> anyhow::Result<()> {
+    recover_for(store, this_run())
+}
+
+fn recover_for(store: &Store, run: u64) -> anyhow::Result<()> {
+    let Some(on) = store.load::<OnTheWay>(ON_THE_WAY) else {
+        return Ok(());
+    };
+    let left: Vec<_> = on.0.into_iter().filter(|(r, ..)| *r != run).collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    queue_all(store, left.into_iter().map(|(_, id, c)| (id, c)).collect())?;
+    store.update(ON_THE_WAY, |on: &mut OnTheWay| {
+        on.0.retain(|(r, ..)| *r == run)
+    })?;
     Ok(())
 }
 
@@ -115,7 +243,7 @@ pub const AT_ONCE: usize = 100;
 /// The queue in batches to send with `change_many`, in order: each a run of the same
 /// change, a thread at most once, `AT_ONCE` at most. A thread's later change waits for
 /// the next batch, after its earlier one.
-fn batches(changes: &[(String, mail::Change)]) -> Vec<&[(String, mail::Change)]> {
+fn batches(changes: &[(String, Action)]) -> Vec<&[(String, Action)]> {
     let mut batches = Vec::new();
     let mut start = 0;
     let mut threads = std::collections::HashSet::new();
@@ -142,7 +270,7 @@ fn batches(changes: &[(String, mail::Change)]) -> Vec<&[(String, mail::Change)]>
 /// which goes to Drafts.
 pub fn catch_up(
     client: &mail::Client,
-    changes: &[(String, mail::Change)],
+    changes: &[(String, Action)],
     queue: &[Arc<Job>],
     stuck: &mut Stuck,
 ) -> anyhow::Result<CaughtUp> {
@@ -151,7 +279,7 @@ pub fn catch_up(
     let mut done = CaughtUp::default();
     for batch in batches(changes) {
         let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
-        for result in client.change_many(&ids, batch[0].1) {
+        for result in batch[0].1.make_many(client, &ids) {
             match result {
                 Err(error) if error.is::<mail::Offline>() => {
                     if !stuck.stopped(&done, &error) {
@@ -207,7 +335,7 @@ pub fn catch_up(
 pub fn with_caught_up(
     mut read: Outbox,
     caught_up: usize,
-    mut meanwhile: Vec<(String, mail::Change)>,
+    mut meanwhile: Vec<(String, Action)>,
 ) -> Outbox {
     read.changes.drain(..caught_up.min(read.changes.len()));
     read.changes.append(&mut meanwhile);
@@ -323,36 +451,69 @@ pub fn pick_up(stage: Stage) -> PickUp {
 mod tests {
     use super::*;
 
-    fn change(id: &str) -> (String, mail::Change) {
-        (id.to_string(), mail::Change::Archive)
+    fn change(id: &str) -> (String, Action) {
+        (id.to_string(), mail::Change::Archive.into())
+    }
+
+    #[test]
+    fn a_change_never_heard_back_about_is_queued_by_the_next_run_and_a_settled_one_is_not() {
+        let store = Arc::new(Store::temp());
+        setting_out(&store, &[change("a"), change("b"), change("c")]).unwrap();
+        settled(&store, vec![change("b")]);
+        store
+            .save(
+                RECORD,
+                &Outbox {
+                    changes: vec![change("z")],
+                    mail: Vec::new(),
+                },
+            )
+            .unwrap();
+        // This run's own are on their way: left alone.
+        recover(&store).unwrap();
+        assert_eq!(load(&store).changes.len(), 1);
+        // The next run's: queued after what waited, once.
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        let ids: Vec<String> = load(&store).changes.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["z", "a", "c"]);
+    }
+
+    #[test]
+    fn a_change_settled_as_the_app_quits_is_not_made_again() {
+        let store = Arc::new(Store::temp());
+        setting_out(&store, &[change("a")]).unwrap();
+        settled_now(&store, vec![change("a")]).unwrap();
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        assert!(load(&store).changes.is_empty());
     }
 
     #[test]
     fn the_queue_goes_out_in_batches_of_one_change_each_thread_once_in_order() {
         use mail::Change::{Archive, Star};
-        let mut changes: Vec<(String, mail::Change)> = (0..AT_ONCE + 5)
-            .map(|n| (format!("t{n}"), Archive))
+        let mut changes: Vec<(String, Action)> = (0..AT_ONCE + 5)
+            .map(|n| (format!("t{n}"), Archive.into()))
             .collect();
-        changes.push(("t0".into(), Star));
-        changes.push(("s".into(), Star));
-        changes.push(("s".into(), Archive));
-        changes.push(("u".into(), Archive));
-        changes.push(("u".into(), Archive));
-        let sizes: Vec<(usize, mail::Change)> = batches(&changes)
+        changes.push(("t0".into(), Star.into()));
+        changes.push(("s".into(), Star.into()));
+        changes.push(("s".into(), Archive.into()));
+        changes.push(("u".into(), Archive.into()));
+        changes.push(("u".into(), Archive.into()));
+        let sizes: Vec<(usize, Action)> = batches(&changes)
             .iter()
-            .map(|b| (b.len(), b[0].1))
+            .map(|b| (b.len(), b[0].1.clone()))
             .collect();
         assert_eq!(
             sizes,
             [
-                (AT_ONCE, Archive),
-                (5, Archive),
-                (2, Star),
-                (2, Archive),
-                (1, Archive)
+                (AT_ONCE, Archive.into()),
+                (5, Archive.into()),
+                (2, Star.into()),
+                (2, Archive.into()),
+                (1, Archive.into())
             ]
         );
-        let flat: Vec<&(String, mail::Change)> = batches(&changes).into_iter().flatten().collect();
+        let flat: Vec<&(String, Action)> = batches(&changes).into_iter().flatten().collect();
         assert!(flat.into_iter().eq(changes.iter()), "nothing reordered");
         assert!(batches(&[]).is_empty());
     }
@@ -404,6 +565,44 @@ mod tests {
         assert_eq!(done.changes, 2, "one that cannot be made is dropped");
         assert!(!drop_caught_up(&store, done.changes).unwrap());
         assert!(!fake.labels_of("a").contains(&"INBOX".to_string()));
+    }
+
+    #[test]
+    fn labels_moves_and_deletes_made_offline_are_made_in_order_once_the_server_is_back() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.add(crate::testing::Fake::thread("a", &["INBOX"], 1));
+        fake.add(crate::testing::Fake::thread("b", &["INBOX"], 2));
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        let to_work = Action::Relabel {
+            add: vec!["Work".into()],
+            remove: vec!["INBOX".into()],
+        };
+        queue(&store, "a", to_work).unwrap();
+        queue(&store, "a", mail::Change::Star).unwrap();
+        queue(&store, "b", Action::Delete).unwrap();
+        let done = catch_up(&*client, &load(&store).changes, &[], &mut Stuck::default()).unwrap();
+        assert_eq!(done.changes, 3);
+        assert_eq!(fake.labels_of("a"), ["Work", "STARRED"]);
+        assert!(fake.labels_of("b").is_empty(), "deleted for good");
+    }
+
+    #[test]
+    fn a_queue_an_earlier_version_kept_still_reads() {
+        let store = Store::temp();
+        store
+            .save(
+                RECORD,
+                &serde_json::json!({ "changes": [["a", "Archive"]], "mail": [] }),
+            )
+            .unwrap();
+        assert_eq!(load(&store).changes, [change("a")]);
+        queue(&store, "b", Action::Empty(mail::Bin::Trash)).unwrap();
+        let kept: serde_json::Value = store.load(RECORD).unwrap();
+        assert_eq!(
+            kept["changes"][0][1], "Archive",
+            "as earlier versions read it"
+        );
     }
 
     #[test]
