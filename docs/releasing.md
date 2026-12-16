@@ -77,8 +77,8 @@ It needs, once:
 - **A `RELEASE_TOKEN` secret in that environment:** a fine-grained personal access token of the owner's account
   (Settings > Developer settings > Fine-grained tokens), resource owner `nimbra-mail`, only the `nimbra-mail/core`
   repository, permission **Contents: Read and write** (Metadata: Read comes with it), with an expiry. The workflow
-  checks out, pushes the release commit and tag, and publishes the GitHub Release with it. `GITHUB_TOKEN` can't push
-  the release commit: the `main` ruleset requires pull requests and lets only admins bypass it.
+  checks out, pushes the release commit and tag, and publishes the GitHub Release with it, so both are pushed as
+  the owner rather than by `GITHUB_TOKEN`.
 
 The release commit and tag are made as the owner's GitHub noreply address. The changelog date is the runner's (UTC).
 
