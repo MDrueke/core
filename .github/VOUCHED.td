@@ -8,12 +8,13 @@
 # Prefix with - to denounce: -login reason. Maintainers change it by commenting
 # vouch, vouch @login, unvouch or denounce on an issue or pull request
 # (.github/workflows/vouch-manage.yml), which sorts the list alphabetically.
-luangjokaj
+chrisonline
 kwinchester531
+luangjokaj
 phamleduy04
 pincetgore
 quan-ah
 reazndev
 slukedev
-Tsopic
+tsopic
 zwsn
