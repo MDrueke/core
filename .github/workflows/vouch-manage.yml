@@ -64,3 +64,33 @@ jobs:
             --commit-message $"chore: update the vouched list\n\n($env.COMMENT_URL)"
             --dry-run=false)
           print $"vouch: ($status)"
+      # Vouching clears the unverified label from the vouched author's open pull requests.
+      # The list is read as it is now (just updated above), so an already vouched author
+      # counts too; a vouch that didn't take (no access, or a denounced author) leaves it.
+      - name: Take the unverified label off
+        if: startsWith(github.event.comment.body, 'vouch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BODY: ${{ github.event.comment.body }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          set -euo pipefail
+          # Parsed as vouch does: "vouch @login [reason]" names the author, plain "vouch"
+          # means the issue's or pull request's author.
+          line=$(head -n1 <<<"$BODY")
+          shopt -s nocasematch
+          [[ "$line" =~ ^[[:space:]]*vouch([[:space:]]+@([^[:space:]]+))?([[:space:]].*)?$ ]] || exit 0
+          shopt -u nocasematch
+          login=${BASH_REMATCH[2]:-$ISSUE_AUTHOR}
+          # Only GitHub's login characters reach the search query.
+          [[ "$login" =~ ^[A-Za-z0-9-]+$ ]] || { echo "::warning::Not a login: $login"; exit 0; }
+          status=$(.github/vouch/status.sh "$login" NONE User)
+          echo "$login: $status"
+          [ "$status" = vouched ] || exit 0
+          gh pr list -R "$REPO" --state open --author "$login" --label unverified \
+            --json number --jq '.[].number' |
+            while read -r number; do
+              echo "Unverified off #$number"
+              gh pr edit "$number" -R "$REPO" --remove-label unverified
+            done

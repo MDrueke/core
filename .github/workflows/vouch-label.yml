@@ -3,8 +3,9 @@ name: Vouch label
 # A new pull request from someone the repository doesn't know yet (not the owner, a
 # collaborator, a bot or vouched for in .github/VOUCHED.td) gets the unverified label and, once,
 # the note in .github/vouch/unverified-pr.md saying CI waits for a maintainer. A maintainer
-# takes the label off once it's reviewed. Issues are left alone, as in Ardia: anyone may report
-# a bug. An issue or pull request from a denounced account is closed. Who is who comes from
+# takes the label off once it's reviewed; vouching for the author takes it off too
+# (vouch-manage.yml). Issues are left alone, as in Ardia: anyone may report a bug. An
+# issue or pull request from a denounced account is closed. Who is who comes from
 # .github/vouch/status.sh, as vouch-gate.yml reads it.
 #
 # pull_request_target runs with a token that can write, so nothing of the pull request is
