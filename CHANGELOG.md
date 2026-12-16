@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.82] - 2026-12-16
+
 ### Added
 - `contacts::fold`: text as typing is matched against it, lowercase and without accents (Unicode NFD, nonspacing marks dropped).
 - `secret_store::Unavailable` and `secret_store::unavailable(&error)`: the system's secret store did not start, for an app to say so in its own words.
