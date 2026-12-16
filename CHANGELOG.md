@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.86] - 2026-12-16
+
 ### Added
 - `mailstore::relist_kept(client, db, view, label_id, messages)`: lists a kept mailbox's first page afresh from the server, as an expired change feed does for every mailbox, so rows the feed missed are put right (for an app's Reload, and once a session). Whether the mailbox was kept. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `quota::unless(stop, work)` and `quota::go_on()`: work an app stops waiting for (a newer load took its place, or it ran out of time) is given up on once `stop` is set. Its requests waiting for units fail with `quota::Held`, and long work between requests (an IMAP page, a mail store page, the fill) stops at its next `go_on`. `quota::with`, `interactive` and `background` now keep what holds the caller, so a stop reaches every priority its parts ask at.
