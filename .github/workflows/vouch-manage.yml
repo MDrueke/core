@@ -2,7 +2,8 @@ name: Vouch manage
 
 # A maintainer comments "vouch", "vouch @login", "unvouch" or "denounce" on an issue or a
 # pull request, and .github/VOUCHED.td on main changes in a commit by github-actions[bot]
-# (github.com/mitchellh/vouch). The ruleset on main lets GitHub Actions push.
+# (github.com/mitchellh/vouch). main's ruleset only blocks deleting it and force-pushing,
+# so the workflow's own token can push.
 on:
   issue_comment:
     types: [created]
