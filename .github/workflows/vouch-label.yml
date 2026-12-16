@@ -1,10 +1,11 @@
 name: Vouch label
 
-# A new issue or pull request from someone the repository doesn't know yet (not the owner, a
+# A new pull request from someone the repository doesn't know yet (not the owner, a
 # collaborator, a bot or vouched for in .github/VOUCHED.td) gets the unverified label and, once,
-# a note from .github/vouch/ saying what happens next. A maintainer takes the label off once
-# the issue is confirmed or the pull request reviewed. One from a denounced account is closed.
-# Who is who comes from .github/vouch/status.sh, as vouch-gate.yml reads it.
+# the note in .github/vouch/unverified-pr.md saying CI waits for a maintainer. A maintainer
+# takes the label off once it's reviewed. Issues are left alone, as in Ardia: anyone may report
+# a bug. An issue or pull request from a denounced account is closed. Who is who comes from
+# .github/vouch/status.sh, as vouch-gate.yml reads it.
 #
 # pull_request_target runs with a token that can write, so nothing of the pull request is
 # checked out or run: only main's .github, and the author's login from the event.
@@ -30,7 +31,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: .github
-      - name: Mark it unverified, or close it
+      - name: Mark a pull request unverified, or close it
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -60,9 +61,11 @@ jobs:
               fi
               ;;
             unvouched)
+              # Only pull requests: their CI waits for a maintainer, so they say why.
+              [ "$KIND" = pr ] || exit 0
               gh "$KIND" edit "$NUMBER" -R "$REPO" --add-label unverified
               # Once: a re-run of this job doesn't say it again.
-              body=$(note "unverified-$KIND")
+              body=$(note unverified-pr)
               said=$(gh api "repos/$REPO/issues/$NUMBER/comments" --paginate \
                 --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
               if [[ "$said" != *"$body"* ]]; then

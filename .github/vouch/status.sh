@@ -2,7 +2,7 @@
 # Who someone is to this repository, by .github/VOUCHED.td (github.com/mitchellh/vouch):
 # prints member (the owner, a member or a collaborator), bot, vouched, denounced or
 # unvouched. Used by vouch-gate.yml (whose pull requests run CI by themselves) and
-# vouch-label.yml (whose issues and pull requests are marked unverified), so both read the
+# vouch-label.yml (whose pull requests are marked unverified), so both read the
 # list the same way.
 #
 #   status.sh <login> <author_association> <user type> [list]
