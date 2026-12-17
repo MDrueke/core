@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.89] - 2026-12-17
+
 ### Breaking
 - `mail::Label` has a new field, `shared` (below): code that builds one as a struct literal adds `shared: None`, or uses `Label::new`. In Swift and Kotlin, `Label` gains `shared` with a default of `nil`/`null`, so existing calls still build.
 - `settings::Settings` has a new field, `muted_accounts`, and `backup::AccountBackup` one, `notifications_muted`: code that builds either as a struct literal adds them. Thanks, [Tsopic](https://github.com/Tsopic).
