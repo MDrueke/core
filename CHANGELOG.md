@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.92] - 2026-12-17
+
 ### Breaking
 - `settings::AccountRef` has a new field, `shared_mailboxes` (below): code that builds one as a struct literal adds `shared_mailboxes: Vec::new()`. `backup::AccountBackup` has one too, `shared_mailboxes`. Settings files and backups without them still load, with none.
 
