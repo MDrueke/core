@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.93] - 2026-12-17
+
 ### Breaking
 - `mail::Attachment` has a new field, `rfc_message_id` (below): code that builds one as a struct literal adds `rfc_message_id: None`. Attachments kept without it still load, with none. The Swift and Kotlin API are unchanged.
 
