@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.91] - 2026-12-17
+
 ### Breaking
 - `microsoft::SignIn::finish`, `Authorization::finish` and `Authorization::exchange` return a `microsoft::SignedIn` (the account's `email` and the `username` the servers are signed in to with, whose `servers()` builds its `Servers`) instead of the address alone.
 - `mail::Label` has a new field, `fixed` (below): code that builds one as a struct literal adds `fixed: false`, or uses `Label::new`. In Swift and Kotlin, `Label` gains `fixed` with a default of `false`, so existing calls still build.
