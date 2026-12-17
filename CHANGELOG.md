@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.90] - 2026-12-17
+
 ### Changed
 - The browser sign-in page shows the new app icon (`assets/app-icon.png`, `app-icon-dark.png`).
 
