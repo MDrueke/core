@@ -570,19 +570,49 @@ pub fn view_number(view: View) -> usize {
     view.number()
 }
 
+/// The most of a label id's letters, digits, `-` and `_` a record name holds as they are
+/// (`record`).
+const RECORD_ID: usize = 50;
+/// The hex digits of a long label id's SHA-256 in its record name (`record`).
+const RECORD_DIGEST: usize = 16;
+
 /// The store record a mailbox is kept under. A label's is named by its id (`label_id`),
-/// which outlives its place in the list; without one it goes by its place.
+/// which outlives its place in the list: its letters, digits, `-` and `_`; past
+/// `RECORD_ID` of those (an IMAP folder's id, its name in hex), the start of them, `-` and
+/// the start of the whole id's SHA-256 in hex, one longer than `RECORD_ID`, so no two ids
+/// share one and none is another's. Without an id it goes by its place.
 pub fn record(view: View, label_id: Option<&str>) -> String {
     match (view, label_id) {
-        (View::Label(_), Some(id)) => format!(
-            "label-{}",
-            id.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(50)
-                .collect::<String>()
-        ),
+        (View::Label(_), Some(id)) => {
+            let kept = record_chars(id);
+            if kept.len() <= RECORD_ID {
+                return format!("label-{kept}");
+            }
+            use sha2::Digest as _;
+            let digest: String = sha2::Sha256::digest(id.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let start = RECORD_ID - RECORD_DIGEST;
+            format!("label-{}-{}", &kept[..start], &digest[..RECORD_DIGEST])
+        }
         (view, _) => format!("view-{}", view_number(view)),
     }
+}
+
+/// A label id's characters a record name holds: its letters, digits, `-` and `_`.
+fn record_chars(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
+/// The record a label with a long id (past `RECORD_ID`) was kept under before `record`
+/// named it with a digest: by the start of its id alone, which others shared. `None` for
+/// an id that fits, whose record never changed.
+pub(crate) fn old_record(label_id: &str) -> Option<String> {
+    let kept = record_chars(label_id);
+    (kept.len() > RECORD_ID).then(|| format!("label-{}", &kept[..RECORD_ID]))
 }
 
 /// The account's sidebar state and sync points, kept beside its mailboxes.
@@ -1113,13 +1143,14 @@ pub fn find_kept(store: &crate::store::Store, thread_id: &str) -> Option<Row> {
         .find(|row| row.id.as_deref() == Some(thread_id))
 }
 
-/// The same labels under the same names (and on Proton Mail Bridge in the same places), in
-/// any order: a label made or renamed elsewhere is a change.
+/// The same labels under the same names (and on Proton Mail Bridge in the same places, in
+/// the same shared mailboxes), in any order: a label made or renamed elsewhere is a change.
 pub fn same_labels(a: &[Label], b: &[Label]) -> bool {
     a.len() == b.len()
         && a.iter().all(|x| {
-            b.iter()
-                .any(|y| y.id == x.id && y.name == x.name && y.proton == x.proton)
+            b.iter().any(|y| {
+                y.id == x.id && y.name == x.name && y.proton == x.proton && y.shared == x.shared
+            })
         })
 }
 
@@ -1162,13 +1193,14 @@ pub struct NamedLabel {
 }
 
 /// Every account's labels, one per name in any case (a label is each account's own, so
-/// labels by the same name are one), sorted by name.
+/// labels by the same name are one), sorted by name. A shared mailbox's folders are not
+/// the account's own: they are left out.
 pub fn labels_by_name<'a>(
     accounts: impl IntoIterator<Item = (&'a str, &'a [Label])>,
 ) -> Vec<NamedLabel> {
     let mut named: Vec<NamedLabel> = Vec::new();
     for (account, labels) in accounts {
-        for label in labels {
+        for label in labels.iter().filter(|label| label.shared.is_none()) {
             let id = (account.to_string(), label.id.clone());
             match named
                 .iter_mut()
@@ -1512,6 +1544,7 @@ mod tests {
             name: name.into(),
             color: None,
             proton: None,
+            shared: None,
         };
         let labels = [
             label("1", "Finance"),
@@ -1873,6 +1906,37 @@ mod tests {
         assert_eq!(record(View::Reminders, None), "view-15");
         assert_eq!(record(View::Label(3), Some("Label_7/x")), "label-Label_7x");
         assert_eq!(record(View::Label(3), None), "view-103");
+        // An id that fits is named as before: its record is still the same.
+        let fits = "a".repeat(RECORD_ID);
+        assert_eq!(record(View::Label(0), Some(&fits)), format!("label-{fits}"));
+        // IMAP's folders, by their names in hex, under one long shared beginning: each its
+        // own, one longer than any id that fits, and the same each time.
+        let folder = |name: &str| {
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("f{hex}")
+        };
+        let one = folder("Shared Folders/team@lab.test/Projects");
+        let two = folder("Shared Folders/team@lab.test/Invoices");
+        let (a, b) = (
+            record(View::Label(0), Some(&one)),
+            record(View::Label(0), Some(&two)),
+        );
+        assert_ne!(a, b);
+        assert_eq!(a, record(View::Label(1), Some(&one)));
+        assert_eq!(a.len(), "label-".len() + RECORD_ID + 1);
+        assert!(a.starts_with(&format!("label-{}", &one[..10])));
+        // JMAP's shared mailboxes (`<key>;jmap-<id>`): a UUID fits as before; longer ids
+        // under one key stay apart too.
+        let uuid = "0b2c6f1e-8d4a-4c3b-9e7f-1a2b3c4d5e6f";
+        assert_eq!(
+            record(View::Label(0), Some(&format!("_1a2b3c4d;jmap-{uuid}"))),
+            format!("label-_1a2b3c4djmap-{uuid}")
+        );
+        let long = |n: u8| format!("_1a2b3c4d;jmap-{}{n}", "m".repeat(60));
+        assert_ne!(
+            record(View::Label(0), Some(&long(1))),
+            record(View::Label(0), Some(&long(2)))
+        );
     }
 
     fn summary(id: &str, labels: &[&str], at: i64) -> Summary {
@@ -2020,6 +2084,7 @@ mod tests {
             name: name.into(),
             color: None,
             proton: None,
+            shared: None,
         };
         let one = [label("L1", "Receipts"), label("L2", "Travel")];
         let two = [label("L9", "receipts"), label("L1", "Work")];
@@ -2031,6 +2096,27 @@ mod tests {
             [("a".into(), "L1".into()), ("b".into(), "L9".into())]
         );
         assert_eq!(named[2].ids, [("b".into(), "L1".into())]);
+        // A shared mailbox's folder is not the account's own: never merged by name.
+        let shared = Label {
+            shared: Some(crate::mail::Shared {
+                group: "shared/team".into(),
+                name: "team".into(),
+                role: None,
+            }),
+            ..label("S1", "Receipts")
+        };
+        let three = [
+            shared.clone(),
+            Label {
+                id: "S2".into(),
+                name: "Team".into(),
+                ..shared
+            },
+        ];
+        let named = labels_by_name([("a", &one[..]), ("c", &three[..])]);
+        let names: Vec<&str> = named.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Receipts", "Travel"]);
+        assert_eq!(named[0].ids, [("a".into(), "L1".into())]);
     }
 
     #[test]
@@ -2292,6 +2378,7 @@ mod tests {
             name: name.into(),
             color: None,
             proton: None,
+            shared: None,
         }
     }
 
@@ -2348,6 +2435,23 @@ mod tests {
             ..l
         });
         assert!(!same_labels(&here, &placed));
+        // Found to be a shared mailbox's folder, or another shared mailbox's: a change.
+        let team = |group: &str| crate::mail::Shared {
+            group: group.into(),
+            name: "team".into(),
+            role: None,
+        };
+        let shared = here.clone().map(|l| crate::mail::Label {
+            shared: Some(team("shared/team")),
+            ..l
+        });
+        assert!(!same_labels(&here, &shared));
+        let moved = shared.clone().map(|l| crate::mail::Label {
+            shared: Some(team("shared/other")),
+            ..l
+        });
+        assert!(!same_labels(&shared, &moved));
+        assert!(same_labels(&shared, &shared.clone()));
         assert_eq!(
             label_named(&here, " later ").map(|l| l.id.as_str()),
             Some("Label_2")
