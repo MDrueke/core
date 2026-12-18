@@ -53,6 +53,7 @@ fn summary_of(row: &Row) -> Option<Summary> {
         message_labels: vec![row.labels.clone()],
         senders: vec![row.sender_address.to_lowercase()],
         has_attachments: row.has_attachments,
+        has_invite: row.has_invite,
         people: Vec::new(),
     })
 }

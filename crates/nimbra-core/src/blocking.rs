@@ -533,6 +533,7 @@ mod tests {
                 .collect(),
             senders: messages.iter().map(|(s, _)| s.to_string()).collect(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         }
     }

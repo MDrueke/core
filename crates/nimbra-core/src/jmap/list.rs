@@ -15,7 +15,9 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
 
 use super::mapping::Mailboxes;
-use super::{Batch, Client, Email, ROW, back, checked_thread, emails_in, ids_in, refused_for};
+use super::{
+    Batch, Client, Email, ROW, back, checked_thread, email_get, emails_in, ids_in, refused_for,
+};
 use crate::mail::{Met, Person, SearchCount, Summary, View};
 
 /// Messages of a page of people (`people_page`).
@@ -44,7 +46,7 @@ impl Client {
                 .map(|chunk| {
                     batch.add(
                         "Email/get",
-                        json!({ "accountId": account, "ids": chunk, "properties": properties }),
+                        email_get(json!({ "accountId": account, "ids": chunk }), properties),
                     )
                 })
                 .collect();
@@ -76,9 +78,11 @@ impl Client {
             let threads = batch.add("Thread/get", json!({ "accountId": account, "ids": part }));
             let emails = batch.add(
                 "Email/get",
-                json!({ "accountId": account,
-                    "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
-                    "properties": properties }),
+                email_get(
+                    json!({ "accountId": account,
+                        "#ids": back(&threads, "Thread/get", "/list/*/emailIds") }),
+                    properties,
+                ),
             );
             let answers = self.call(&batch)?;
             let listed = answers.of(&threads, "Thread/get")?;
@@ -183,9 +187,11 @@ impl Client {
         );
         let emails = batch.add(
             "Email/get",
-            json!({ "accountId": account,
-                "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
-                "properties": ROW }),
+            email_get(
+                json!({ "accountId": account,
+                    "#ids": back(&threads, "Thread/get", "/list/*/emailIds") }),
+                ROW,
+            ),
         );
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
@@ -287,8 +293,10 @@ impl Client {
         let query = batch.add("Email/query", args);
         let emails = batch.add(
             "Email/get",
-            json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids"),
-                "properties": ROW }),
+            email_get(
+                json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids") }),
+                ROW,
+            ),
         );
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
@@ -481,15 +489,9 @@ impl Client {
         let account = self.account_id()?;
         let mut batch = Batch::new();
         let thread = batch.add("Thread/get", json!({ "accountId": account, "ids": [id] }));
-        let mut args = json!({ "accountId": account,
-            "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
-            "properties": properties });
-        if properties.contains(&"bodyStructure") {
-            // Omit blob ids and the other unused fields on every part.
-            args["bodyProperties"] =
-                json!(["partId", "type", "name", "disposition", "size", "cid"]);
-        }
-        let emails = batch.add("Email/get", args);
+        let args = json!({ "accountId": account,
+            "#ids": back(&thread, "Thread/get", "/list/*/emailIds") });
+        let emails = batch.add("Email/get", email_get(args, properties));
         let answers = self.call(&batch)?;
         let emails = match answers.of(&emails, "Email/get") {
             Ok(answer) => emails_in(answer),
@@ -619,22 +621,18 @@ pub(crate) fn row(
             )
         })
         .unwrap_or_default();
-    // A message has files when any copy says so.
-    let looked: Vec<Option<bool>> = groups
-        .iter()
-        .map(|copies| {
-            if copies.iter().any(|copy| copy.has_attachment == Some(true)) {
+    // A message has files (or an invitation) when any copy says so.
+    let looked = |of: fn(&Email) -> Option<bool>| {
+        crate::mail::any_of(groups.iter().map(|copies| {
+            if copies.iter().any(|copy| of(copy) == Some(true)) {
                 Some(true)
             } else {
-                copies[0].has_attachment
+                of(copies[0])
             }
-        })
-        .collect();
-    let has_attachments = if looked.contains(&Some(true)) {
-        Some(true)
-    } else {
-        looked.iter().all(Option::is_some).then_some(false)
+        }))
     };
+    let has_attachments = looked(|e| e.has_attachment);
+    let has_invite = looked(|e| e.has_invite);
     Summary {
         id: id.to_string(),
         sender,
@@ -657,6 +655,7 @@ pub(crate) fn row(
             .map(|m| first_from(m).address.trim().to_lowercase())
             .collect(),
         has_attachments,
+        has_invite,
         people,
     }
 }

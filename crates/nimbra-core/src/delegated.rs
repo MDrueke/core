@@ -602,9 +602,11 @@ impl Provider for Delegated {
         label_id: Option<&str>,
         ids: &[String],
         newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<crate::mail::Attached>> {
         match (view, label_id.map(|label| self.route_label(label))) {
-            (View::Label(_), Some(Route::Shared(..) | Route::Gone)) => Ok(vec![None; ids.len()]),
+            (View::Label(_), Some(Route::Shared(..) | Route::Gone)) => {
+                Ok(vec![Default::default(); ids.len()])
+            }
             _ => self.own.attachment_flags(view, label_id, ids, newest_ms),
         }
     }

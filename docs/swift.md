@@ -59,13 +59,19 @@ The Swift API, by area (each `Engine` method says in its doc whether it goes to 
 ## Attachments in a list
 
 `ThreadRow.hasAttachments` says whether any of the thread's messages has files attached (images shown in the
-body are not files): show a paperclip when it is `true`; `nil` (not known) is drawn like `false`. IMAP rows say it
-as they are listed. Gmail rows do not: once rows are shown, ask `attachmentFlags(accountId:mailbox:threadIds:newestMs:)`
-in the background for those that are `nil`, with the rows around them (a run of the list as shown, newest first,
-none left out between them, about 50 at a time) and the newest one's `timestampMs`, and set the answers on the
-rows. It goes to the network (one `has:attachment` list, 10 quota units), apart from the list, so the rows never
-wait for it. A thread that changes (a new message) comes back `nil`: ask again. Code that builds a `ThreadRow`
-with its initializer (sample data, tests) passes `hasAttachments:` too.
+body are not files, nor is a calendar invitation): show a paperclip when it is `true`; `nil` (not known) is drawn
+like `false`. `ThreadRow.hasInvite` says the same way whether any carries a calendar invitation (an `.ics` file,
+or a nameless `text/calendar` part as Outlook sends one), for a calendar on the row: an invitation alone shows its
+calendar and no paperclip. IMAP and JMAP rows say both as they are listed. Gmail rows do not: once rows are shown,
+ask `attachmentFacts(accountId:mailbox:threadIds:newestMs:)` in the background for those where either is `nil`,
+with the rows around them (a run of the list as shown, newest first, none left out between them, about 50 at a
+time) and the newest one's `timestampMs`, and set the answers (`AttachmentFacts.files` on `hasAttachments`,
+`.invite` on `hasInvite`) on the rows. It goes to the network (one `has:attachment` list, then a `filename:ics`
+one when any has files, and a look at the parts of each thread on both, 10 quota units each), apart from the list,
+so the rows never wait for it. A thread that changes (a new message) comes back `nil`: ask again.
+`attachmentFlags(accountId:mailbox:threadIds:newestMs:)` is deprecated: it answers `files` alone. Code that builds
+a `ThreadRow` with its initializer (sample data, tests) passes `hasAttachments:` too; `hasInvite:` defaults to
+`nil`.
 
 ## Editing a saved draft
 

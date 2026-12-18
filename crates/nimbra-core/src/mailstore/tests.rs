@@ -1716,16 +1716,25 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     assert_eq!(kept.rows[1].has_attachments, None);
     // Asked apart from the rows (as for Gmail), and kept: what is known, for kept threads.
     fake.threads.lock().unwrap()[1].has_attachments = Some(false);
+    fake.threads.lock().unwrap()[1].has_invite = Some(true);
     let ids: Vec<String> = ["t1", "t2", "elsewhere"].map(String::from).to_vec();
     let flags = attachment_flags(&*fake, Some(&db), View::Inbox, None, &ids, now_ms()).unwrap();
-    assert_eq!(flags, [Some(false), None, None]);
+    let files = |files, invite| mail::Attached { files, invite };
+    assert_eq!(
+        flags,
+        [
+            files(Some(false), Some(true)),
+            files(None, None),
+            files(None, None)
+        ]
+    );
     let kept = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(
         kept.rows
             .iter()
-            .map(|r| r.has_attachments)
+            .map(|r| (r.has_attachments, r.has_invite))
             .collect::<Vec<_>>(),
-        [Some(true), Some(false), None]
+        [(Some(true), None), (Some(false), Some(true)), (None, None)]
     );
     // Listed again without knowing, unchanged: what was known stays.
     fake.threads.lock().unwrap()[0].has_attachments = None;
@@ -1762,8 +1771,11 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     let key = DbKey::from_bytes([3; 32]);
     {
         let old = connect(&path, &key, true).unwrap();
-        old.execute_batch("ALTER TABLE threads DROP COLUMN attachments;")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE threads DROP COLUMN attachments;
+             ALTER TABLE threads DROP COLUMN invite;",
+        )
+        .unwrap();
         let version: i32 = old
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -1772,7 +1784,11 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     let db = MailStore::open_at(&path, key).unwrap();
     let kept = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(kept.rows.len(), 3, "nothing kept is lost");
-    assert!(kept.rows.iter().all(|r| r.has_attachments.is_none()));
+    assert!(
+        kept.rows
+            .iter()
+            .all(|r| r.has_attachments.is_none() && r.has_invite.is_none())
+    );
     // Nothing is listed afresh for it: rows learn when they are shown and asked for.
     assert!(db.history().unwrap().is_some());
     attachment_flags(

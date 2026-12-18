@@ -2006,6 +2006,39 @@ impl Proton {
     }
 }
 
+/// What a thread's row says is attached (`Provider::attachment_flags`): files
+/// (`Summary::has_attachments`) and an invitation (`Summary::has_invite`), each `None` when
+/// not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attached {
+    pub files: Option<bool>,
+    pub invite: Option<bool>,
+}
+
+/// Whether a part is a calendar invitation (`Summary::has_invite`): one named `.ics`, or a
+/// calendar's type (`text/calendar`, `application/ics`) with no name. A file only typed as
+/// a calendar under another name stays a file.
+pub fn is_invite_file(name: &str, mime: &str) -> bool {
+    let (name, mime) = (name.trim(), mime.trim());
+    let calendar =
+        mime.eq_ignore_ascii_case("text/calendar") || mime.eq_ignore_ascii_case("application/ics");
+    name.to_ascii_lowercase().ends_with(".ics") || (calendar && name.is_empty())
+}
+
+/// A thread's side of what each of its messages says (`Summary::has_attachments`,
+/// `Summary::has_invite`): any one is enough; none only once every message says.
+pub(crate) fn any_of(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut known = true;
+    for one in each {
+        match one {
+            Some(true) => return Some(true),
+            None => known = false,
+            Some(false) => {}
+        }
+    }
+    known.then_some(false)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Summary {
     pub id: String,
@@ -2036,11 +2069,18 @@ pub struct Summary {
     /// Each message's sender, as a bare lowercase address (for blocked senders).
     #[serde(default)]
     pub senders: Vec<String>,
-    /// Whether any of its messages has files attached (images shown in the body are not
-    /// files). Gmail answers it for a page at a time (`has:attachment`), IMAP from each
-    /// message's parts. `None` when not known: not answered yet, or a row kept before it was.
+    /// Whether any of its messages has files attached other than an invitation's calendar
+    /// (`is_invite_file`; images shown in the body are not files either), for a paperclip:
+    /// an invitation alone shows only its calendar (`has_invite`). Gmail answers it for a
+    /// page at a time (`has:attachment`), IMAP from each message's parts. `None` when not
+    /// known: not answered yet, or a row kept before it was.
     #[serde(default)]
     pub has_attachments: Option<bool>,
+    /// Whether any of its messages carries a calendar invitation (`is_invite_file`: an
+    /// `.ics` file or a nameless calendar part), for a calendar on its row. Known and asked
+    /// as `has_attachments` is (Gmail: `filename:ics`).
+    #[serde(default)]
+    pub has_invite: Option<bool>,
     /// Who each message was from and to, for address suggestions (`contacts.rs`), which
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
@@ -2500,21 +2540,23 @@ pub trait Provider: Send + Sync {
     fn search_count(&self, _query: &str) -> Result<Option<SearchCount>> {
         Ok(None)
     }
-    /// Whether threads have files attached (`Summary::has_attachments`), for rows that do
-    /// not say: `ids` are a run of a mailbox's rows (`view`, and `label_id` as for
-    /// `threads_page`) in their listed order, the newest of them dated `newest_ms`. Each
-    /// `None` when not known. Asked apart from the rows, so a page never waits for it.
+    /// Whether threads have files attached and invitations (`Summary::has_attachments`,
+    /// `Summary::has_invite`), for rows that do not say: `ids` are a run of a mailbox's
+    /// rows (`view`, and `label_id` as for `threads_page`) in their listed order, the
+    /// newest of them dated `newest_ms`. Each `None` when not known. Asked apart from the
+    /// rows, so a page never waits for it.
     /// - Gmail: one `has:attachment` list of the same mailbox (`gmail::Client::
-    ///   attachment_flags`), at most two (network, 10 quota units each).
-    /// - Others: their rows already say (IMAP reads each message's parts with it): `None`.
+    ///   attachment_flags`), then a `filename:ics` one when any has files, at most two
+    ///   pages each, and the parts of each thread on both (network, 10 quota units each).
+    /// - Others: their rows already say (IMAP reads each message's parts with it).
     fn attachment_flags(
         &self,
         _view: View,
         _label_id: Option<&str>,
         ids: &[String],
         _newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
-        Ok(vec![None; ids.len()])
+    ) -> Result<Vec<Attached>> {
+        Ok(vec![Attached::default(); ids.len()])
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;
@@ -2969,6 +3011,22 @@ mod tests {
         );
         assert_eq!(sanitize_address("a\r\nb\"<x>@y"), "abx@y");
         assert_eq!(sanitize("ana@example.com"), "anaexample.com");
+    }
+
+    #[test]
+    fn an_invitation_is_a_nameless_calendar_or_an_ics_file() {
+        assert!(is_invite_file("", "text/calendar"));
+        assert!(is_invite_file("", "Application/ICS"));
+        assert!(is_invite_file("invite.ics", "text/calendar"));
+        assert!(is_invite_file(" Meeting.ICS ", "application/octet-stream"));
+        // Typed as a calendar under another name: a file.
+        assert!(!is_invite_file("notes.txt", "text/calendar"));
+        assert!(!is_invite_file("Plan.pdf", "application/pdf"));
+        assert!(!is_invite_file("", "text/plain"));
+        // Any one message is enough; none only once all of them say.
+        assert_eq!(any_of([Some(false), None, Some(true)]), Some(true));
+        assert_eq!(any_of([Some(false), None]), None);
+        assert_eq!(any_of([Some(false), Some(false)]), Some(false));
     }
 
     #[test]

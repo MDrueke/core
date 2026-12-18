@@ -127,6 +127,7 @@ impl Fake {
             message_labels: vec![labels.iter().map(|l| l.to_string()).collect()],
             senders: vec![format!("{id}@example.com")],
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         }
     }
@@ -352,16 +353,17 @@ impl Provider for Fake {
         _label_id: Option<&str>,
         ids: &[String],
         _newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<crate::mail::Attached>> {
         self.online()?;
         let threads = locked(&self.threads);
         Ok(ids
             .iter()
             .map(|id| {
-                threads
-                    .iter()
-                    .find(|t| &t.id == id)
-                    .and_then(|t| t.has_attachments)
+                let thread = threads.iter().find(|t| &t.id == id);
+                crate::mail::Attached {
+                    files: thread.and_then(|t| t.has_attachments),
+                    invite: thread.and_then(|t| t.has_invite),
+                }
             })
             .collect())
     }

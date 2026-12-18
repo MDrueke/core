@@ -228,6 +228,8 @@ pub struct Row {
     pub authenticity: mail::Authenticity,
     /// Whether any of its messages has files attached (`Summary::has_attachments`).
     pub has_attachments: Option<bool>,
+    /// Whether any of its messages carries an invitation (`Summary::has_invite`).
+    pub has_invite: Option<bool>,
     pub subject: String,
     pub snippet: String,
     /// How many messages, as shown beside the row when there is more than one.
@@ -287,6 +289,7 @@ impl Row {
             brand_domain: summary.brand_domain,
             authenticity: summary.authenticity,
             has_attachments: summary.has_attachments,
+            has_invite: summary.has_invite,
             subject: summary.subject,
             snippet: summary.snippet,
             timestamp_ms: summary.timestamp_ms,
@@ -1957,6 +1960,7 @@ mod tests {
             message_labels: vec![labels.iter().map(|l| l.to_string()).collect()],
             senders: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         }
     }

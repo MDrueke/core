@@ -154,14 +154,9 @@ impl Engine {
     }
 
     /// Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-    /// one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
-    /// are a run of `mailbox`'s rows as listed, newest first with none left out between
-    /// them (ask with the rows around the ones that do not know, not those alone), the
-    /// newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
-    /// call it in the background once they are shown, about 50 rows at a time, and set
-    /// what comes back on the rows. Network for Gmail (one `has:attachment` list, at most
-    /// two, 10 quota units each); other accounts answer `nil` at once, as their rows
-    /// already say.
+    /// one answer for each of `thread_ids` in the same order (`nil` when not known).
+    /// Deprecated: `attachment_facts` answers this (its `files`) and whether each carries
+    /// an invitation, in the same calls. Network, as it is.
     pub fn attachment_flags(
         &self,
         account_id: String,
@@ -169,11 +164,38 @@ impl Engine {
         thread_ids: Vec<String>,
         newest_ms: i64,
     ) -> Result<Vec<Option<bool>>> {
+        let facts = self.attachment_facts(account_id, mailbox, thread_ids, newest_ms)?;
+        Ok(facts.into_iter().map(|found| found.files).collect())
+    }
+
+    /// Whether threads have files attached and carry a calendar invitation, for rows shown
+    /// whose `hasAttachments` or `hasInvite` is `nil`, one answer for each of `thread_ids`
+    /// in the same order (each `nil` when not known). The ids are a run of `mailbox`'s rows
+    /// as listed, newest first with none left out between them (ask with the rows around
+    /// the ones that do not know, not those alone), the newest dated `newest_ms`. Asked
+    /// apart from the list so the rows never wait for it: call it in the background once
+    /// they are shown, about 50 rows at a time, and set what comes back on the rows.
+    /// Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
+    /// one when any has files, and one look at the parts of each thread on both, 10 quota
+    /// units each); other accounts answer `nil` at once, as their rows already say.
+    pub fn attachment_facts(
+        &self,
+        account_id: String,
+        mailbox: Mailbox,
+        thread_ids: Vec<String>,
+        newest_ms: i64,
+    ) -> Result<Vec<AttachmentFacts>> {
         let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
         Ok(open
             .client
-            .attachment_flags(view, label, &thread_ids, newest_ms)?)
+            .attachment_flags(view, label, &thread_ids, newest_ms)?
+            .into_iter()
+            .map(|found| AttachmentFacts {
+                files: found.files,
+                invite: found.invite,
+            })
+            .collect())
     }
 
     /// All inboxes as kept: every account's inbox, newest first, each row with its account.

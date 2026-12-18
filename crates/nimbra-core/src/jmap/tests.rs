@@ -843,6 +843,65 @@ fn the_index_keeps_threads_and_origins_in_the_store() {
 // ------------------------------------------------------------------ reading
 
 #[test]
+fn a_row_tells_an_invitation_from_the_files_beside_it() {
+    let fake = Fake::start();
+    let head = |id: &str, subject: &str, ty: &str| {
+        format!(
+            "Message-ID: <{id}@x.test>\r\nFrom: Ana <ana@x.test>\r\nTo: {ME}\r\nSubject: {subject}\r\nDate: Thu, 3 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: {ty}; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee you there.\r\n"
+        )
+    };
+    let ics = "--b\r\nContent-Type: text/calendar; method=REQUEST; name=\"invite.ics\"\r\nContent-Disposition: attachment; filename=\"invite.ics\"\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+    let pdf = "--b\r\nContent-Type: application/pdf; name=\"agenda.pdf\"\r\nContent-Disposition: attachment; filename=\"agenda.pdf\"\r\n\r\n%PDF-1.4\r\n";
+    // Outlook's: the event a nameless calendar beside the text.
+    let nameless = "--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+    let mixed = "multipart/mixed";
+    fake.deliver(
+        &format!("{}{ics}--b--\r\n", head("i1", "Invite", mixed)),
+        "inbox",
+        &[],
+        1_000,
+    );
+    fake.deliver(
+        &format!(
+            "{}{ics}{pdf}--b--\r\n",
+            head("i2", "Invite and agenda", mixed)
+        ),
+        "inbox",
+        &[],
+        2_000,
+    );
+    fake.deliver(
+        &format!(
+            "{}{nameless}--b--\r\n",
+            head("i3", "Outlook", "multipart/alternative")
+        ),
+        "inbox",
+        &[],
+        3_000,
+    );
+    let before = fake.requests().len();
+    let client = fake.client();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    let said = |subject: &str| {
+        let row = rows.iter().find(|r| r.subject == subject).unwrap();
+        (row.has_attachments, row.has_invite)
+    };
+    // An invitation alone: its calendar, no paperclip.
+    assert_eq!(said("Invite"), (Some(false), Some(true)));
+    assert_eq!(said("Invite and agenda"), (Some(true), Some(true)));
+    assert_eq!(said("Outlook"), (Some(false), Some(true)));
+    // Of each part, only its name and type are asked for.
+    let gets: Vec<Value> = fake.requests()[before..]
+        .iter()
+        .flat_map(|calls| calls.as_array().unwrap().clone())
+        .filter(|call| call[0] == "Email/get" && call[1]["properties"] == json!(ROW))
+        .map(|call| call[1]["bodyProperties"].clone())
+        .collect();
+    assert!(!gets.is_empty());
+    assert!(gets.iter().all(|asked| *asked == json!(["name", "type"])));
+}
+
+#[test]
 fn a_thread_is_read_from_its_raw_mail_with_its_attachments() {
     let fake = Fake::start();
     let raw = "Message-ID: <f1@x.test>\r\nFrom: Ana <ana@x.test>\r\nTo: me@example.com\r\nSubject: Files\r\nDate: Thu, 3 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n--b\r\nContent-Type: text/plain; name=\"notes.txt\"\r\nContent-Disposition: attachment; filename=\"notes.txt\"\r\n\r\nthe notes\r\n--b--\r\n";
@@ -863,6 +922,7 @@ fn a_thread_is_read_from_its_raw_mail_with_its_attachments() {
     let client = fake.client();
     let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
     assert_eq!(rows[0].has_attachments, Some(true));
+    assert_eq!(rows[0].has_invite, Some(false));
     let messages = client.thread(&rows[0].id).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].address, "ana@x.test");

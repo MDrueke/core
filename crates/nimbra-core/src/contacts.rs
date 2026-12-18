@@ -731,7 +731,7 @@ impl<P: Provider> Provider for Learning<P> {
         label_id: Option<&str>,
         ids: &[String],
         newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<crate::mail::Attached>> {
         self.inner.attachment_flags(view, label_id, ids, newest_ms)
     }
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
@@ -1100,6 +1100,7 @@ mod tests {
             message_labels: vec![vec!["INBOX".into()], vec!["DRAFT".into()]],
             senders: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: vec![
                 met(
                     person("Ana Lima", "ana@example.com"),

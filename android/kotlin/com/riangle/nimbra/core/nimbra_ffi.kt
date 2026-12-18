@@ -1031,6 +1031,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_all_inboxes(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_attachment_facts(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_attachment_flags(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_cached_all_inboxes(
@@ -1353,6 +1355,8 @@ internal object UniffiLib {
     external fun uniffi_nimbra_ffi_fn_method_engine_wake_due(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_all_inboxes(`ptr`: Long,`perAccount`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_attachment_facts(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`threadIds`: RustBuffer.ByValue,`newestMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_attachment_flags(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`threadIds`: RustBuffer.ByValue,`newestMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -2003,7 +2007,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() and 0xFFFF) != 45754) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_attachment_flags() and 0xFFFF) != 59582) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_attachment_facts() and 0xFFFF) != 64282) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_attachment_flags() and 0xFFFF) != 24893) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_cached_all_inboxes() and 0xFFFF) != 43383) {
@@ -4089,15 +4096,24 @@ public interface EngineInterface {
     fun `allInboxes`(`perAccount`: kotlin.UInt): AllInboxesPage
     
     /**
+     * Whether threads have files attached and carry a calendar invitation, for rows shown
+     * whose `hasAttachments` or `hasInvite` is `nil`, one answer for each of `thread_ids`
+     * in the same order (each `nil` when not known). The ids are a run of `mailbox`'s rows
+     * as listed, newest first with none left out between them (ask with the rows around
+     * the ones that do not know, not those alone), the newest dated `newest_ms`. Asked
+     * apart from the list so the rows never wait for it: call it in the background once
+     * they are shown, about 50 rows at a time, and set what comes back on the rows.
+     * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
+     * one when any has files, and one look at the parts of each thread on both, 10 quota
+     * units each); other accounts answer `nil` at once, as their rows already say.
+     */
+    fun `attachmentFacts`(`accountId`: kotlin.String, `mailbox`: Mailbox, `threadIds`: List<kotlin.String>, `newestMs`: kotlin.Long): List<AttachmentFacts>
+    
+    /**
      * Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-     * one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
-     * are a run of `mailbox`'s rows as listed, newest first with none left out between
-     * them (ask with the rows around the ones that do not know, not those alone), the
-     * newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
-     * call it in the background once they are shown, about 50 rows at a time, and set
-     * what comes back on the rows. Network for Gmail (one `has:attachment` list, at most
-     * two, 10 quota units each); other accounts answer `nil` at once, as their rows
-     * already say.
+     * one answer for each of `thread_ids` in the same order (`nil` when not known).
+     * Deprecated: `attachment_facts` answers this (its `files`) and whether each carries
+     * an invitation, in the same calls. Network, as it is.
      */
     fun `attachmentFlags`(`accountId`: kotlin.String, `mailbox`: Mailbox, `threadIds`: List<kotlin.String>, `newestMs`: kotlin.Long): List<kotlin.Boolean?>
     
@@ -6381,15 +6397,40 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
+     * Whether threads have files attached and carry a calendar invitation, for rows shown
+     * whose `hasAttachments` or `hasInvite` is `nil`, one answer for each of `thread_ids`
+     * in the same order (each `nil` when not known). The ids are a run of `mailbox`'s rows
+     * as listed, newest first with none left out between them (ask with the rows around
+     * the ones that do not know, not those alone), the newest dated `newest_ms`. Asked
+     * apart from the list so the rows never wait for it: call it in the background once
+     * they are shown, about 50 rows at a time, and set what comes back on the rows.
+     * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
+     * one when any has files, and one look at the parts of each thread on both, 10 quota
+     * units each); other accounts answer `nil` at once, as their rows already say.
+     */
+    @Throws(NimbraException::class)override fun `attachmentFacts`(`accountId`: kotlin.String, `mailbox`: Mailbox, `threadIds`: List<kotlin.String>, `newestMs`: kotlin.Long): List<AttachmentFacts> {
+            return FfiConverterSequenceTypeAttachmentFacts.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_attachment_facts(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailbox.lower(`mailbox`),
+        FfiConverterSequenceString.lower(`threadIds`),
+        FfiConverterLong.lower(`newestMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-     * one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
-     * are a run of `mailbox`'s rows as listed, newest first with none left out between
-     * them (ask with the rows around the ones that do not know, not those alone), the
-     * newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
-     * call it in the background once they are shown, about 50 rows at a time, and set
-     * what comes back on the rows. Network for Gmail (one `has:attachment` list, at most
-     * two, 10 quota units each); other accounts answer `nil` at once, as their rows
-     * already say.
+     * one answer for each of `thread_ids` in the same order (`nil` when not known).
+     * Deprecated: `attachment_facts` answers this (its `files`) and whether each carries
+     * an invitation, in the same calls. Network, as it is.
      */
     @Throws(NimbraException::class)override fun `attachmentFlags`(`accountId`: kotlin.String, `mailbox`: Mailbox, `threadIds`: List<kotlin.String>, `newestMs`: kotlin.Long): List<kotlin.Boolean?> {
             return FfiConverterSequenceOptionalBoolean.lift(
@@ -8969,6 +9010,49 @@ public object FfiConverterTypeAllInboxesPage: FfiConverterRustBuffer<AllInboxesP
             FfiConverterSequenceTypeThreadRow.write(value.`threads`, buf)
             FfiConverterSequenceTypeLabelCount.write(value.`unread`, buf)
             FfiConverterUInt.write(value.`failedAccounts`, buf)
+    }
+}
+
+
+
+/**
+ * What `attachment_facts` found of one row: files other than an invitation
+ * (`ThreadRow::has_attachments`) and an invitation (`ThreadRow::has_invite`), each `nil`
+ * when not known.
+ */
+data class AttachmentFacts (
+    var `files`: kotlin.Boolean?
+    , 
+    var `invite`: kotlin.Boolean?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAttachmentFacts: FfiConverterRustBuffer<AttachmentFacts> {
+    override fun read(buf: ByteBuffer): AttachmentFacts {
+        return AttachmentFacts(
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AttachmentFacts) = (
+            FfiConverterOptionalBoolean.allocationSize(value.`files`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`invite`)
+    )
+
+    override fun write(value: AttachmentFacts, buf: ByteBuffer) {
+            FfiConverterOptionalBoolean.write(value.`files`, buf)
+            FfiConverterOptionalBoolean.write(value.`invite`, buf)
     }
 }
 
@@ -12125,11 +12209,18 @@ data class ThreadRow (
     var `authenticity`: Authenticity
     , 
     /**
-     * Whether any of its messages has files attached (images shown in the body are not
-     * files), for a paperclip on the row. `None` when not known: Gmail's rows do not say
-     * until `attachment_flags` is asked for them.
+     * Whether any of its messages has files attached other than a calendar invitation
+     * (images shown in the body are not files either), for a paperclip on the row. `None`
+     * when not known: Gmail's rows do not say until `attachment_facts` is asked for them.
      */
     var `hasAttachments`: kotlin.Boolean?
+    , 
+    /**
+     * Whether any of its messages carries a calendar invitation (an `.ics` file, or a
+     * nameless `text/calendar` part as Outlook sends one), for a calendar on the row.
+     * `None` when not known, as `has_attachments` is.
+     */
+    var `hasInvite`: kotlin.Boolean? = null 
     
 ){
     
@@ -12162,6 +12253,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.read(buf),
             FfiConverterTypeAuthenticity.read(buf),
             FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
         )
     }
 
@@ -12181,7 +12273,8 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterBoolean.allocationSize(value.`loaded`) +
             FfiConverterOptionalString.allocationSize(value.`brandDomain`) +
             FfiConverterTypeAuthenticity.allocationSize(value.`authenticity`) +
-            FfiConverterOptionalBoolean.allocationSize(value.`hasAttachments`)
+            FfiConverterOptionalBoolean.allocationSize(value.`hasAttachments`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`hasInvite`)
     )
 
     override fun write(value: ThreadRow, buf: ByteBuffer) {
@@ -12201,6 +12294,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.write(value.`brandDomain`, buf)
             FfiConverterTypeAuthenticity.write(value.`authenticity`, buf)
             FfiConverterOptionalBoolean.write(value.`hasAttachments`, buf)
+            FfiConverterOptionalBoolean.write(value.`hasInvite`, buf)
     }
 }
 
@@ -15985,6 +16079,34 @@ public object FfiConverterSequenceTypeAlias: FfiConverterRustBuffer<List<Alias>>
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeAlias.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAttachmentFacts: FfiConverterRustBuffer<List<AttachmentFacts>> {
+    override fun read(buf: ByteBuffer): List<AttachmentFacts> {
+        val len = buf.getInt()
+        return List<AttachmentFacts>(len) {
+            FfiConverterTypeAttachmentFacts.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AttachmentFacts>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAttachmentFacts.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AttachmentFacts>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAttachmentFacts.write(it, buf)
         }
     }
 }

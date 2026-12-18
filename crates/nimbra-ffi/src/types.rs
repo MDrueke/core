@@ -381,10 +381,24 @@ pub struct ThreadRow {
     /// Whether the receiving server vouches for the sender, for `Engine::sender_picture`.
     /// `unknown` for a recipient's row (Sent, Drafts).
     pub authenticity: Authenticity,
-    /// Whether any of its messages has files attached (images shown in the body are not
-    /// files), for a paperclip on the row. `None` when not known: Gmail's rows do not say
-    /// until `attachment_flags` is asked for them.
+    /// Whether any of its messages has files attached other than a calendar invitation
+    /// (images shown in the body are not files either), for a paperclip on the row. `None`
+    /// when not known: Gmail's rows do not say until `attachment_facts` is asked for them.
     pub has_attachments: Option<bool>,
+    /// Whether any of its messages carries a calendar invitation (an `.ics` file, or a
+    /// nameless `text/calendar` part as Outlook sends one), for a calendar on the row.
+    /// `None` when not known, as `has_attachments` is.
+    #[uniffi(default = None)]
+    pub has_invite: Option<bool>,
+}
+
+/// What `attachment_facts` found of one row: files other than an invitation
+/// (`ThreadRow::has_attachments`) and an invitation (`ThreadRow::has_invite`), each `nil`
+/// when not known.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct AttachmentFacts {
+    pub files: Option<bool>,
+    pub invite: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -1369,6 +1383,7 @@ impl From<&listing::Row> for ThreadRow {
             brand_domain: row.brand_domain.clone(),
             authenticity: row.authenticity.into(),
             has_attachments: row.has_attachments,
+            has_invite: row.has_invite,
         }
     }
 }

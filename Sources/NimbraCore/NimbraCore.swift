@@ -1814,15 +1814,24 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func allInboxes(perAccount: UInt32) throws  -> AllInboxesPage
     
     /**
+     * Whether threads have files attached and carry a calendar invitation, for rows shown
+     * whose `hasAttachments` or `hasInvite` is `nil`, one answer for each of `thread_ids`
+     * in the same order (each `nil` when not known). The ids are a run of `mailbox`'s rows
+     * as listed, newest first with none left out between them (ask with the rows around
+     * the ones that do not know, not those alone), the newest dated `newest_ms`. Asked
+     * apart from the list so the rows never wait for it: call it in the background once
+     * they are shown, about 50 rows at a time, and set what comes back on the rows.
+     * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
+     * one when any has files, and one look at the parts of each thread on both, 10 quota
+     * units each); other accounts answer `nil` at once, as their rows already say.
+     */
+    func attachmentFacts(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64) throws  -> [AttachmentFacts]
+    
+    /**
      * Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-     * one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
-     * are a run of `mailbox`'s rows as listed, newest first with none left out between
-     * them (ask with the rows around the ones that do not know, not those alone), the
-     * newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
-     * call it in the background once they are shown, about 50 rows at a time, and set
-     * what comes back on the rows. Network for Gmail (one `has:attachment` list, at most
-     * two, 10 quota units each); other accounts answer `nil` at once, as their rows
-     * already say.
+     * one answer for each of `thread_ids` in the same order (`nil` when not known).
+     * Deprecated: `attachment_facts` answers this (its `files`) and whether each carries
+     * an invitation, in the same calls. Network, as it is.
      */
     func attachmentFlags(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64) throws  -> [Bool?]
     
@@ -3613,15 +3622,35 @@ open func allInboxes(perAccount: UInt32)throws  -> AllInboxesPage  {
 }
     
     /**
+     * Whether threads have files attached and carry a calendar invitation, for rows shown
+     * whose `hasAttachments` or `hasInvite` is `nil`, one answer for each of `thread_ids`
+     * in the same order (each `nil` when not known). The ids are a run of `mailbox`'s rows
+     * as listed, newest first with none left out between them (ask with the rows around
+     * the ones that do not know, not those alone), the newest dated `newest_ms`. Asked
+     * apart from the list so the rows never wait for it: call it in the background once
+     * they are shown, about 50 rows at a time, and set what comes back on the rows.
+     * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
+     * one when any has files, and one look at the parts of each thread on both, 10 quota
+     * units each); other accounts answer `nil` at once, as their rows already say.
+     */
+open func attachmentFacts(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64)throws  -> [AttachmentFacts]  {
+    return try  FfiConverterSequenceTypeAttachmentFacts.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_attachment_facts(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterSequenceString.lower(threadIds),
+        FfiConverterInt64.lower(newestMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-     * one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
-     * are a run of `mailbox`'s rows as listed, newest first with none left out between
-     * them (ask with the rows around the ones that do not know, not those alone), the
-     * newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
-     * call it in the background once they are shown, about 50 rows at a time, and set
-     * what comes back on the rows. Network for Gmail (one `has:attachment` list, at most
-     * two, 10 quota units each); other accounts answer `nil` at once, as their rows
-     * already say.
+     * one answer for each of `thread_ids` in the same order (`nil` when not known).
+     * Deprecated: `attachment_facts` answers this (its `files`) and whether each carries
+     * an invitation, in the same calls. Network, as it is.
      */
 open func attachmentFlags(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64)throws  -> [Bool?]  {
     return try  FfiConverterSequenceOptionBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5626,6 +5655,65 @@ public func FfiConverterTypeAllInboxesPage_lift(_ buf: RustBuffer) throws -> All
 #endif
 @Sendable public func FfiConverterTypeAllInboxesPage_lower(_ value: AllInboxesPage) -> RustBuffer {
     return FfiConverterTypeAllInboxesPage.lower(value)
+}
+
+
+/**
+ * What `attachment_facts` found of one row: files other than an invitation
+ * (`ThreadRow::has_attachments`) and an invitation (`ThreadRow::has_invite`), each `nil`
+ * when not known.
+ */
+public struct AttachmentFacts: Equatable, Hashable {
+    public var files: Bool?
+    public var invite: Bool?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(files: Bool?, invite: Bool?) {
+        self.files = files
+        self.invite = invite
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AttachmentFacts: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAttachmentFacts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AttachmentFacts {
+        return
+            try AttachmentFacts(
+                files: FfiConverterOptionBool.read(from: &buf), 
+                invite: FfiConverterOptionBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AttachmentFacts, into buf: inout [UInt8]) {
+        FfiConverterOptionBool.write(value.files, into: &buf)
+        FfiConverterOptionBool.write(value.invite, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAttachmentFacts_lift(_ buf: RustBuffer) throws -> AttachmentFacts {
+    return try FfiConverterTypeAttachmentFacts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAttachmentFacts_lower(_ value: AttachmentFacts) -> RustBuffer {
+    return FfiConverterTypeAttachmentFacts.lower(value)
 }
 
 
@@ -9827,11 +9915,17 @@ public struct ThreadRow: Equatable, Hashable {
      */
     public var authenticity: Authenticity
     /**
-     * Whether any of its messages has files attached (images shown in the body are not
-     * files), for a paperclip on the row. `None` when not known: Gmail's rows do not say
-     * until `attachment_flags` is asked for them.
+     * Whether any of its messages has files attached other than a calendar invitation
+     * (images shown in the body are not files either), for a paperclip on the row. `None`
+     * when not known: Gmail's rows do not say until `attachment_facts` is asked for them.
      */
     public var hasAttachments: Bool?
+    /**
+     * Whether any of its messages carries a calendar invitation (an `.ics` file, or a
+     * nameless `text/calendar` part as Outlook sends one), for a calendar on the row.
+     * `None` when not known, as `has_attachments` is.
+     */
+    public var hasInvite: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9867,10 +9961,15 @@ public struct ThreadRow: Equatable, Hashable {
          * `unknown` for a recipient's row (Sent, Drafts).
          */authenticity: Authenticity, 
         /**
-         * Whether any of its messages has files attached (images shown in the body are not
-         * files), for a paperclip on the row. `None` when not known: Gmail's rows do not say
-         * until `attachment_flags` is asked for them.
-         */hasAttachments: Bool?) {
+         * Whether any of its messages has files attached other than a calendar invitation
+         * (images shown in the body are not files either), for a paperclip on the row. `None`
+         * when not known: Gmail's rows do not say until `attachment_facts` is asked for them.
+         */hasAttachments: Bool?, 
+        /**
+         * Whether any of its messages carries a calendar invitation (an `.ics` file, or a
+         * nameless `text/calendar` part as Outlook sends one), for a calendar on the row.
+         * `None` when not known, as `has_attachments` is.
+         */hasInvite: Bool? = nil) {
         self.id = id
         self.accountId = accountId
         self.sender = sender
@@ -9887,6 +9986,7 @@ public struct ThreadRow: Equatable, Hashable {
         self.brandDomain = brandDomain
         self.authenticity = authenticity
         self.hasAttachments = hasAttachments
+        self.hasInvite = hasInvite
     }
 
     
@@ -9920,7 +10020,8 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
                 loaded: FfiConverterBool.read(from: &buf), 
                 brandDomain: FfiConverterOptionString.read(from: &buf), 
                 authenticity: FfiConverterTypeAuthenticity.read(from: &buf), 
-                hasAttachments: FfiConverterOptionBool.read(from: &buf)
+                hasAttachments: FfiConverterOptionBool.read(from: &buf), 
+                hasInvite: FfiConverterOptionBool.read(from: &buf)
         )
     }
 
@@ -9941,6 +10042,7 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.brandDomain, into: &buf)
         FfiConverterTypeAuthenticity.write(value.authenticity, into: &buf)
         FfiConverterOptionBool.write(value.hasAttachments, into: &buf)
+        FfiConverterOptionBool.write(value.hasInvite, into: &buf)
     }
 }
 
@@ -14232,6 +14334,31 @@ fileprivate struct FfiConverterSequenceTypeAlias: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeAttachmentFacts: FfiConverterRustBuffer {
+    typealias SwiftType = [AttachmentFacts]
+
+    public static func write(_ value: [AttachmentFacts], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAttachmentFacts.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AttachmentFacts] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AttachmentFacts]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAttachmentFacts.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeAttachmentInfo: FfiConverterRustBuffer {
     typealias SwiftType = [AttachmentInfo]
 
@@ -15653,7 +15780,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() != 45754) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_attachment_flags() != 59582) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_attachment_facts() != 64282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_attachment_flags() != 24893) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_all_inboxes() != 43383) {

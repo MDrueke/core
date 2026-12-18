@@ -551,7 +551,13 @@ impl Query {
                 What::Is(Flag::Unread) => Some(row.unread),
                 What::Is(Flag::Read) => Some(!row.unread),
                 What::Is(Flag::Starred) => Some(row.starred),
-                What::Attachment => row.has_attachments,
+                // An invitation is a file too, though its row shows only its calendar. No
+                // files says there is none either: a row kept before invitations were told
+                // apart counted one as a file.
+                What::Attachment => match (row.has_attachments, row.has_invite) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (files, _) => files,
+                },
                 What::Filename(name) => {
                     let name = name.to_lowercase();
                     found(attachments(row).any(|a| a.to_lowercase().contains(&name)))
@@ -1063,6 +1069,33 @@ mod tests {
         // OR: one sure match is enough.
         assert_eq!(matches("budget OR invoice"), Some(true));
         assert_eq!(matches("is:read OR in:trash"), Some(false));
+    }
+
+    #[test]
+    fn an_invitation_is_an_attachment_and_older_rows_still_say_none() {
+        let today = day(2026, 12, 11);
+        let matches = |files, invite, q: &str| {
+            let row = Row {
+                has_attachments: files,
+                has_invite: invite,
+                ..row()
+            };
+            read(q).matches(&row, &haystack(&row), today, |_| None)
+        };
+        // An invitation alone shows only its calendar, but is a file to search.
+        assert_eq!(
+            matches(Some(false), Some(true), "has:attachment"),
+            Some(true)
+        );
+        assert_eq!(matches(Some(true), None, "has:attachment"), Some(true));
+        assert_eq!(
+            matches(Some(false), Some(false), "-has:attachment"),
+            Some(true)
+        );
+        // Kept before invitations were told apart: no files was no invitation either.
+        assert_eq!(matches(Some(false), None, "-has:attachment"), Some(true));
+        assert_eq!(matches(None, Some(false), "has:attachment"), None);
+        assert_eq!(matches(None, None, "has:attachment"), None);
     }
 
     #[test]

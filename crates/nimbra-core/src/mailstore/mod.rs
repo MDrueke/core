@@ -483,18 +483,20 @@ impl MailStore {
         self.value(HISTORY)
     }
 
-    /// Keeps whether threads have files attached (`Summary::has_attachments`), as
-    /// `attachment_flags` found, for those the store keeps; the others are left alone.
-    /// Blocking (disk).
-    pub fn keep_attachment_flags(&self, flags: Vec<(String, bool)>) -> Result<()> {
+    /// Keeps whether threads have files attached and invitations (`Summary::has_attachments`,
+    /// `Summary::has_invite`), as `attachment_flags` found, for those the store keeps; the
+    /// others, and what was not found, are left alone. Blocking (disk).
+    pub fn keep_attachment_flags(&self, flags: Vec<(String, mail::Attached)>) -> Result<()> {
         if flags.is_empty() {
             return Ok(());
         }
         self.write(move |tx| {
-            let mut statement =
-                tx.prepare_cached("UPDATE threads SET attachments = ?2 WHERE id = ?1")?;
-            for (id, has) in &flags {
-                statement.execute(params![id, has])?;
+            let mut statement = tx.prepare_cached(
+                "UPDATE threads SET attachments = coalesce(?2, attachments),
+                   invite = coalesce(?3, invite) WHERE id = ?1",
+            )?;
+            for (id, found) in &flags {
+                statement.execute(params![id, found.files, found.invite])?;
             }
             Ok(())
         })
@@ -1038,6 +1040,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
            brand_domain TEXT,
            authenticity TEXT,
            attachments INTEGER,
+           invite INTEGER,
            recipient TEXT,
            recipient_address TEXT,
            subject TEXT NOT NULL,
@@ -1143,18 +1146,24 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds `threads.attachments` (`Summary::has_attachments`: 1, 0, or NULL when not known) to
-/// a database made before it was, once. A column older versions do not name, so the
-/// database still opens in them. Rows kept before it are NULL until an app asks for them
-/// (`attachment_flags`), as it does for any row shown that does not know.
+/// Adds `threads.attachments` and `threads.invite` (`Summary::has_attachments`,
+/// `Summary::has_invite`: 1, 0, or NULL when not known) to a database made before they
+/// were, once. Columns older versions do not name, so the database still opens in them.
+/// Rows kept before them are NULL until an app asks for them (`attachment_flags`), as it
+/// does for any row shown that does not know.
 fn keep_attachments(connection: &mut Connection) -> Result<()> {
-    let has: bool = connection.query_row(
-        "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'attachments'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has {
-        connection.execute("ALTER TABLE threads ADD COLUMN attachments INTEGER", [])?;
+    for column in ["attachments", "invite"] {
+        let has: bool = connection.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !has {
+            connection.execute(
+                &format!("ALTER TABLE threads ADD COLUMN {column} INTEGER"),
+                [],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1903,7 +1912,7 @@ fn prune_listed(tx: &Transaction) -> Result<()> {
 const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
-    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments";
+    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -1960,6 +1969,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             message_labels: json(row.get(14)?),
             senders: json(row.get(15)?),
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
+            has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),
         },
         recipient,
@@ -2027,8 +2037,10 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
     let rowid: i64 = tx.query_row(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
-           labels, message_labels, senders, fetched_ms, authenticity, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+           labels, message_labels, senders, fetched_ms, authenticity, attachments,
+           invite)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+           ?19)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
@@ -2042,7 +2054,11 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            attachments = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.attachments
-             ELSE coalesce(excluded.attachments, attachments) END
+             ELSE coalesce(excluded.attachments, attachments) END,
+           invite = CASE
+             WHEN excluded.timestamp_ms <> timestamp_ms
+               OR excluded.message_count <> message_count THEN excluded.invite
+             ELSE coalesce(excluded.invite, invite) END
          RETURNING rowid",
         params![
             summary.id,
@@ -2063,6 +2079,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             now_ms(),
             authenticity_text(summary.authenticity),
             summary.has_attachments,
+            summary.has_invite,
         ],
         |row| row.get(0),
     )?;

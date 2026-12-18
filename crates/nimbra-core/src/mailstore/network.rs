@@ -1046,7 +1046,7 @@ fn summaries(
     Ok(rows)
 }
 
-/// Whether threads have files attached, for rows shown that do not say
+/// Whether threads have files attached and invitations, for rows shown that do not say
 /// (`Provider::attachment_flags`: `ids` a run of `view`'s rows in their listed order, the
 /// newest dated `newest_ms`), kept in the store for those it keeps. Each `None` when not
 /// known. Apart from the rows, so a page never waits for it: an app asks once they are
@@ -1058,13 +1058,14 @@ pub fn attachment_flags(
     label_id: Option<&str>,
     ids: &[String],
     newest_ms: i64,
-) -> Result<Vec<Option<bool>>> {
+) -> Result<Vec<mail::Attached>> {
     let flags = client.attachment_flags(view, label_id, ids, newest_ms)?;
     if let Some(db) = db {
-        let known: Vec<(String, bool)> = ids
+        let known: Vec<(String, mail::Attached)> = ids
             .iter()
             .zip(&flags)
-            .filter_map(|(id, has)| has.map(|has| (id.clone(), has)))
+            .filter(|(_, found)| **found != mail::Attached::default())
+            .map(|(id, found)| (id.clone(), *found))
             .collect();
         db.keep_attachment_flags(known)?;
     }
