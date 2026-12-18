@@ -924,6 +924,11 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // Before SQLCipher first calls into OpenSSL (on Linux, the libcrypto it shares with
+    // S/MIME): initialized without OpenSSL's cleanup at exit, which frees its locks while
+    // the writer threads may still be committing, and a commit then crashes the process
+    // as it ends.
+    openssl::init();
     let connection =
         Connection::open_with_flags(path, flags).context("opening the mail database")?;
     let hex: String = key.bytes().iter().map(|b| format!("{b:02x}")).collect();
