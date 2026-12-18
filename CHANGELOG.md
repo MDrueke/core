@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.94] - 2026-12-18
+
 ### Breaking
 - `settings::Signature` has a new field, `picture` (below): code that builds one as a struct literal adds `picture: None`. `backup::SignatureBackup` has one too. Settings files and backups without it still load, with none.
 
