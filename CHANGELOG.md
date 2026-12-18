@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.97] - 2026-12-18
+
 ### Breaking
 - `mailto::Mailto` has a new field `from` (`Option<String>`, below): code that builds one as a struct literal adds `from: None` or `..Default::default()`.
 
