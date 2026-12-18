@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.95] - 2026-12-18
+
 ### Breaking
 - In the crate, `mail::Summary` and `listing::Row` have a new field `has_invite` (`Option<bool>`, below): code that builds one as a struct literal adds `has_invite: None`. `Provider::attachment_flags` and `mailstore::attachment_flags` return a `mail::Attached` (`files`, `invite`) for each thread instead of an `Option<bool>`, and `MailStore::keep_attachment_flags` takes them. The Swift and Kotlin API only gain (below).
 
