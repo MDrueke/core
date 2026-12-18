@@ -1391,6 +1391,28 @@ impl Settings {
         Some(id)
     }
 
+    /// Gives a new account its first signature: `line` (a translation of "Sent with
+    /// Nimbra"), with the word "Nimbra" a link to nimbra.me (`?ref=signature`: the same for
+    /// everyone, it only counts visits from signatures). Only when the account has no
+    /// signature yet (a shared one counts), and only as it is added: one the person
+    /// edits or deletes is never put back.
+    pub fn add_sent_with_signature(&mut self, account: &str, line: &str) {
+        if self.signatures_of(account).next().is_some() {
+            return;
+        }
+        let Some(id) = self.add_signature(account) else {
+            return;
+        };
+        let html = crate::rich::escape(line).replacen(
+            "Nimbra",
+            r#"<a href="https://nimbra.me/?ref=signature">Nimbra</a>"#,
+            1,
+        );
+        if let Some(signature) = self.signatures.iter_mut().find(|s| s.id == id) {
+            signature.html = crate::signature::clean(&html);
+        }
+    }
+
     /// Shares a signature with every account, or makes it `account`'s alone again (the
     /// account it is unshared from keeps it; the others lose it, and those that had it as
     /// their default fall back to their first).
@@ -2309,6 +2331,35 @@ mod tests {
         // Saved and read back.
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&before).unwrap()).unwrap();
         assert_eq!(back, before);
+    }
+
+    #[test]
+    fn a_new_account_starts_with_sent_with_nimbra_unless_it_has_a_signature() {
+        let mut settings = two();
+        settings.add_sent_with_signature("", "Sent with Nimbra");
+        let first = settings.default_signature("").unwrap();
+        assert_eq!(
+            first.html,
+            r#"Sent with <a href="https://nimbra.me/?ref=signature">Nimbra</a>"#
+        );
+        // Deleted: adding again for another account never puts it back on this one.
+        let id = first.id.clone();
+        settings.delete_signature(&id);
+        settings.add_sent_with_signature("bbbbbbbbbbbb", "Gesendet mit Nimbra");
+        assert!(settings.default_signature("").is_none());
+        assert!(
+            settings
+                .default_signature("bbbbbbbbbbbb")
+                .unwrap()
+                .html
+                .starts_with("Gesendet mit <a href=")
+        );
+        // An account that already has one (here a shared one) keeps it.
+        let mut settings = two();
+        let shared = settings.add_signature("").unwrap();
+        settings.set_signature_shared(&shared, true, "");
+        settings.add_sent_with_signature("bbbbbbbbbbbb", "Sent with Nimbra");
+        assert_eq!(settings.signatures_of("bbbbbbbbbbbb").count(), 1);
     }
 
     #[test]

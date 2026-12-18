@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- `Settings::add_sent_with_signature(account, line)`: a new account's first signature, `line` (the app's translation of "Sent with Nimbra") with "Nimbra" linked to nimbra.me, only when the account has no signature yet. For an app to call as it adds an account; one the person edits or deletes is never put back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Fixed
 - Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.
 - IMAP: Done, or a move out of a folder, on a conversation older than the folder's index reaches (the inbox's newest 300 messages, more as a list is paged) went nowhere: it was answered as gone, so the app counted it done and the conversation came back with the next look. The folder is now indexed further back, up to 3,000 more messages, until the conversation is found; past that, or once the whole folder is indexed, it is gone as before. Thanks, [nils-fl](https://github.com/nils-fl).
