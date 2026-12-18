@@ -1632,7 +1632,13 @@ pub struct Client {
     /// A whole mailbox read as a shared one (`Client::shared_mailbox`): every folder is a
     /// folder of this `Shared` (`whole_mailbox`). `None` for an account's own mailbox.
     delegate: Option<Shared>,
+    /// The Message-IDs of the drafts last saved, by the id each was saved under: the server
+    /// may give one a new UID by itself before the index has it (`remove_draft`).
+    saved_drafts: Mutex<VecDeque<(String, String)>>,
 }
+
+/// How many saved drafts' Message-IDs are kept (`Client::saved_drafts`).
+const SAVED_DRAFTS_KEPT: usize = 256;
 
 /// A count of the unread outside the inbox, kept so that the next ones return it until it
 /// is due again: never counted on this connection, the change feed moved since (`seq`, the
@@ -1855,6 +1861,7 @@ impl Client {
             elsewhere_kept: Mutex::default(),
             replies_searched: Mutex::default(),
             delegate: None,
+            saved_drafts: Mutex::default(),
         }
     }
 
@@ -4612,7 +4619,12 @@ impl Client {
                         })
                         .copied()
                         .collect();
-                    if targets.is_empty() && !leaving.is_empty() && leaving.len() == copies.len() {
+                    // Where each message is in one folder, a copy elsewhere is a message of
+                    // its own (the user's own in Sent, come back to the inbox): what leaves
+                    // with nowhere to go still moves, or it would stay where it was.
+                    let nowhere =
+                        leaving.len() == copies.len() || (one_folder && add_here.is_empty());
+                    if targets.is_empty() && !leaving.is_empty() && nowhere {
                         // Its last folder: it goes to Archive instead of nowhere.
                         if archive.is_none() {
                             let made = if shared {
@@ -4814,9 +4826,28 @@ impl Client {
         self.save();
     }
 
+    /// The Message-ID Nimbra gave the draft `id` as it saved it, while that save is among
+    /// the last `SAVED_DRAFTS_KEPT`. Never the index's: a draft another client saved may
+    /// keep its Message-ID from one save to the next, and that client's newer save is not
+    /// this one to take out.
+    fn draft_message_id(&self, id: &str) -> Option<String> {
+        let saved = self.saved_drafts.lock().unwrap();
+        saved
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, message_id)| message_id.clone())
+    }
+
     /// Takes the draft `id` off the server, leaving the index to `drafts_changed`.
+    ///
+    /// Proton Mail Bridge gives a draft a new UID moments after it is saved, once Proton has
+    /// it, and deleting a UID that is gone is no error: the draft of a sent message stayed
+    /// in Drafts. One Nimbra saved that is not under its UID any more is found by the
+    /// Message-ID it was saved with, which every save makes anew, so no other draft (nor a
+    /// later save of this one) is taken.
     fn remove_draft(&self, id: &str) -> Result<()> {
         let (folder, validity, uid) = parse_key(id)?;
+        let message_id = self.draft_message_id(id);
         self.with(false, |connection| {
             let mailbox = Self::select(connection, &folder)?;
             if mailbox.uid_validity.is_some_and(|v| v != validity) {
@@ -4835,6 +4866,22 @@ impl Client {
             if role != Role::Drafts {
                 bail!("unexpected draft id");
             }
+            // Only a draft Nimbra saved is looked for under another UID; any other is taken
+            // out by its own, as before.
+            let uid = match &message_id {
+                Some(message_id) => {
+                    let here = connection.session.uid_search(format!("UID {uid}"))?;
+                    if here.contains(&uid) {
+                        uid
+                    } else {
+                        match find_by_message_id(&mut connection.session, message_id)? {
+                            Some(uid) => uid,
+                            None => return Ok(()),
+                        }
+                    }
+                }
+                None => uid,
+            };
             let entry = Entry {
                 message_id: String::new(),
                 thread: String::new(),
@@ -5907,6 +5954,11 @@ impl Provider for Client {
                 &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
             )?
             .ok_or_else(|| anyhow!("The draft was saved, but the server did not say where."))?;
+        {
+            let mut saved = self.saved_drafts.lock().unwrap();
+            saved.truncate(SAVED_DRAFTS_KEPT - 1);
+            saved.push_front((key.clone(), message_id.clone()));
+        }
         if let Some(old) = id {
             let _ = self.remove_draft(old);
         }
@@ -15338,6 +15390,94 @@ mod live {
         );
         let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
         assert!(inbox.iter().any(|r| r.id == quote));
+    }
+
+    /// A reply of the user's own that came back to the inbox (it was sent to an address
+    /// that forwards here too), so it is in Sent and in the inbox with one Message-ID, on a
+    /// server that keeps each message in one folder: Done moves the inbox's copy to
+    /// Archive, and back again, and the one in Sent stays.
+    #[test]
+    #[ignore]
+    fn live_one_folder_done_takes_a_sent_mail_that_came_back() {
+        let user = format!("cameback{}", std::process::id());
+        let c = client(&user);
+        let raw = mail("<cameback@x>", "Re: Order", "", "Hello");
+        put(&c, "Sent", &raw, true);
+        put(&c, "INBOX", &raw, false);
+        c.state.lock().unwrap().one_folder = true;
+        let counts = || {
+            ["INBOX", "Sent", "Archive"].map(|folder| {
+                c.with(false, |x| {
+                    Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+                })
+                .unwrap()
+            })
+        };
+        // Both copies known, as once Sent was looked at.
+        c.threads_page(View::Sent, None, 30, None).unwrap();
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = inbox[0].id.clone();
+
+        c.change(&id, Change::Archive).unwrap();
+        assert_eq!(counts(), [0, 1, 1], "the inbox's copy was not archived");
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().all(|r| r.id != id));
+
+        c.change(&id, Change::Unarchive).unwrap();
+        assert_eq!(counts(), [1, 1, 0]);
+    }
+
+    /// A server that gives a saved draft a new UID by itself, as Proton Mail Bridge does
+    /// moments after it is saved: discarding the draft, or saving it again, by the id it was
+    /// saved under still takes it out of Drafts, and no other draft.
+    #[test]
+    #[ignore]
+    fn live_a_draft_the_server_renumbered_is_still_removed() {
+        let user = format!("renumbered{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = |subject: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: subject.into(),
+            body: "Hello".into(),
+            ..Default::default()
+        };
+        // The same message again under a new UID, the old one gone, with Nimbra not told.
+        let renumber = |key: &str| {
+            let (folder, _, uid) = parse_key(key).unwrap();
+            c.with(false, |x| {
+                Client::select(x, &folder)?;
+                let raw = x.session.uid_fetch(uid.to_string(), "BODY.PEEK[]")?;
+                let raw = raw.iter().next().unwrap().body().unwrap().to_vec();
+                x.session
+                    .append(&folder, &raw)
+                    .flag(::imap::types::Flag::Draft)
+                    .finish()?;
+                expunge_set(x, &uid.to_string())
+            })
+            .unwrap();
+        };
+        let subjects = || {
+            let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        c.save_draft(None, &draft("Other")).unwrap();
+
+        let first = c.save_draft(None, &draft("First")).unwrap();
+        renumber(&first.id);
+        // Listed under its new UID: the index no longer has the one it was saved under.
+        assert_eq!(subjects(), ["First", "Other"]);
+        let second = c.save_draft(Some(&first.id), &draft("Second")).unwrap();
+        assert_eq!(subjects(), ["Other", "Second"], "the earlier save was left");
+
+        renumber(&second.id);
+        assert_eq!(subjects(), ["Other", "Second"]);
+        c.delete_draft(&second.id).unwrap();
+        assert_eq!(subjects(), ["Other"], "the draft was left in Drafts");
+        // Gone already: nothing to do.
+        c.delete_draft(&second.id).unwrap();
+        assert_eq!(subjects(), ["Other"]);
     }
 
     /// The same mail twice in the inbox (imported again, or delivered twice), on a server

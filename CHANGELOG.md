@@ -7,6 +7,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Fixed
 - Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.
 - IMAP: Done, or a move out of a folder, on a conversation older than the folder's index reaches (the inbox's newest 300 messages, more as a list is paged) went nowhere: it was answered as gone, so the app counted it done and the conversation came back with the next look. The folder is now indexed further back, up to 3,000 more messages, until the conversation is found; past that, or once the whole folder is indexed, it is gone as before. Thanks, [nils-fl](https://github.com/nils-fl).
+- Proton Mail Bridge, and other servers that keep each message in one folder: Done on a mail of the user's own that came back to the inbox (a reply also sent to an address that forwards here) did nothing, and the mail was back at the next look. It is in Sent and in the inbox with one Message-ID, and the copy in Sent was taken for where it stays. The inbox's copy now moves to Archive. Thanks, [chrisonline](https://github.com/chrisonline).
+- Proton Mail Bridge: the draft of a sent message could stay in Drafts. Bridge gives a draft a new UID moments after it is saved, so the one deleted was no longer there. A draft Nimbra saved that is not under its UID any more is now found by its Message-ID, when it is sent, discarded or saved again. Thanks, [chrisonline](https://github.com/chrisonline).
 
 ## [0.1.94] - 2026-12-18
 
