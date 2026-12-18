@@ -23,6 +23,8 @@ jobs:
   check:
     needs: vouch
     name: Format, lint and test
+    # Main only, on Blacksmith: a pull request is checked on Linux, on GitHub's own runners.
+    if: github.event_name != 'pull_request'
     runs-on: blacksmith-6vcpu-macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +43,7 @@ jobs:
   linux:
     needs: vouch
     name: Format, lint and test on Linux
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # OpenSSL for the encrypted store's SQLCipher.
@@ -60,12 +62,16 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Main only: a pull request is formatted and linted, quickly.
       - name: Test
+        if: github.event_name != 'pull_request'
         run: cargo test --workspace
 
   ios:
     needs: vouch
     name: iOS targets and XCFramework
+    # Main only, on Blacksmith: a pull request is checked on Linux, on GitHub's own runners.
+    if: github.event_name != 'pull_request'
     runs-on: blacksmith-6vcpu-macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
