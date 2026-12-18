@@ -31,6 +31,12 @@ pub struct Settings {
     /// Local account ids whose new mail stays silent, even in All inboxes.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub muted_accounts: std::collections::BTreeSet<String>,
+    /// Local account ids turned off (`accounts::turn_off`): still listed in `accounts`, with
+    /// their sign-ins and kept mail, but nothing checks, lists or sends from them until they
+    /// are turned on again (`on_accounts`). An older version passes over the field and has
+    /// them all on.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub off_accounts: std::collections::BTreeSet<String>,
     /// Which new mail notifies: the inboxes', or the user's own folders' and labels' too.
     pub notify_about: NotifyAbout,
     /// Open mail in its original formatting (the web view) rather than the reader.
@@ -1042,6 +1048,7 @@ impl Default for Settings {
             alias_signature: Default::default(),
             notifications: true,
             muted_accounts: Default::default(),
+            off_accounts: Default::default(),
             original_view: true,
             load_images: true,
             reader_images: true,
@@ -1209,12 +1216,44 @@ impl Settings {
     }
 
     /// The default account's id, when any account is signed in. The first account's id is
-    /// "", so this is never tested for emptiness.
+    /// "", so this is never tested for emptiness. One turned off is not the default
+    /// meanwhile: the first account on is.
     pub fn default_account(&self) -> Option<&str> {
         self.default_account
             .as_deref()
-            .filter(|id| self.accounts.iter().any(|a| a.id == *id))
-            .or_else(|| self.accounts.first().map(|a| a.id.as_str()))
+            .filter(|id| self.on_accounts().any(|a| a.id == *id))
+            .or_else(|| self.on_accounts().next().map(|a| a.id.as_str()))
+    }
+
+    /// The accounts that are on (all but those turned off), in their order: the ones to
+    /// check, list, count, notify about and send from.
+    pub fn on_accounts(&self) -> impl Iterator<Item = &AccountRef> {
+        self.accounts.iter().filter(|a| !self.is_off(&a.id))
+    }
+
+    /// Whether the account was turned off (`accounts::turn_off`).
+    pub fn is_off(&self, id: &str) -> bool {
+        self.off_accounts.contains(id)
+    }
+
+    /// Keeps the turned-off ids to accounts that are listed, and one account on while any
+    /// is: the first, when every one is off (a file edited by hand, or an account removed
+    /// by a version that does not know them). The account shown is one that is on.
+    pub(crate) fn keep_one_on(&mut self) {
+        let listed: std::collections::BTreeSet<&str> =
+            self.accounts.iter().map(|a| a.id.as_str()).collect();
+        self.off_accounts.retain(|id| listed.contains(id.as_str()));
+        let first_on = self.on_accounts().next().map(|a| a.id.clone());
+        let first_on = first_on.or_else(|| {
+            let first = self.accounts.first()?.id.clone();
+            self.off_accounts.remove(&first);
+            Some(first)
+        });
+        if let Some(on) = first_on
+            && self.is_off(&self.active)
+        {
+            self.active = on;
+        }
     }
 
     /// The default account's address.
@@ -1654,7 +1693,7 @@ struct FileIn {
 }
 
 /// The file's bytes for `settings`, JMAP accounts kept apart (`FileOut`).
-fn to_file(settings: &Settings) -> Result<Vec<u8>> {
+pub(crate) fn to_file(settings: &Settings) -> Result<Vec<u8>> {
     let mut plain = settings.clone();
     let mut jmap_accounts = Vec::new();
     let mut at = 0;
@@ -1677,7 +1716,7 @@ fn to_file(settings: &Settings) -> Result<Vec<u8>> {
 
 /// The settings in a file's bytes, JMAP accounts back in their places (`FileOut`). `None`
 /// when they cannot be read.
-fn from_file(bytes: &[u8]) -> Option<Settings> {
+pub(crate) fn from_file(bytes: &[u8]) -> Option<Settings> {
     let FileIn {
         mut settings,
         mut jmap_accounts,
@@ -1691,6 +1730,7 @@ fn from_file(bytes: &[u8]) -> Option<Settings> {
         let at = at.min(settings.accounts.len());
         settings.accounts.insert(at, account);
     }
+    settings.keep_one_on();
     Some(settings)
 }
 
@@ -1931,6 +1971,18 @@ mod tests {
         assert!(!back.notifies_account(""));
         crate::accounts::remove(&mut back, "");
         assert!(back.muted_accounts.is_empty());
+    }
+
+    #[test]
+    fn a_file_with_every_account_off_opens_with_the_first_on() {
+        let mut settings = two();
+        settings.active = settings.accounts[1].id.clone();
+        // Edited by hand, or an account removed by a version that does not know the mark.
+        settings.off_accounts = [String::new(), settings.active.clone(), "gone".into()].into();
+        let back = from_file(&to_file(&settings).unwrap()).unwrap();
+        assert_eq!(back.off_accounts, [settings.active.clone()].into());
+        assert_eq!(back.active, "");
+        assert_eq!(back.accounts, settings.accounts);
     }
 
     #[test]

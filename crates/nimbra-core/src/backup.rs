@@ -499,9 +499,17 @@ pub struct Plan {
     pub missing: Vec<String>,
 }
 
-/// The file's bytes for `settings`, with `app` (what only the app keeps, by name).
+/// The file's bytes for `settings`, with `app` (what only the app keeps, by name). Accounts
+/// turned off go in as the others do, but not that they are off: that is this device's, as
+/// the account shown is, and an import turns no account on or off (it could otherwise turn
+/// off the one shown, or every one).
 pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> Result<Vec<u8>> {
-    let default = settings.default_account();
+    // The one chosen, even while it is off.
+    let default = settings
+        .default_account
+        .as_deref()
+        .filter(|id| settings.accounts.iter().any(|a| a.id == *id))
+        .or_else(|| settings.default_account());
     let first = settings.accounts.first().map(|a| a.id.as_str());
     let accounts = settings
         .accounts
@@ -985,6 +993,37 @@ mod tests {
         assert_eq!(into.label_color("x2", "Work"), Some("#aa0000"));
         assert_eq!(into.sidebar_order["labels:x2"], ["Work", "Home"]);
         assert_eq!(into.default_account(), Some("x2"));
+    }
+
+    #[test]
+    fn an_account_turned_off_goes_in_the_backup_once_and_stays_off_here() {
+        let mut from = set_up();
+        assert!(crate::accounts::turn_off(&mut from, "b1"));
+        let backup = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        let emails: Vec<&str> = backup.accounts.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["ana@example.com", "bo@example.com"]);
+        // Still the default chosen, though not while it is off.
+        assert!(backup.accounts[1].default);
+        // Imported here again: nothing is added, and it stays off.
+        let mut here = from.clone();
+        let plan = backup.apply(&mut here);
+        assert!(plan.added.is_empty() && plan.missing.is_empty());
+        let ids: Vec<&str> = here.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["", "b1"]);
+        assert!(here.is_off("b1"));
+        assert_eq!(here.default_account(), Some(""));
+        // On another device it is on, with what was set up for it.
+        let mut into = Settings {
+            accounts: vec![
+                account("x1", "ana@example.com"),
+                account("x2", "bo@example.com"),
+            ],
+            ..Settings::default()
+        };
+        round_trip(&from, &mut into);
+        assert!(into.off_accounts.is_empty());
+        assert_eq!(into.default_account(), Some("x2"));
+        assert_eq!(into.label_color("x2", "Work"), Some("#aa0000"));
     }
 
     #[test]
