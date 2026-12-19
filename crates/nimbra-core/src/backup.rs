@@ -29,9 +29,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::servers::Servers;
 use crate::settings::{
-    AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, CustomColors, HtmlRenderer, MarkRead,
-    NotifyAbout, PicturePlacement, PictureSize, SIGNATURES_PER_ACCOUNT, Settings, Signature,
-    SignaturePicture, Space, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
+    AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, ComposerEditor, CustomColors,
+    HtmlRenderer, MarkRead, NotifyAbout, PicturePlacement, PictureSize, SIGNATURES_PER_ACCOUNT,
+    Settings, Signature, SignaturePicture, Space, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
 };
 
 /// What the file says it is, so another JSON file is never taken for one.
@@ -461,6 +461,7 @@ preferences! {
     images_from: Vec<String>,
     dark_emails: bool,
     html_renderer: HtmlRenderer,
+    composer_editor: ComposerEditor,
     theme: ThemeChoice,
     theme_colors: ThemeColors,
     custom_colors: Option<CustomColors>,

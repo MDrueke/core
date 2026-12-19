@@ -35,6 +35,7 @@ const MAC_ONLY: &[&str] = &[
     "space_next_unread",
     "compose_in_window",
     "html_renderer",
+    "composer_editor",
 ];
 
 /// What importing a backup does (`Engine::review_settings_backup`), by the file's
