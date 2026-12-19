@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- **`Settings::space_next_unread`, whether Space at the bottom of a message opens the next unread conversation.** A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). Off by default and kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own. Thanks, [kzssc](https://github.com/kzssc).
+
 ## [0.1.100] - 2026-12-19
 
 ### Breaking

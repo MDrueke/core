@@ -13,7 +13,8 @@ use crate::engine::{Engine, locked};
 use crate::error::{NimbraError, Result};
 
 /// The preferences a backup made here leaves out: the Mac's own (its theme, interface
-/// size, language, sidebar, how long it keeps mail, updates and usage counts), which this
+/// size, language, sidebar, how long it keeps mail, updates, usage counts and its
+/// keyboard's Space moving on to the next unread), which this
 /// app neither shows nor changes. A Mac that imports the file keeps its own for them (a
 /// preference missing from a file leaves the setting as it is).
 const MAC_ONLY: &[&str] = &[
@@ -30,6 +31,7 @@ const MAC_ONLY: &[&str] = &[
     "usage_counts",
     "auto_update",
     "notification_pictures",
+    "space_next_unread",
 ];
 
 /// What importing a backup does (`Engine::review_settings_backup`), by the file's

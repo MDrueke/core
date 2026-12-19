@@ -92,6 +92,9 @@ pub struct Settings {
     pub recent_searches: Vec<String>,
     /// When an opened thread counts as read.
     pub mark_read: MarkRead,
+    /// Space, at the bottom of a message, opens the next unread conversation (desktop app).
+    /// Off unless turned on.
+    pub space_next_unread: bool,
     /// How often to check Gmail for new mail, in seconds.
     pub check_every: u32,
     /// How long a sent message can still be taken back, in seconds (0: sent at once).
@@ -1093,6 +1096,7 @@ impl Default for Settings {
             conversations: true,
             recent_searches: Vec::new(),
             mark_read: MarkRead::Open,
+            space_next_unread: false,
             check_every: 30,
             undo_send: 6,
             quote_replies: true,
@@ -2289,6 +2293,8 @@ mod tests {
         assert!(settings.notifications && settings.original_view);
         // Settings saved before the reader could leave images out keep showing them.
         assert!(settings.reader_images);
+        // Space moves on to the next unread conversation only when asked to.
+        assert!(!settings.space_next_unread);
         // The sidebar starts docked until it has been put in auto-hide.
         assert!(!settings.sidebar_auto_hide);
         let hidden: Settings = serde_json::from_str(r#"{"sidebar_auto_hide":true}"#).unwrap();

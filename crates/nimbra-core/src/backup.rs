@@ -438,6 +438,7 @@ preferences! {
     sidebar_hidden: Vec<String>,
     sidebar_auto_hide: bool,
     mark_read: MarkRead,
+    space_next_unread: bool,
     check_every: u32,
     undo_send: u32,
     quote_replies: bool,
@@ -1192,6 +1193,7 @@ mod tests {
                 // A choice from a newer version leaves the setting as it is.
                 "theme": "sepia",
                 "mark_read": "never",
+                "space_next_unread": true,
                 "collapsed": ["labels", "", "labels", "a\u{7}b"],
                 "sidebar_order": { "labels:a": ["x"], "split": ["one"] },
             },
@@ -1214,6 +1216,7 @@ mod tests {
         assert_eq!(into.language, None, "not a locale id");
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
+        assert!(into.space_next_unread);
         assert_eq!(into.collapsed, ["labels"]);
         // Only the shared sections' order comes from the preferences.
         assert_eq!(into.sidebar_order.get("labels:a"), None);
