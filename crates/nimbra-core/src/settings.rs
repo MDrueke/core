@@ -3222,6 +3222,35 @@ mod tests {
     }
 
     #[test]
+    fn the_html_renderer_left_to_the_app_stays_left_to_it() {
+        // Settings saved before the choice leave the engine to the app.
+        let old = from_file(br#"{"signature":"Luan"}"#).unwrap();
+        assert_eq!(old.html_renderer, HtmlRenderer::Default);
+        // Saved as `default`, not as the engine it stands for today, and read back so.
+        let saved = to_file(&old).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(file["html_renderer"], "default");
+        assert_eq!(
+            from_file(&saved).unwrap().html_renderer,
+            HtmlRenderer::Default
+        );
+        // A choice is kept as made.
+        for (chosen, name) in [
+            (HtmlRenderer::WebView, "webview"),
+            (HtmlRenderer::Blitz, "blitz"),
+        ] {
+            let saved = to_file(&Settings {
+                html_renderer: chosen,
+                ..Settings::default()
+            })
+            .unwrap();
+            let file: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(file["html_renderer"], name);
+            assert_eq!(from_file(&saved).unwrap().html_renderer, chosen);
+        }
+    }
+
+    #[test]
     fn conversations_stay_on_for_settings_kept_before_the_choice() {
         let old: Settings = serde_json::from_str(r#"{"list_width":500}"#).unwrap();
         assert!(old.conversations);
