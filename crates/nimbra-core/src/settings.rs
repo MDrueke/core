@@ -51,6 +51,9 @@ pub struct Settings {
     pub images_from: Vec<String>,
     /// In dark theme, give light emails a dark page in the original view.
     pub dark_emails: bool,
+    /// The engine that draws HTML emails in the original view (desktop app): the platform's
+    /// default unless one was chosen.
+    pub html_renderer: HtmlRenderer,
     /// Light, dark, or follow the system.
     pub theme: ThemeChoice,
     /// The colours of the light and dark themes.
@@ -1154,6 +1157,24 @@ impl AccountRef {
     }
 }
 
+/// The engine that draws HTML emails. `Default` leaves it to the app, which may pick a
+/// different one per platform and change it in a later version; the others are a choice the
+/// user made, kept as it is. Unknown names (an engine from a newer version) read as
+/// `Default`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlRenderer {
+    /// The platform's own web view: WebKit on macOS and Linux, WebView2 on Windows.
+    WebView,
+    /// Blitz, an engine in Rust that lays out and paints HTML and CSS itself, with no web
+    /// view and no scripts.
+    Blitz,
+    // Last, for `serde(other)`.
+    #[default]
+    #[serde(other)]
+    Default,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -1254,6 +1275,7 @@ impl Default for Settings {
             reader_images: true,
             images_from: Vec::new(),
             dark_emails: true,
+            html_renderer: HtmlRenderer::Default,
             theme: ThemeChoice::System,
             theme_colors: ThemeColors::Nimbra,
             custom_colors: None,
@@ -3330,6 +3352,16 @@ mod tests {
         assert!(!settings.space_next_unread);
         // The composer opens in the main window until asked to open in its own.
         assert!(!settings.compose_in_window);
+        // The app's own engine unless one was chosen; one from a newer version is the app's.
+        assert_eq!(settings.html_renderer, HtmlRenderer::Default);
+        let blitz: Settings = serde_json::from_str(r#"{"html_renderer":"blitz"}"#).unwrap();
+        assert_eq!(blitz.html_renderer, HtmlRenderer::Blitz);
+        let newer: Settings = serde_json::from_str(r#"{"html_renderer":"later"}"#).unwrap();
+        assert_eq!(newer.html_renderer, HtmlRenderer::Default);
+        assert_eq!(
+            serde_json::to_value(HtmlRenderer::WebView).unwrap(),
+            serde_json::json!("webview")
+        );
         // The sidebar starts docked until it has been put in auto-hide.
         assert!(!settings.sidebar_auto_hide);
         let hidden: Settings = serde_json::from_str(r#"{"sidebar_auto_hide":true}"#).unwrap();
