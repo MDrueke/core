@@ -9,6 +9,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - Gmail over IMAP: a message with a label Gmail sends as a literal (`X-GM-LABELS (\Inbox {6}…)`) no longer fails its whole FETCH. The vendored `imap-proto` reads a label as an astring (atom, quoted or literal), and a row that still cannot be read alone is asked once more without `X-GM-LABELS` (`GMAIL_ROW_FETCH_ALONE`), listed in its folder without its other labels instead of passed over. Each such message cost a new connection, so a few in the inbox made it time out, and the account showed offline with its changes waiting.
+- Gmail over IMAP: mail marked Done on another device leaves the Inbox when its removal is read, even while All Mail is being downloaded ([#260](https://github.com/nimbra-mail/core/issues/260)). Thanks, [jab098](https://github.com/jab098).
 
 ## [0.1.100] - 2026-12-19
 
