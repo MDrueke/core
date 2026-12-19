@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.98] - 2026-12-19
+
 ### Breaking
 - `signature::with_picture` is gone: a signature's picture now lives in its text (below). `signature::inline_picture(html, picture)` puts one kept the old way there, and `Signature::full_html` uses it for a signature not migrated yet. `backup::SignatureBackup` has a new field `pictures` (`Vec<String>`): code that builds one as a struct literal adds `pictures: Vec::new()` or `..Default::default()`.
 
