@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.99] - 2026-12-19
+
 ### Added
 - A picture beside the text in the text editor: a table of one row, the signature's own picture in the first cell and the text in the second, both `valign="middle"`, the picture's cell `padding-right:16px`. `clean_simple` keeps tables (with `border`, `cellpadding`, `cellspacing` and a cell's `valign`), and `fits_text_editor` takes a table only in this shape (one row, two cells, a kept picture in the first); any other still sends a signature to the HTML view.
 
