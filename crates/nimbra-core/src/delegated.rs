@@ -531,6 +531,10 @@ impl Provider for Delegated {
         self.own.fill_page()
     }
 
+    fn downloaded(&self) -> u64 {
+        self.own.downloaded()
+    }
+
     fn messages_page(
         &self,
         view: View,

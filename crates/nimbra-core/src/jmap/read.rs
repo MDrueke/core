@@ -142,6 +142,39 @@ impl Client {
         self.read_emails(&emails)
     }
 
+    /// `read_thread` for several threads (`Provider::threads`): their messages' structure
+    /// in one request (`threads_messages`), then each thread's read as `read_thread` reads
+    /// it. When that request is refused (too large, a server that reads fewer at once),
+    /// one thread at a time.
+    pub(super) fn read_threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let mut properties = META.to_vec();
+        properties.push("bodyStructure");
+        let emails = match self.threads_messages(ids, &properties) {
+            Ok(emails) => emails,
+            // Offline, signed out, the server too busy: every thread waits.
+            Err(error)
+                if crate::mail::retry_later(&error) || error.is::<crate::mail::SignedOut>() =>
+            {
+                let mut errors = crate::mail::Errors::new(error);
+                return ids.iter().map(|_| Err(errors.next())).collect();
+            }
+            Err(_) => return ids.iter().map(|id| self.read_thread(id)).collect(),
+        };
+        ids.iter()
+            .map(|id| {
+                let mine: Vec<Email> = emails
+                    .iter()
+                    .filter(|email| email.thread_id == *id)
+                    .cloned()
+                    .collect();
+                if mine.is_empty() {
+                    return Err(gone("conversation"));
+                }
+                self.read_emails(&mine)
+            })
+            .collect()
+    }
+
     /// One message of a message row (`Provider::message`, `id` its row's): read as
     /// `read_thread` reads each. Blocking (network: one request, and its blob unless kept).
     pub(super) fn read_message(&self, id: &str) -> Result<Message> {

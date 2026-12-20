@@ -2613,3 +2613,28 @@ fn an_email_is_found_by_its_message_id_on_the_server() {
     // Not a Message-ID: nothing is asked.
     assert_eq!(client.find_message("not one").unwrap(), None);
 }
+
+#[test]
+fn the_fills_threads_come_in_one_request() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    client.profile().unwrap();
+    let before = fake.requests().len();
+    let ids = [ana.clone(), "Tgone".to_string(), ben, cleo];
+    let threads = client.threads(&ids);
+    let thread_gets = fake.requests()[before..]
+        .iter()
+        .filter(|calls| names(calls).iter().any(|n| n == "Thread/get"))
+        .count();
+    assert_eq!(thread_gets, 1);
+    assert_eq!(threads[0].as_ref().unwrap().len(), 2);
+    assert!(threads[1].as_ref().is_err_and(crate::mail::is_gone));
+    assert_eq!(threads[2].as_ref().unwrap().len(), 1);
+    assert_eq!(threads[3].as_ref().unwrap().len(), 1);
+    // The same as each read on its own.
+    assert_eq!(
+        threads[0].as_ref().unwrap()[1].snippet,
+        client.thread(&ana).unwrap()[1].snippet
+    );
+}

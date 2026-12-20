@@ -110,6 +110,15 @@ const FILL_FOR: Duration = Duration::from_secs(5);
 const RAW_KEPT: usize = 40;
 /// At most this much of them: one with large attachments is fetched again instead.
 const RAW_KEPT_BYTES: usize = 64 * 1024 * 1024;
+/// The background fill's threads (`Provider::threads`) fetched together: in requests of
+/// at most this many bytes of messages each, and threads of this many in all a step.
+const RAWS_AT_ONCE: usize = 4 * 1024 * 1024;
+const RAWS_A_STEP: usize = 32 * 1024 * 1024;
+/// The fill's messages larger than this are fetched without their large files
+/// (`Slim`): the app keeps only a file's name and size, and fetches it when opened.
+const SLIM_FROM: usize = 256 * 1024;
+/// A part of a message fetched `Slim` that is fetched all the same, whatever it is.
+const SLIM_KEEPS: usize = 16 * 1024;
 /// Why a shared mailbox's folder is not renamed or deleted here.
 const SHARED_FOLDER: &str = "A shared mailbox's folders are changed by whoever shares it.";
 /// Why one of the server's own folders (an Inbox, a Trash, `NETEASE_FOLDERS`) is not
@@ -1690,6 +1699,94 @@ impl<S: Read + Write> Fetcher<'_, S> {
         Ok(body_of(&fetched, uid))
     }
 
+    /// The sizes of these messages of `folder`, in a few requests: none when the folder
+    /// has another UIDVALIDITY now (or they are gone), for `raw` to fetch one by one.
+    fn sizes(&mut self, folder: &str, validity: u32, uids: &[u32]) -> Result<Vec<(u32, usize)>> {
+        let mut sizes = Vec::new();
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        if *self.validity != 0 && *self.validity != validity {
+            return Ok(sizes);
+        }
+        for set in uid_sets(uids.to_vec()) {
+            let fetched = self.session.uid_fetch(set, "(UID RFC822.SIZE)")?;
+            sizes.extend(
+                fetched
+                    .iter()
+                    .filter_map(|f| Some((f.uid?, f.size? as usize))),
+            );
+        }
+        Ok(sizes)
+    }
+
+    /// `raw` for many messages of `folder` (with their `sizes`), in parts of
+    /// `RAWS_AT_ONCE` bytes at most (a larger message alone). Any it leaves out are for
+    /// `raw` to fetch one by one.
+    fn raws(
+        &mut self,
+        folder: &str,
+        validity: u32,
+        sizes: &[(u32, usize)],
+    ) -> Result<HashMap<u32, Vec<u8>>> {
+        let mut raws = HashMap::new();
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        if *self.validity != 0 && *self.validity != validity {
+            return Ok(raws);
+        }
+        let mut parts: Vec<Vec<u32>> = Vec::new();
+        let mut bytes = 0;
+        for &(uid, size) in sizes {
+            if parts.is_empty() || bytes + size > RAWS_AT_ONCE {
+                parts.push(Vec::new());
+                bytes = 0;
+            }
+            parts.last_mut().expect("pushed above").push(uid);
+            bytes += size;
+        }
+        for part in parts {
+            crate::quota::go_on()?;
+            let fetched = self
+                .session
+                .uid_fetch(uid_set(&part), "(UID BODY.PEEK[])")?;
+            for fetch in fetched.iter() {
+                if let (Some(uid), Some(body)) = (fetch.uid, fetch.body()) {
+                    raws.insert(uid, body.to_vec());
+                }
+            }
+        }
+        Ok(raws)
+    }
+
+    /// Message `uid` of `folder` as `slim` says: its header, the MIME header of each part
+    /// and the content of those it keeps, put together again with each one left out
+    /// empty. `None` when the server does not give it so, for `raw` to fetch it whole.
+    fn slim(
+        &mut self,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+        slim: &Slim,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        if *self.validity != 0 && *self.validity != validity {
+            return Ok(None);
+        }
+        let mut items = vec!["UID".to_string(), "BODY.PEEK[HEADER]".to_string()];
+        slim.part.items(&mut items);
+        let fetched = self
+            .session
+            .uid_fetch(uid.to_string(), format!("({})", items.join(" ")))?;
+        Ok(fetched
+            .iter()
+            .filter(|fetch| fetch.uid == Some(uid))
+            .find_map(|fetch| slim.put_together(fetch)))
+    }
+
     /// The newest message in `folder` with this Message-ID: its UID there.
     fn find(&mut self, folder: &str, message_id: &str) -> Result<Option<u32>> {
         if self.select(folder)?.exists == 0 {
@@ -1814,6 +1911,8 @@ pub struct Client {
     /// found again, or `None` when it was looked for and not found. Memory only.
     moved: Mutex<HashMap<String, Option<String>>>,
     writes: AtomicU64,
+    /// Bytes of messages fetched whole so far (`Provider::downloaded`).
+    downloaded: AtomicU64,
     /// Shared with the IDLE thread.
     watch: Arc<Watch>,
     /// The changes the IDLE connection had announced when the inbox was last looked at
@@ -2088,6 +2187,7 @@ impl Client {
             raw: Mutex::new(VecDeque::new()),
             moved: Mutex::default(),
             writes: AtomicU64::new(0),
+            downloaded: AtomicU64::new(0),
             watch: Arc::default(),
             inbox_heard: Mutex::new(None),
             inbox_retry: Mutex::new(false),
@@ -4366,6 +4466,16 @@ impl Client {
     /// each Message-ID, read from a copy outside Trash when there is one. Blocking
     /// (network, for what is not kept in memory).
     fn read_copies(&self, copies: Vec<(Folder, u32, Entry)>) -> Result<Vec<Message>> {
+        self.read_copies_from(copies, &mut HashMap::new())
+    }
+
+    /// `read_copies`, taking each message's raw content from `fetched` (by its key), where
+    /// it is there, rather than from `raw`.
+    fn read_copies_from(
+        &self,
+        copies: Vec<(Folder, u32, Entry)>,
+        fetched: &mut HashMap<String, Arc<Vec<u8>>>,
+    ) -> Result<Vec<Message>> {
         // The account's own copies: any copy of them is in Sent or Drafts (Gmail's
         // `[Gmail]/Sent Mail` too, as a message is in every mailbox it is labelled with).
         let own: HashSet<String> = copies
@@ -4399,18 +4509,8 @@ impl Client {
                 Some(crate::mail::Bin::Trash)
             }
         };
-        // One copy of each message: not the one in Trash when there is another.
-        let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
-        for copy in copies {
-            let better = chosen
-                .get(&copy.2.message_id)
-                .is_none_or(|kept| kept.0.role == Role::Trash && copy.0.role != Role::Trash);
-            if better {
-                chosen.insert(copy.2.message_id.clone(), copy);
-            }
-        }
         let mut messages = Vec::new();
-        for (folder, uid, entry) in chosen.into_values() {
+        for (folder, uid, entry) in one_copy_each(copies).into_values() {
             let validity = self
                 .state
                 .lock()
@@ -4419,7 +4519,10 @@ impl Client {
                 .get(&folder.name)
                 .map_or(0, |k| k.uid_validity);
             let key = message_key(&folder.name, validity, uid);
-            let raw = self.raw(&key)?;
+            let raw = match fetched.remove(&key) {
+                Some(raw) => raw,
+                None => self.raw(&key)?,
+            };
             if let Some(mut message) =
                 crate::mime::message(&raw, &key, &self.receiver(), &self.keys())
             {
@@ -5839,6 +5942,8 @@ impl Client {
                     ))
                 })
         })?;
+        self.downloaded
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
         let raw = Arc::new(raw);
         keep_raw(&mut self.raw.lock().unwrap(), key, raw.clone());
         Ok(raw)
@@ -6344,6 +6449,10 @@ impl Provider for Client {
         self.writes.load(Ordering::Relaxed)
     }
 
+    fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
     fn forget_rows(&self) {
         *self.state.lock().unwrap() = State::default();
         self.raw.lock().unwrap().clear();
@@ -6741,6 +6850,181 @@ impl Provider for Client {
             self.save();
         }
         self.read_copies(copies)
+    }
+
+    /// In the background (the fill), each thread's copies as `thread` finds them, then
+    /// their messages a few requests for each folder (`Fetcher::sizes`, `Fetcher::raws`)
+    /// rather than one or two for each message. Only as many threads as come within
+    /// `RAWS_A_STEP` bytes (the first always): the rest are for the next step. Otherwise
+    /// one thread at a time, as `thread`.
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        if crate::quota::current() != crate::quota::Priority::Background {
+            return ids.iter().map(|id| self.thread(id)).collect();
+        }
+        let all_fail = |error: anyhow::Error| {
+            let mut errors = crate::mail::Errors::new(error);
+            ids.iter().map(|_| Err(errors.next())).collect()
+        };
+        let looked = self.with_free(|connection| {
+            let folders = self.folders(connection)?;
+            let mut all = Vec::new();
+            for id in ids {
+                if !is_thread_id(id) {
+                    all.push(None);
+                    continue;
+                }
+                let place: Vec<Folder> = self
+                    .copies_in(&folders, id)
+                    .into_iter()
+                    .map(|(folder, _, _)| folder)
+                    .find(|folder| folder.shared.is_some())
+                    .into_iter()
+                    .collect();
+                self.ensure_indexed(connection, &first_folders(&place, &folders))?;
+                all.push(Some(self.copies_in(&folders, id)));
+            }
+            Ok(all)
+        });
+        let copies = match looked {
+            Ok(copies) => copies,
+            // Paused, offline, signed out, the rate limit: every thread waits. Any other
+            // failure: one thread at a time, so only the one that fails is passed over.
+            Err(error) => match fails_all(error) {
+                Some(error) => return all_fail(error),
+                None => return ids.iter().map(|id| self.thread(id)).collect(),
+            },
+        };
+        let chosen: Vec<Vec<(Folder, u32)>> = copies
+            .iter()
+            .map(|copies| {
+                let copies = copies.clone().unwrap_or_default();
+                one_copy_each(copies)
+                    .into_values()
+                    .map(|(folder, uid, _)| (folder, uid))
+                    .collect()
+            })
+            .collect();
+        let validity = |folder: &Folder| {
+            let state = self.state.lock().unwrap();
+            state
+                .folders
+                .get(&folder.name)
+                .map_or(0, |k| k.uid_validity)
+        };
+        let mut sizes: HashMap<(String, u32), usize> = HashMap::new();
+        let mut slims: HashMap<(String, u32), Slim> = HashMap::new();
+        for (folder, uids) in by_folder(&chosen) {
+            let validity = validity(&folder);
+            match self.with_free(|c| c.fetcher().sizes(&folder.name, validity, &uids)) {
+                Ok(got) => sizes.extend(
+                    got.into_iter()
+                        .map(|(uid, size)| ((folder.name.clone(), uid), size)),
+                ),
+                Err(error) => {
+                    if let Some(error) = fails_all(error) {
+                        return all_fail(error);
+                    }
+                }
+            }
+            // The large ones: how to fetch each without its large files.
+            let large: Vec<u32> = uids
+                .iter()
+                .copied()
+                .filter(|uid| sizes.get(&(folder.name.clone(), *uid)) > Some(&SLIM_FROM))
+                .collect();
+            if large.is_empty() {
+                continue;
+            }
+            let looked = self.with_free(|connection| {
+                let take = &mut |at: u32, fetched: &::imap::types::Fetches| {
+                    for fetch in fetched.iter().filter(|_| at == validity) {
+                        if let (Some(uid), Some(structure)) = (fetch.uid, fetch.bodystructure())
+                            && let Some(slim) = Slim::of(structure)
+                        {
+                            slims.insert((folder.name.clone(), uid), slim);
+                        }
+                    }
+                };
+                self.fetch_readable(
+                    connection,
+                    &folder.name,
+                    &large,
+                    "(UID BODYSTRUCTURE)",
+                    None,
+                    &[],
+                    take,
+                )
+            });
+            if let Err(error) = looked
+                && let Some(error) = fails_all(error)
+            {
+                return all_fail(error);
+            }
+        }
+        let size = |folder: &Folder, uid: u32| {
+            let key = (folder.name.clone(), uid);
+            slims
+                .get(&key)
+                .map(|slim| slim.bytes)
+                .or(sizes.get(&key).copied())
+        };
+        let mut bytes = 0;
+        let taken = chosen
+            .iter()
+            .position(|messages| {
+                bytes += messages
+                    .iter()
+                    .filter_map(|(folder, uid)| size(folder, *uid))
+                    .sum::<usize>();
+                bytes > RAWS_A_STEP
+            })
+            .map_or(chosen.len(), |past| past.max(1));
+        let mut fetched = HashMap::new();
+        for (folder, uids) in by_folder(&chosen[..taken]) {
+            let validity = validity(&folder);
+            let (slim, whole): (Vec<u32>, Vec<u32>) = uids
+                .into_iter()
+                .partition(|uid| slims.contains_key(&(folder.name.clone(), *uid)));
+            let sized: Vec<(u32, usize)> = whole
+                .into_iter()
+                .filter_map(|uid| Some((uid, size(&folder, uid)?)))
+                .collect();
+            let raws = self.with_free(|c| {
+                let mut raws = c.fetcher().raws(&folder.name, validity, &sized)?;
+                for uid in &slim {
+                    crate::quota::go_on()?;
+                    let plan = &slims[&(folder.name.clone(), *uid)];
+                    if let Some(raw) = c.fetcher().slim(&folder.name, validity, *uid, plan)? {
+                        raws.insert(*uid, raw);
+                    }
+                }
+                Ok(raws)
+            });
+            match raws {
+                Ok(raws) => fetched.extend(raws.into_iter().map(|(uid, raw)| {
+                    self.downloaded
+                        .fetch_add(raw.len() as u64, Ordering::Relaxed);
+                    (message_key(&folder.name, validity, uid), Arc::new(raw))
+                })),
+                Err(error) => {
+                    if let Some(error) = fails_all(error) {
+                        return all_fail(error);
+                    }
+                }
+            }
+        }
+        copies
+            .into_iter()
+            .take(taken)
+            .map(|copies| match copies {
+                Some(copies) => self.read_copies_from(copies, &mut fetched),
+                None => Err(anyhow!("unexpected thread id")),
+            })
+            .collect()
+    }
+
+    fn fill_threads(&self) -> usize {
+        50
     }
 
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
@@ -8109,6 +8393,270 @@ fn select_folder<S: Read + Write>(
     // the news, and the library would keep it all for as long as the connection lasts.
     session.take_all_unsolicited().for_each(drop);
     Ok(mailbox)
+}
+
+/// How the fill fetches a large message (`SLIM_FROM`) without its large files: every
+/// part of it but those left out, which are put back empty with their size in a
+/// `mime::LEFT_OUT` header. The parts stay in place, so a file's id is the same as in the
+/// whole message, which opening it fetches.
+#[derive(Debug)]
+struct Slim {
+    part: SlimPart,
+    /// About what it takes to fetch it so.
+    bytes: usize,
+}
+
+#[derive(Debug)]
+enum SlimPart {
+    One {
+        path: Vec<u32>,
+        /// Its size when it is left out.
+        left_out: Option<usize>,
+    },
+    Many {
+        path: Vec<u32>,
+        boundary: String,
+        parts: Vec<SlimPart>,
+    },
+}
+
+impl Slim {
+    /// `None` when the message is better fetched whole: signed or encrypted as a whole
+    /// (what is signed must be as sent), a part the server describes oddly, or nothing
+    /// large to leave out.
+    fn of(structure: &::imap_proto::types::BodyStructure) -> Option<Slim> {
+        use ::imap_proto::types::BodyStructure;
+        let common = match structure {
+            BodyStructure::Basic { common, .. }
+            | BodyStructure::Text { common, .. }
+            | BodyStructure::Message { common, .. }
+            | BodyStructure::Multipart { common, .. } => common,
+        };
+        let kind = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
+        if crate::mime::is_smime_type(&kind) || kind == "multipart/encrypted" {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut pictures = crate::mail::INLINE_IMAGE_BUDGET;
+        let part = SlimPart::of(structure, Vec::new(), &mut bytes, &mut pictures)?;
+        part.leaves_out().then_some(Slim { part, bytes })
+    }
+
+    /// The message from what `Fetcher::slim` asked.
+    fn put_together(&self, fetch: &::imap::types::Fetch) -> Option<Vec<u8>> {
+        use ::imap_proto::types::{MessageSection, SectionPath};
+        let header = fetch.section(&SectionPath::Full(MessageSection::Header))?;
+        let mut raw = Vec::with_capacity(self.bytes);
+        match &self.part {
+            // A message of one part: its header is the message's.
+            SlimPart::One { left_out, .. } => header_with(&mut raw, header, *left_out),
+            SlimPart::Many { .. } => raw.extend_from_slice(header),
+        }
+        self.part.content(fetch, &mut raw)?;
+        Some(raw)
+    }
+}
+
+impl SlimPart {
+    fn of(
+        structure: &::imap_proto::types::BodyStructure,
+        path: Vec<u32>,
+        bytes: &mut usize,
+        pictures: &mut usize,
+    ) -> Option<SlimPart> {
+        use ::imap_proto::types::BodyStructure;
+        // A MIME header, about.
+        *bytes += 512;
+        let (common, other) = match structure {
+            BodyStructure::Multipart { common, bodies, .. } => {
+                let boundary = common
+                    .ty
+                    .params
+                    .iter()
+                    .flatten()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("boundary"))
+                    .map(|(_, value)| value.to_string())
+                    .filter(|b| !b.is_empty() && !b.contains(['\r', '\n']))?;
+                let mut parts = Vec::new();
+                for (at, body) in bodies.iter().enumerate() {
+                    let mut place = path.clone();
+                    place.push(at as u32 + 1);
+                    parts.push(SlimPart::of(body, place, bytes, pictures)?);
+                }
+                return Some(SlimPart::Many {
+                    path,
+                    boundary,
+                    parts,
+                });
+            }
+            // Text (the message itself, an invite) and attached messages: always.
+            BodyStructure::Text { other, .. } | BodyStructure::Message { other, .. } => {
+                (None, other)
+            }
+            BodyStructure::Basic { common, other, .. } => (Some(common), other),
+        };
+        let path = if path.is_empty() { vec![1] } else { path };
+        let size = other.octets as usize;
+        let keep = match common {
+            None => true,
+            Some(common) => {
+                let kind = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
+                // A picture the message shows (`cid:`), while it fits what the reader
+                // inlines.
+                let picture = kind.starts_with("image/") && other.id.is_some() && size <= *pictures;
+                if picture {
+                    *pictures -= size;
+                }
+                size <= SLIM_KEEPS
+                    || picture
+                    || kind == "application/ics"
+                    || kind.contains("pkcs7")
+                    || kind.contains("pgp")
+            }
+        };
+        if keep {
+            *bytes += size;
+        }
+        let left_out = (!keep).then(|| decoded_size(size, &other.transfer_encoding));
+        Some(SlimPart::One { path, left_out })
+    }
+
+    fn leaves_out(&self) -> bool {
+        match self {
+            SlimPart::One { left_out, .. } => left_out.is_some(),
+            SlimPart::Many { parts, .. } => parts.iter().any(SlimPart::leaves_out),
+        }
+    }
+
+    /// What to ask for this part's parts: their MIME headers, and the content of each kept.
+    fn items(&self, items: &mut Vec<String>) {
+        match self {
+            SlimPart::One { path, left_out } => {
+                if left_out.is_none() {
+                    items.push(format!("BODY.PEEK[{}]", section(path)));
+                }
+            }
+            SlimPart::Many { parts, .. } => {
+                for part in parts {
+                    let path = match part {
+                        SlimPart::One { path, .. } | SlimPart::Many { path, .. } => path,
+                    };
+                    items.push(format!("BODY.PEEK[{}.MIME]", section(path)));
+                    part.items(items);
+                }
+            }
+        }
+    }
+
+    /// This part's content, put together as sent (but for what is left out).
+    fn content(&self, fetch: &::imap::types::Fetch, raw: &mut Vec<u8>) -> Option<()> {
+        use ::imap_proto::types::{MessageSection, SectionPath};
+        match self {
+            SlimPart::One { path, left_out } => {
+                if left_out.is_none() {
+                    // A part the server has as empty may come as NIL.
+                    let content = fetch.section(&SectionPath::Part(path.clone(), None));
+                    raw.extend_from_slice(content.unwrap_or_default());
+                }
+            }
+            SlimPart::Many {
+                boundary, parts, ..
+            } => {
+                for part in parts {
+                    let (path, left_out) = match part {
+                        SlimPart::One { path, left_out } => (path, *left_out),
+                        SlimPart::Many { path, .. } => (path, None),
+                    };
+                    let mime = SectionPath::Part(path.clone(), Some(MessageSection::Mime));
+                    raw.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+                    header_with(raw, fetch.section(&mime)?, left_out);
+                    part.content(fetch, raw)?;
+                }
+                raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            }
+        }
+        Some(())
+    }
+}
+
+/// A header block as the server gave it, with `mime::LEFT_OUT` when the part's content is
+/// left out, ending in its blank line.
+fn header_with(raw: &mut Vec<u8>, header: &[u8], left_out: Option<usize>) {
+    let end = header
+        .iter()
+        .rposition(|b| !matches!(b, b'\r' | b'\n'))
+        .map_or(0, |at| at + 1);
+    if end > 0 {
+        raw.extend_from_slice(&header[..end]);
+        raw.extend_from_slice(b"\r\n");
+    }
+    if let Some(size) = left_out {
+        raw.extend_from_slice(format!("{}: {size}\r\n", crate::mime::LEFT_OUT).as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+}
+
+/// A part's section number (`1.2`).
+fn section(path: &[u32]) -> String {
+    path.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// About the size of a part's content once decoded, from what it takes as sent.
+fn decoded_size(octets: usize, encoding: &::imap_proto::types::ContentEncoding) -> usize {
+    match encoding {
+        // Four characters for three bytes, and a line break each 76.
+        ::imap_proto::types::ContentEncoding::Base64 => octets / 78 * 57 + octets % 78 * 3 / 4,
+        _ => octets,
+    }
+}
+
+/// The background fill's messages (`Provider::threads`), by folder.
+fn by_folder(threads: &[Vec<(Folder, u32)>]) -> Vec<(Folder, Vec<u32>)> {
+    let mut wanted: Vec<(Folder, Vec<u32>)> = Vec::new();
+    for (folder, uid) in threads.iter().flatten() {
+        match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
+            Some((_, uids)) => uids.push(*uid),
+            None => wanted.push((folder.clone(), vec![*uid])),
+        }
+    }
+    wanted
+}
+
+/// What every thread of a background step fails with when fetching their messages
+/// together fails: paused, offline, signed out, the rate limit, or the server's limit on
+/// what an account downloads (Gmail's "command or bandwidth limits", answered without
+/// ending the connection), so the fill waits rather than asks for each message alone.
+/// `None` for a message the server could not give with the others: each one by one.
+fn fails_all(error: anyhow::Error) -> Option<anyhow::Error> {
+    if error.is::<crate::quota::Held>()
+        || error.is::<Offline>()
+        || error.is::<SignedOut>()
+        || crate::mail::retry_later(&error)
+    {
+        Some(error)
+    } else if limited(&error) {
+        Some(error.context(RateLimited))
+    } else {
+        None
+    }
+}
+
+/// One copy of each message of a thread, by Message-ID: not the one in Trash when there is
+/// another.
+fn one_copy_each(copies: Vec<(Folder, u32, Entry)>) -> BTreeMap<String, (Folder, u32, Entry)> {
+    let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
+    for copy in copies {
+        let better = chosen
+            .get(&copy.2.message_id)
+            .is_none_or(|kept| kept.0.role == Role::Trash && copy.0.role != Role::Trash);
+        if better {
+            chosen.insert(copy.2.message_id.clone(), copy);
+        }
+    }
+    chosen
 }
 
 /// The body of message `uid` in `fetched`. The server may tell of the same message's
@@ -19075,5 +19623,168 @@ mod live {
             assert_eq!(c.counts(&ids).len(), ids.len(), "{port}");
             c.unread_elsewhere().unwrap();
         }
+    }
+
+    /// The fill downloads many conversations' messages in a few requests a step, not
+    /// one or two for each message: on a slow link (NIMBRA_TEST_IMAP_PORT through a delay)
+    /// sixty conversations of three messages are kept in seconds.
+    #[test]
+    #[ignore]
+    fn live_the_fill_downloads_many_conversations_at_once() {
+        use crate::mailstore::{MailStore, Step, backfill_progress as progress, backfill_step};
+        let user = format!("m{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        const THREADS: usize = 60;
+        for t in 0..THREADS {
+            let root = format!("<t{t}@x>");
+            put(
+                &c,
+                "INBOX",
+                &mail(&root, &format!("Topic {t}"), "", "First."),
+                true,
+            );
+            let refs = format!("In-Reply-To: {root}\r\nReferences: {root}\r\n");
+            put(
+                &c,
+                "Sent",
+                &mail(
+                    &format!("<t{t}r@x>"),
+                    &format!("Re: Topic {t}"),
+                    &refs,
+                    "Reply.",
+                ),
+                true,
+            );
+            let refs = format!("In-Reply-To: <t{t}r@x>\r\nReferences: {root} <t{t}r@x>\r\n");
+            put(
+                &c,
+                "INBOX",
+                &mail(
+                    &format!("<t{t}s@x>"),
+                    &format!("Re: Topic {t}"),
+                    &refs,
+                    "Again.",
+                ),
+                true,
+            );
+        }
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while !progress(&db).unwrap().listed || !progress(&db).unwrap().messages_listed {
+            assert_eq!(backfill_step(&c, &db).unwrap(), Step::More);
+            steps += 1;
+            assert!(steps < 20);
+        }
+        let began = Instant::now();
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 100);
+        }
+        let took = began.elapsed();
+        eprintln!("kept {THREADS} conversations' messages in {took:?}");
+        assert_eq!(db.counts().unwrap(), (THREADS as u64, THREADS as u64));
+        // Each with all three of its messages, Sent's reply among them.
+        for words in ["First", "Reply", "Again"] {
+            let found = db
+                .search(&Query::parse(words).unwrap(), 100, |_| None)
+                .unwrap();
+            assert_eq!(found.len(), THREADS, "{words}");
+            assert!(found.iter().all(|row| row.loaded && row.message_count == 3));
+        }
+        std::fs::remove_file(db.path()).ok();
+    }
+
+    /// The fill fetches a large message without its large file (`Slim`): the same text,
+    /// pictures and attachment list as the whole message, for a few kilobytes; the file
+    /// itself comes when opened.
+    #[test]
+    #[ignore]
+    fn live_the_fill_leaves_large_files_for_when_they_are_opened() {
+        use base64::Engine as _;
+        let user = format!("m{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let b64 = |bytes: &[u8]| {
+            let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+            text.as_bytes()
+                .chunks(76)
+                .map(|line| String::from_utf8_lossy(line).into_owned())
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        };
+        let pdf: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let logo: Vec<u8> = (0..2_000u32).map(|i| (i % 13) as u8).collect();
+        let raw = format!(
+            "From: Ana <ana@example.com>\r\nTo: me@example.org\r\nSubject: Report\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <report@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+             --m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+             --r\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+             --a\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nThe report is attached.\r\n\
+             --a\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n\
+             <p>The report is attached.</p><img src=\"cid:logo@x\">\r\n--a--\r\n\
+             --r\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--r--\r\n\
+             --m\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--m--\r\n",
+            b64(&logo),
+            b64(&pdf)
+        );
+        put(&c, "INBOX", &raw, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 10, None).unwrap();
+        let id = rows[0].id.clone();
+        let whole = c.thread(&id).unwrap();
+        let before = c.downloaded();
+        let slim = crate::quota::with(crate::quota::Priority::Background, || {
+            c.threads(std::slice::from_ref(&id))
+        })
+        .pop()
+        .unwrap()
+        .unwrap();
+        let took = c.downloaded() - before;
+        assert!(took < 20_000, "{took} bytes");
+        let (whole, slim) = (&whole[0], &slim[0]);
+        assert_eq!(slim.blocks, whole.blocks);
+        assert_eq!(slim.html, whole.html);
+        assert!(slim.html.as_deref().unwrap().contains("data:image/png"));
+        assert_eq!(slim.attachments.len(), 1);
+        let (a, b) = (&slim.attachments[0], &whole.attachments[0]);
+        assert_eq!(
+            (&a.name, &a.attachment_id, &a.mime),
+            (&b.name, &b.attachment_id, &b.mime)
+        );
+        assert!(a.size.abs_diff(b.size) < 1_000, "{} vs {}", a.size, b.size);
+        assert_eq!(c.download(&slim.key, &a.attachment_id).unwrap(), pdf);
+    }
+
+    /// A step takes only as many conversations as come within `RAWS_A_STEP` (the first
+    /// always): the others wait for the next step, not fetched one by one in this one.
+    #[test]
+    #[ignore]
+    fn live_a_fill_step_leaves_what_is_past_its_size_for_the_next() {
+        use crate::mailstore::{MailStore, Step, backfill_progress as progress, backfill_step};
+        let user = format!("m{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let big = "x".repeat(RAWS_A_STEP * 2 / 3);
+        for t in 0..3 {
+            put(
+                &c,
+                "INBOX",
+                &mail(&format!("<big{t}@x>"), &format!("Big {t}"), "", &big),
+                true,
+            );
+        }
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        while !progress(&db).unwrap().listed || !progress(&db).unwrap().messages_listed {
+            assert_eq!(backfill_step(&c, &db).unwrap(), Step::More);
+        }
+        for kept in 1..=3 {
+            assert_eq!(backfill_step(&c, &db).unwrap(), Step::More);
+            assert_eq!(db.counts().unwrap(), (3, kept));
+        }
+        assert_eq!(backfill_step(&c, &db).unwrap(), Step::Done);
+        std::fs::remove_file(db.path()).ok();
     }
 }

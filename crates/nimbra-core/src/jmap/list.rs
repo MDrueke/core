@@ -509,6 +509,30 @@ impl Client {
     }
 }
 
+impl Client {
+    /// `thread_messages` for several threads, in one request: those it finds no message
+    /// of have none in what it gives. Fails (the caller then asks one by one) where the
+    /// server reads fewer at once. Blocking (network).
+    pub(super) fn threads_messages(
+        &self,
+        ids: &[String],
+        properties: &[&str],
+    ) -> Result<Vec<Email>> {
+        for id in ids {
+            checked_thread(id)?;
+        }
+        let account = self.account_id()?;
+        let mut batch = Batch::new();
+        let thread = batch.add("Thread/get", json!({ "accountId": account, "ids": ids }));
+        let args = json!({ "accountId": account,
+            "#ids": back(&thread, "Thread/get", "/list/*/emailIds") });
+        let emails = batch.add("Email/get", email_get(args, properties));
+        let emails = emails_in(self.call(&batch)?.of(&emails, "Email/get")?);
+        self.learn(&emails);
+        Ok(emails)
+    }
+}
+
 fn thread_emails(answer: &Value) -> Vec<String> {
     answer
         .get("list")

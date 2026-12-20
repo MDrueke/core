@@ -1406,6 +1406,19 @@ impl Provider for Client {
         self.routed(id, Client::read_thread)
     }
 
+    /// The account's own threads together (`Client::read_threads`); a shared account's
+    /// one at a time.
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        if ids.iter().any(|id| crate::scoping::split_row(id).is_some()) {
+            return ids.iter().map(|id| self.thread(id)).collect();
+        }
+        self.read_threads(ids)
+    }
+
+    fn fill_threads(&self) -> usize {
+        50
+    }
+
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         let raw = self.routed(message_id, |client, id| {
             Ok(shared::Unscoped(client.raw(id)?))

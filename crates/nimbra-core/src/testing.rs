@@ -49,6 +49,8 @@ pub struct Fake {
     pub draft_threads: Mutex<HashMap<String, String>>,
     /// Everything fails as offline.
     pub offline: AtomicBool,
+    /// Bytes "downloaded" (`Provider::downloaded`): a thousand for each thread read.
+    pub downloaded: AtomicU64,
     /// Changes to these threads fail as offline while the server answers the rest (a
     /// server that drops the connection on one request).
     pub unreachable_threads: Mutex<Vec<String>>,
@@ -98,6 +100,7 @@ impl Fake {
             drafts: Mutex::new(HashMap::new()),
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
             unreachable_threads: Mutex::new(Vec::new()),
             refused_threads: Mutex::new(Vec::new()),
             empty_threads: Mutex::new(Vec::new()),
@@ -335,6 +338,9 @@ impl Provider for Fake {
     fn writes(&self) -> u64 {
         locked(&self.asked).len() as u64
     }
+    fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::SeqCst)
+    }
     fn forget_rows(&self) {}
     fn keep_rows_in(&self, _: &Arc<Store>) {}
     fn history(&self, start: &str) -> Result<Changes> {
@@ -493,6 +499,7 @@ impl Provider for Fake {
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;
+        self.downloaded.fetch_add(1_000, Ordering::SeqCst);
         if locked(&self.empty_threads).iter().any(|t| t == id) {
             return Ok(Vec::new());
         }

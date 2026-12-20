@@ -781,6 +781,19 @@ fn mime_of(part: &MessagePart, name: &str) -> String {
     }
 }
 
+/// The header an IMAP server's message fetched without its large files has on each
+/// part left out (empty): the file's size (`imap_mail::Slim`).
+pub const LEFT_OUT: &str = "X-Nimbra-Left-Out";
+
+/// A part's size when its content was left out, as `LEFT_OUT` says.
+fn left_out(part: &MessagePart) -> Option<u64> {
+    if part.decoded_len() != 0 {
+        return None;
+    }
+    let value = part.headers().get(LEFT_OUT)?.raw_value();
+    std::str::from_utf8(value).ok()?.trim().parse().ok()
+}
+
 /// One entry per attachment; its id is the part's place in the parser's part list.
 fn attachments(parsed: &Parsed, message_key: &str) -> Vec<Attachment> {
     let message_id = ids(parsed.headers().value("Message-ID")).into_iter().next();
@@ -798,7 +811,7 @@ fn attachments(parsed: &Parsed, message_key: &str) -> Vec<Attachment> {
                 attachment_id: index.to_string(),
                 mime: mime_of(&part, &name),
                 name,
-                size: part.decoded_len() as u64,
+                size: left_out(&part).unwrap_or(part.decoded_len() as u64),
                 rfc_message_id: message_id.clone(),
             }
         })
