@@ -186,6 +186,10 @@ pub struct Settings {
     /// then label id, a `#rrggbb` (`label_colors`). Read and change them through
     /// `label_color` and `set_label_color`.
     pub label_colors: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Colours picked for people's avatars where no picture shows (their initials): by
+    /// address in lower case, one of `label_colors::PALETTE`. The user's own addresses too.
+    /// Read and change them through `avatar_color` and `set_avatar_color`.
+    pub avatar_colors: std::collections::HashMap<String, String>,
 }
 
 /// One source of sender pictures, as kept: its id (`avatars::Source::id`) and whether it is
@@ -1280,6 +1284,7 @@ impl Default for Settings {
             row_buttons: vec![RowButton::Done, RowButton::Snooze, RowButton::Remind],
             secure_dns: true,
             label_colors: Default::default(),
+            avatar_colors: Default::default(),
         }
     }
 }
@@ -1977,6 +1982,29 @@ impl Settings {
         self.set_label_color(account, to, Some(&color))
     }
 
+    /// The colour picked for the avatar of `address` (any case), if one was.
+    pub fn avatar_color(&self, address: &str) -> Option<&str> {
+        self.avatar_colors
+            .get(&address.trim().to_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Keeps a colour for the avatar of `address`: one of `label_colors::PALETTE`. None, or
+    /// anything else, forgets it. Returns whether anything changed.
+    pub fn set_avatar_color(&mut self, address: &str, color: Option<&str>) -> bool {
+        let address = address.trim().to_lowercase();
+        if address.is_empty() {
+            return false;
+        }
+        let color = color
+            .and_then(crate::label_colors::normalize)
+            .filter(|c| crate::label_colors::PALETTE.iter().any(|(_, p)| p == c));
+        match color {
+            Some(color) => self.avatar_colors.insert(address, color.clone()) != Some(color),
+            None => self.avatar_colors.remove(&address).is_some(),
+        }
+    }
+
     /// How long `account`'s mail is kept on the device: its own choice, else `keep_mail`.
     pub fn keep_mail_of(&self, account: &str) -> crate::mailstore::Window {
         self.keep_mail_for
@@ -2669,6 +2697,26 @@ mod tests {
         // Kept before label colours: none.
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.label_colors.is_empty());
+    }
+
+    #[test]
+    fn an_avatar_colour_is_kept_by_address_in_any_case_and_only_from_the_palette() {
+        let mut settings = Settings::default();
+        assert!(settings.set_avatar_color(" Brother@Example.com ", Some("#4A86E8")));
+        assert!(!settings.set_avatar_color("brother@example.com", Some("#4a86e8")));
+        assert_eq!(
+            settings.avatar_color("BROTHER@example.com"),
+            Some("#4a86e8")
+        );
+        assert_eq!(settings.avatar_color("someone@example.com"), None);
+        // Not one of the palette's: nothing kept, and what was kept goes.
+        assert!(!settings.set_avatar_color("other@example.com", Some("#123456")));
+        assert!(settings.set_avatar_color("brother@example.com", Some("blue")));
+        assert!(settings.avatar_colors.is_empty());
+        assert!(!settings.set_avatar_color("", Some("#4a86e8")));
+        // Kept before avatar colours: none.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.avatar_colors.is_empty());
     }
 
     #[test]
