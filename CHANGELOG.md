@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.105] - 2026-12-20
+
 ### Breaking
 - `gmail::revoke_refresh_token` is gone: nothing ends a Google sign-in at Google any more (see Changed).
 
