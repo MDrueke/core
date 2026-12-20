@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- **`Row::cast`, who a list row can name ([`mail::Cast`]).** A new public field: each sender of the conversation once, newest first, and the recipients (To, then Cc) of the latest message the account sent, so an app can name two people and count the rest, with their pictures. Kept in a new `threads.people` column (NULL for rows kept before it, filled when the conversation is listed again). Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.101] - 2026-12-19
 
 ### Breaking

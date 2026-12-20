@@ -1169,16 +1169,18 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 
 /// Adds to a database made before them, once, the `threads` columns that came later:
 /// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
-/// NULL when not known), and `message_id` (the latest message's Message-ID, from
-/// `Summary::message_ids`, for a link to the row). Columns older versions do not name, so
-/// the database still opens in them. Rows kept before them are NULL: the flags until an app
-/// asks for them (`attachment_flags`), as it does for any row shown that does not know;
-/// the Message-ID until the row is listed again.
+/// NULL when not known), `message_id` (the latest message's Message-ID, from
+/// `Summary::message_ids`, for a link to the row) and `people` (`Row::cast`, as JSON).
+/// Columns older versions do not name, so the database still opens in them. Rows kept
+/// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
+/// does for any row shown that does not know; the Message-ID and people until the row is
+/// listed again.
 fn keep_columns(connection: &mut Connection) -> Result<()> {
     for (column, kind) in [
         ("attachments", "INTEGER"),
         ("invite", "INTEGER"),
         ("message_id", "TEXT"),
+        ("people", "TEXT"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -1998,7 +2000,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
-    t.message_id";
+    t.message_id, t.people";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -2082,6 +2084,9 @@ fn read_row(
         Some(view) => Row::listed(kept.summary.clone(), view),
         None => Row::from_summary(kept.summary.clone()),
     };
+    if let Some(cast) = row.get::<_, Option<String>>(25)? {
+        listed.cast = json(Some(cast));
+    }
     if recipient && let Some((name, address)) = kept.recipient {
         listed.sender = name.clone();
         listed.participants = name;
@@ -2127,9 +2132,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite, message_id)
+           invite, message_id, people)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19, ?20)
+           ?19, ?20, ?21)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
@@ -2148,7 +2153,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.invite
              ELSE coalesce(excluded.invite, invite) END,
-           message_id = coalesce(excluded.message_id, message_id)
+           message_id = coalesce(excluded.message_id, message_id),
+           people = coalesce(excluded.people, people)
          RETURNING rowid",
         params![
             summary.id,
@@ -2174,6 +2180,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
                 .message_ids
                 .last()
                 .and_then(|id| mail::normal_message_id(id)),
+            Some(mail::Cast::of(&summary.people))
+                .filter(|cast| !cast.is_empty())
+                .map(|cast| to_json(&cast)),
         ],
         |row| row.get(0),
     )?;

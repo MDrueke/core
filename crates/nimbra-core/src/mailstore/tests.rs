@@ -2492,3 +2492,29 @@ fn a_row_names_its_latest_message_for_a_link() {
     assert_eq!(row.message_id(), Some("<read@x>"));
     remove_db(&db);
 }
+
+#[test]
+fn a_row_keeps_who_it_can_name_until_the_thread_changes() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    let person = |name: &str, address: &str| crate::mail::Person {
+        name: name.into(),
+        address: address.into(),
+    };
+    fake.threads.lock().unwrap()[0].people = vec![crate::mail::Met {
+        from: person("Ana", "ana@x.test"),
+        to: vec![person("Ben", "ben@x.test")],
+        ..Default::default()
+    }];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.cast.senders, vec![person("Ana", "ana@x.test")]);
+    assert_eq!(row.cast.recipients, vec![person("Ben", "ben@x.test")]);
+    // Listed again without its people (a summary made from what was kept): they stay.
+    fake.threads.lock().unwrap()[0].people.clear();
+    changed(&fake, &["a"]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.cast.senders, vec![person("Ana", "ana@x.test")]);
+    remove_db(&db);
+}

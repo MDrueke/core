@@ -242,6 +242,9 @@ pub struct Row {
     pub starred: bool,
     /// Who wrote in it, once its messages are fetched ("Ana, Ben · 3 messages").
     pub participants: String,
+    /// Who it can name in a list (`mail::Cast`): its senders, and for Sent and Drafts its
+    /// recipients. Empty for rows kept before it was (until the thread changes).
+    pub cast: mail::Cast,
     /// Older messages, newest first.
     pub earlier: Shared<Vec<Earlier>>,
     /// The latest message's text.
@@ -298,6 +301,7 @@ impl Row {
             latest_message_id: summary.message_ids.last().cloned(),
             id: Some(summary.id),
             participants: summary.sender.clone(),
+            cast: mail::Cast::of(&summary.people),
             sender: summary.sender,
             sender_address: summary.sender_address,
             brand_domain: summary.brand_domain,

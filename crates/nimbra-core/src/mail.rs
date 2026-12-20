@@ -2118,6 +2118,56 @@ pub struct Met {
     pub sent: bool,
 }
 
+/// Who a list row can name (`Row::cast`), each person once by address: its messages'
+/// senders, newest first, and the recipients (To, then Cc) of the latest message the
+/// account sent, or else of the latest, for Sent and Drafts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cast {
+    pub senders: Vec<Person>,
+    pub recipients: Vec<Person>,
+}
+
+impl Cast {
+    /// From each message's people (`Summary::people`), oldest first.
+    pub fn of(people: &[Met]) -> Self {
+        let mut cast = Cast::default();
+        for met in people.iter().rev() {
+            once(&mut cast.senders, &met.from);
+        }
+        if let Some(latest) = people.iter().rev().find(|m| m.sent).or(people.last()) {
+            for person in latest.to.iter().chain(&latest.cc) {
+                once(&mut cast.recipients, person);
+            }
+        }
+        cast
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.senders.is_empty() && self.recipients.is_empty()
+    }
+}
+
+/// Adds `person` to `people` unless their address is there already (a name it lacked is
+/// taken from them) or they have none.
+fn once(people: &mut Vec<Person>, person: &Person) {
+    let address = person.address.trim();
+    if address.is_empty() {
+        return;
+    }
+    match people
+        .iter_mut()
+        .find(|p| p.address.eq_ignore_ascii_case(address))
+    {
+        Some(known) if known.name.is_empty() => known.name = person.name.trim().to_string(),
+        Some(_) => {}
+        None => people.push(Person {
+            name: person.name.trim().to_string(),
+            address: address.to_string(),
+        }),
+    }
+}
+
 pub struct Message {
     /// The provider's id of the message: Gmail's message id, the IMAP or JMAP key that
     /// `Provider::download` takes.
@@ -4078,5 +4128,52 @@ mod tests {
             out,
             "To: a@b.co\r\nSubject: x\r\n\r\nBcc: kept in the body\r\n"
         );
+    }
+
+    #[test]
+    fn a_cast_names_each_sender_once_newest_first_and_the_latest_sent_recipients() {
+        let person = |name: &str, address: &str| Person {
+            name: name.into(),
+            address: address.into(),
+        };
+        let met = |from: Person, to: Vec<Person>, cc: Vec<Person>, sent: bool| Met {
+            from,
+            to,
+            cc,
+            timestamp_ms: 0,
+            sent,
+        };
+        let people = [
+            met(
+                person("", "Ana@x.test"),
+                vec![person("Me", "me@x.test")],
+                vec![],
+                false,
+            ),
+            met(
+                person("Me", "me@x.test"),
+                vec![person("Ana", "ana@x.test"), person("", "")],
+                vec![person("Ben", "ben@x.test"), person("Ana", "ANA@x.test")],
+                true,
+            ),
+            met(
+                person("Ana Lima", "ana@x.test"),
+                vec![person("Me", "me@x.test")],
+                vec![],
+                false,
+            ),
+        ];
+        let cast = Cast::of(&people);
+        // Ana once (by address, any case), with the name a message gave her.
+        assert_eq!(
+            cast.senders,
+            vec![person("Ana Lima", "ana@x.test"), person("Me", "me@x.test")]
+        );
+        // The sent message's To, then Cc, not the reply that came after it.
+        assert_eq!(
+            cast.recipients,
+            vec![person("Ana", "ana@x.test"), person("Ben", "ben@x.test")]
+        );
+        assert!(Cast::of(&[]).is_empty());
     }
 }
