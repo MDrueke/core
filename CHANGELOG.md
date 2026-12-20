@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.106] - 2026-12-20
+
 ### Added
 - Tags on IMAP accounts, kept as IMAP keywords on each message, written as Thunderbird writes its tags' keys (`Work stuff` is `work=20stuff`, a long name hashed as Thunderbird hashes it), so a tag made in Thunderbird is the same tag here and the other way round. A tag is a `Label` with the new `kind: LabelKind::Tag` (`Label::tag`, `Label::is_tag`; the FFI's `Label::tag`), its id `k` and its keyword in hex. `Provider::keeps_tags` (FFI `Engine::keeps_tags`) says whether an account keeps them: an IMAP server whose inbox lets a client make keywords (`\*` in PERMANENTFLAGS), never Gmail, Proton Mail Bridge, Zoho or Exchange. There `labels` lists tags after the folders, `create_tag` (FFI `Engine::create_tag`) makes one, `relabel` and the like add and remove them with UID STORE without copying or moving anything (taking the last tag off never archives), `rename_label` and `delete_label` change every message that has one, a tag's mailbox (`View::Label` with its id) lists its messages from the account's folders, `counts` counts it from the index, and `label:` and `in:` with a tag's name search for its keyword. Tags other mail programs set show too, by their keyword; keywords mail programs set for themselves (`$Junk`, `$Forwarded`, `NonJunk` and the like) are not tags. An index kept before reads its messages' flags once more, for their tags.
 - `listing::labels_by_name` puts an account's tag in the row of its name when the account has a folder by that name too, and the FFI's `mailboxes` lists up to `LABELS_SHOWN` tags beside up to `LABELS_SHOWN` folders, so many folders never hide the tags.
