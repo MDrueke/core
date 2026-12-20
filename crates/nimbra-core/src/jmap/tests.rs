@@ -350,6 +350,45 @@ fn boxes(list: Value) -> Mailboxes {
 }
 
 #[test]
+fn a_mailbox_chosen_in_settings_takes_its_role_from_the_servers() {
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some("jmap-old"));
+    chosen.set(crate::mail::Role::Trash, Some("jmap-missing"));
+    let mut mailboxes = boxes(json!([
+        { "id": "i", "name": "Inbox", "role": "inbox" },
+        { "id": "a", "name": "Archive", "role": "archive" },
+        { "id": "t", "name": "Trash", "role": "trash" },
+        { "id": "old", "name": "Old mail" },
+    ]));
+    mailboxes.choose(&chosen);
+    assert_eq!(mailboxes.label_of("old").as_deref(), Some("ARCHIVE"));
+    assert_eq!(mailboxes.label_of("a").as_deref(), Some("jmap-a"));
+    // One not there leaves the server's.
+    assert_eq!(mailboxes.mailbox_of("TRASH"), Some("t"));
+    let roles = mailboxes.role_folders();
+    let archive = roles.iter().find(|(r, _)| *r == crate::mail::Role::Archive);
+    let archive = archive.map(|(_, l)| (l.id.as_str(), l.name.as_str()));
+    assert_eq!(archive, Some(("jmap-old", "Old mail")));
+}
+
+#[test]
+fn a_mailbox_with_a_role_of_the_servers_is_never_chosen_as_trash() {
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some("jmap-old"));
+    chosen.set(crate::mail::Role::Trash, Some("jmap-a"));
+    let mut mailboxes = boxes(json!([
+        { "id": "i", "name": "Inbox", "role": "inbox" },
+        { "id": "a", "name": "Archive", "role": "archive" },
+        { "id": "t", "name": "Trash", "role": "trash" },
+        { "id": "old", "name": "Old mail" },
+    ]));
+    mailboxes.choose(&chosen);
+    assert_eq!(mailboxes.label_of("old").as_deref(), Some("ARCHIVE"));
+    // The server's Archive is a label now, and Empty Trash never empties it.
+    assert_eq!(mailboxes.mailbox_of("TRASH"), Some("t"));
+}
+
+#[test]
 fn roles_are_system_labels_and_other_mailboxes_labels() {
     let mailboxes = boxes(json!([
         { "id": "i", "name": "Inbox", "role": "inbox" },
@@ -959,6 +998,38 @@ fn archive_leaves_the_inbox_for_archive_only_when_nothing_else_holds_it() {
     let (done, _) = client.threads_page(View::Done, None, 10, None).unwrap();
     assert_eq!(done.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [ben]);
     assert!(client.writes() >= 4);
+}
+
+#[test]
+fn done_and_delete_use_the_mailboxes_chosen_in_settings() {
+    let fake = Fake::start();
+    let (ana, ben, _) = three_threads(&fake);
+    let old = fake.client().create_label("Old mail").unwrap();
+    let bin = fake.client().create_label("Bin").unwrap();
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some(&old.id));
+    chosen.set(crate::mail::Role::Trash, Some(&bin.id));
+    let client = fake.client().with_mailboxes(chosen);
+    client.change(&ana, Change::Archive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Old mail"]));
+    let (done, _) = client.threads_page(View::Done, None, 10, None).unwrap();
+    assert_eq!(
+        done.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&ana)
+    );
+    client.change(&ana, Change::Unarchive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
+    client.change(&ben, Change::Trash).unwrap();
+    assert!(mailboxes_of(&fake, &ben).iter().all(|m| m == &["Bin"]));
+    // The server's own are labels now, and the chosen ones are not.
+    let labels: Vec<String> = client
+        .labels()
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert!(labels.contains(&"Archive".to_string()) && labels.contains(&"Trash".to_string()));
+    assert!(!labels.contains(&"Old mail".to_string()));
 }
 
 #[test]

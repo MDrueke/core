@@ -148,6 +148,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     id: "m1".into(),
                     email: email.into(),
                     name: "Mac Name".into(),
@@ -166,6 +167,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     id: "m2".into(),
                     email: without.into(),
                     name: String::new(),

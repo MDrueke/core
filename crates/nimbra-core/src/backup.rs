@@ -214,6 +214,7 @@ impl Connection {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             id,
             email: email.to_string(),
             name: String::new(),
@@ -279,6 +280,9 @@ pub struct AccountBackup {
     /// keeps those it does.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shared_mailboxes: Vec<String>,
+    /// The folders it uses for Archive, Trash and the rest (`AccountRef::mailboxes`).
+    #[serde(default, skip_serializing_if = "crate::settings::Mailboxes::is_empty")]
+    pub mailboxes: crate::settings::Mailboxes,
     /// Its signatures, shared ones too. Their ids hold only within the file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<SignatureBackup>,
@@ -604,6 +608,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                     .iter()
                     .map(|mailbox| mailbox.address.clone())
                     .collect(),
+                mailboxes: account.mailboxes.clone(),
                 signatures: settings
                     .signatures
                     .iter()
@@ -851,6 +856,9 @@ impl Backup {
                 {
                     let _ = local.add_shared_mailbox(address);
                 }
+                if !account.mailboxes.is_empty() {
+                    local.mailboxes = account.mailboxes.clone();
+                }
             }
             match account.default_signature.as_deref() {
                 Some("") => settings.set_default_signature(id, None),
@@ -959,6 +967,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),

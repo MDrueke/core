@@ -823,6 +823,10 @@ impl<P: Provider> Provider for Learning<P> {
     fn create_tag(&self, name: &str) -> Result<Label> {
         self.inner.create_tag(name)
     }
+
+    fn role_folders(&self) -> Vec<(crate::mail::Role, crate::mail::Label)> {
+        self.inner.role_folders()
+    }
     fn create_label(&self, name: &str) -> Result<Label> {
         self.inner.create_label(name)
     }

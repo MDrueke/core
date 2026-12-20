@@ -94,7 +94,8 @@ pub fn imap_connection(
         account.email.clone(),
         servers.clone(),
         credential.clone(),
-    );
+    )
+    .with_mailboxes(account.mailboxes.clone());
     if account.kind() != Kind::Microsoft {
         return Some(contacts::wrap(own, &account.email));
     }
@@ -168,7 +169,8 @@ pub fn check_password(
 pub fn jmap_connection(account: &AccountRef, token: Option<String>) -> Option<Arc<mail::Client>> {
     let server = account.jmap.clone()?;
     Some(contacts::wrap(
-        jmap::Client::new(account.id.clone(), account.email.clone(), server, token?),
+        jmap::Client::new(account.id.clone(), account.email.clone(), server, token?)
+            .with_mailboxes(account.mailboxes.clone()),
         &account.email,
     ))
 }
@@ -180,7 +182,9 @@ pub fn gmail_connection(
     account: &AccountRef,
 ) -> Arc<mail::Client> {
     contacts::wrap(
-        gmail::Client::new(config, token, account.id.clone()).with_address(&account.email),
+        gmail::Client::new(config, token, account.id.clone())
+            .with_address(&account.email)
+            .with_mailboxes(&account.mailboxes),
         &account.email,
     )
 }
@@ -480,6 +484,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -820,6 +825,7 @@ mod tests {
         let account = |servers: bool, oauth: Option<&str>, jmap: bool| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: "a".into(),

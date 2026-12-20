@@ -427,6 +427,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: account,
@@ -521,6 +522,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -575,6 +577,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -2216,6 +2219,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -2378,6 +2382,7 @@ pub(crate) mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.to_string(),
@@ -2488,6 +2493,7 @@ pub(crate) mod tests {
                 settings.accounts.push(AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: id.clone(),
@@ -3173,6 +3179,7 @@ pub(crate) mod tests {
                 settings.accounts.push(AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: id.clone(),
@@ -3220,6 +3227,7 @@ pub(crate) mod tests {
         let account = |id: String| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,

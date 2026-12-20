@@ -766,6 +766,10 @@ impl Provider for Delegated {
         self.own.create_tag(name)
     }
 
+    fn role_folders(&self) -> Vec<(crate::mail::Role, crate::mail::Label)> {
+        self.own.role_folders()
+    }
+
     /// In the account's own mailbox.
     fn create_label(&self, name: &str) -> Result<Label> {
         self.own.create_label(name)

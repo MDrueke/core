@@ -148,6 +148,9 @@ impl Client {
     fn mailboxes_in(&self, answer: &Value) -> Mailboxes {
         let mut mailboxes = Mailboxes::from_answer(answer);
         mailboxes.shared = self.scope.as_ref().map(|shared| shared.place());
+        if mailboxes.shared.is_none() {
+            mailboxes.choose(&self.chosen);
+        }
         mailboxes
     }
 

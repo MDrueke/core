@@ -552,6 +552,10 @@ pub struct AccountRef {
     /// the first Space. Set with `Settings::set_account_space`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// The folders it uses for Archive, Trash, Spam, Sent and Drafts in place of those its
+    /// server marks (`Mailboxes`). Set with `Mailboxes::set`.
+    #[serde(default, skip_serializing_if = "Mailboxes::is_empty")]
+    pub mailboxes: Mailboxes,
 }
 
 /// A named group of accounts (`Settings::spaces`). A scope, not a partition: each account
@@ -601,6 +605,89 @@ pub(crate) fn space_name(name: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// The folders an account uses for its Archive, Trash, Spam, Sent and Drafts in place of
+/// those its server marks for them (`AccountRef::mailboxes`): each one of its folders by
+/// its label id while that folder is an ordinary label (`mail::Client::role_folders`), or
+/// `None` for the server's own. A folder that is not there (any more) leaves the server's
+/// own in its place. Gmail takes only Archive: a label that Done adds as it takes mail out
+/// of the inbox; its Trash, Spam, Sent and Drafts are Gmail's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mailboxes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spam: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<String>,
+}
+
+impl Mailboxes {
+    /// The roles that can be given another folder, in the order Settings lists them.
+    pub const ROLES: [crate::mail::Role; 5] = [
+        crate::mail::Role::Archive,
+        crate::mail::Role::Trash,
+        crate::mail::Role::Spam,
+        crate::mail::Role::Sent,
+        crate::mail::Role::Drafts,
+    ];
+
+    pub fn is_empty(&self) -> bool {
+        Self::ROLES.iter().all(|role| self.get(*role).is_none())
+    }
+
+    /// The folder chosen for `role`; `None` for the server's own (always for the inbox).
+    pub fn get(&self, role: crate::mail::Role) -> Option<&str> {
+        self.slot(role).and_then(|slot| slot.as_deref())
+    }
+
+    /// Chooses `label` (a label id) for `role`, or the server's own with `None`. A folder
+    /// chosen for another role is taken off it: one folder does one job.
+    pub fn set(&mut self, role: crate::mail::Role, label: Option<&str>) {
+        let label = label.map(str::trim).filter(|l| !l.is_empty());
+        if let Some(label) = label {
+            for other in Self::ROLES {
+                if let Some(slot) = self.slot_mut(other)
+                    && slot.as_deref() == Some(label)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        if let Some(slot) = self.slot_mut(role) {
+            *slot = label.map(str::to_string);
+        }
+    }
+
+    fn slot(&self, role: crate::mail::Role) -> Option<&Option<String>> {
+        use crate::mail::Role as R;
+        match role {
+            R::Archive => Some(&self.archive),
+            R::Trash => Some(&self.trash),
+            R::Spam => Some(&self.spam),
+            R::Sent => Some(&self.sent),
+            R::Drafts => Some(&self.drafts),
+            R::Inbox => None,
+        }
+    }
+
+    fn slot_mut(&mut self, role: crate::mail::Role) -> Option<&mut Option<String>> {
+        use crate::mail::Role as R;
+        match role {
+            R::Archive => Some(&mut self.archive),
+            R::Trash => Some(&mut self.trash),
+            R::Spam => Some(&mut self.spam),
+            R::Sent => Some(&mut self.sent),
+            R::Drafts => Some(&mut self.drafts),
+            R::Inbox => None,
+        }
+    }
 }
 
 /// A shared mailbox a Microsoft account opens beside its own (`AccountRef::shared_mailboxes`).
@@ -2236,6 +2323,7 @@ mod tests {
         let account = |id: &str| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -2986,6 +3074,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: String::new(),
@@ -3000,6 +3089,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: "bbbbbbbbbbbb".into(),
@@ -3193,6 +3283,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: "g".into(),
@@ -3711,6 +3802,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -3872,5 +3964,30 @@ mod tests {
         let migrated = signature.html.clone();
         settings.migrate();
         assert_eq!(settings.signatures[0].html, migrated);
+    }
+
+    #[test]
+    fn a_folder_does_one_job_and_the_inbox_is_the_servers() {
+        use crate::mail::Role;
+        let mut chosen = Mailboxes::default();
+        assert!(chosen.is_empty());
+        chosen.set(Role::Archive, Some("fab"));
+        chosen.set(Role::Trash, Some("fab"));
+        assert_eq!(
+            (chosen.get(Role::Archive), chosen.get(Role::Trash)),
+            (None, Some("fab"))
+        );
+        chosen.set(Role::Inbox, Some("fcd"));
+        assert_eq!(chosen.get(Role::Inbox), None);
+        chosen.set(Role::Trash, Some(" "));
+        assert!(chosen.is_empty());
+        // Nothing chosen leaves nothing in the file.
+        let account: AccountRef =
+            serde_json::from_value(serde_json::json!({"id": "a", "email": "a@b.c"})).unwrap();
+        assert!(
+            !serde_json::to_string(&account)
+                .unwrap()
+                .contains("mailboxes")
+        );
     }
 }

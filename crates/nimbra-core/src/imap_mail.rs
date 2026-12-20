@@ -218,6 +218,19 @@ impl Role {
         })
     }
 
+    /// The role of the app's (`mail::Role`).
+    fn of(role: crate::mail::Role) -> Role {
+        use crate::mail::Role as R;
+        match role {
+            R::Inbox => Role::Inbox,
+            R::Sent => Role::Sent,
+            R::Drafts => Role::Drafts,
+            R::Trash => Role::Trash,
+            R::Spam => Role::Junk,
+            R::Archive => Role::Archive,
+        }
+    }
+
     /// The role a shared mailbox's folder has there (`Shared::role`).
     fn shared(self) -> Option<crate::mail::Role> {
         use crate::mail::Role as R;
@@ -1790,6 +1803,8 @@ pub struct Client {
     search_totals: Mutex<SearchTotals>,
     /// The folders, found once per connection.
     folders: Mutex<Option<Vec<Folder>>>,
+    /// The folders as last listed, kept past a dropped connection (`role_folders`).
+    listed: Mutex<Vec<Folder>>,
     /// How the server writes a folder inside another, as the folders were last listed.
     hierarchy: Mutex<Hierarchy>,
     state: Mutex<State>,
@@ -1840,6 +1855,12 @@ pub struct Client {
     /// A whole mailbox read as a shared one (`Client::shared_mailbox`): every folder is a
     /// folder of this `Shared` (`whole_mailbox`). `None` for an account's own mailbox.
     delegate: Option<Shared>,
+    /// The folders chosen in Settings for Archive, Trash and the rest (`chosen_roles`).
+    mailboxes: crate::settings::Mailboxes,
+    /// On Gmail's servers, the threads (or message rows) Done gave the chosen archive label
+    /// that did not have it before, for Undo (`gmail_archive`). Kept in memory only: after a
+    /// restart, Undo leaves the label on.
+    done_labelled: Mutex<HashSet<String>>,
     /// The Message-IDs of the drafts last saved, by the id each was saved under: the server
     /// may give one a new UID by itself before the index has it (`remove_draft`).
     saved_drafts: Mutex<VecDeque<(String, String)>>,
@@ -2060,6 +2081,7 @@ impl Client {
             spares: Mutex::new(Vec::new()),
             search_totals: Mutex::default(),
             folders: Mutex::new(None),
+            listed: Mutex::new(Vec::new()),
             hierarchy: Mutex::new(Hierarchy::default()),
             state: Mutex::new(State::default()),
             store: Mutex::new(None),
@@ -2081,8 +2103,26 @@ impl Client {
             elsewhere_kept: Mutex::default(),
             replies_searched: Mutex::default(),
             delegate: None,
+            mailboxes: crate::settings::Mailboxes::default(),
+            done_labelled: Mutex::default(),
             saved_drafts: Mutex::default(),
         }
+    }
+
+    /// With the folders chosen in Settings for Archive, Trash and the rest doing those jobs
+    /// (`chosen_roles`).
+    pub fn with_mailboxes(mut self, mailboxes: crate::settings::Mailboxes) -> Self {
+        self.mailboxes = mailboxes;
+        self
+    }
+
+    /// On Gmail's servers, the label chosen for Done to add as it archives: there a folder
+    /// is a label, so Archive is the only job one can take (`chosen_roles` is not used).
+    fn gmail_archive(&self) -> Option<&str> {
+        self.mailboxes
+            .archive
+            .as_deref()
+            .filter(|_| self.servers.is_gmail() && self.delegate.is_none())
     }
 
     /// A Microsoft 365 shared mailbox the account's user has Full Access to, read over IMAP
@@ -2796,11 +2836,13 @@ impl Client {
         );
         let folders = match &self.delegate {
             Some(place) => whole_mailbox(folders, place),
-            None => folders,
+            None if self.servers.is_gmail() => folders,
+            None => chosen_roles(folders, &self.mailboxes, proton),
         };
         self.state.lock().unwrap().rescope(&folders);
         *self.hierarchy.lock().unwrap() = hierarchy;
         *self.folders.lock().unwrap() = Some(folders.clone());
+        *self.listed.lock().unwrap() = folders.clone();
         Ok(folders)
     }
 
@@ -5086,8 +5128,34 @@ impl Client {
         copies: &[(Folder, u32, Entry)],
     ) -> Relabel {
         match change {
-            Change::Archive => Relabel::of(id, &[], &["INBOX"]),
-            Change::Unarchive => Relabel::of(id, &["INBOX"], &["ARCHIVE"]),
+            Change::Archive => match self.gmail_archive() {
+                Some(label) => {
+                    let had = copies.iter().any(|(folder, _, entry)| {
+                        folder.label() == label || entry.labels.iter().flatten().any(|l| l == label)
+                    });
+                    if !had {
+                        self.done_labelled
+                            .lock()
+                            .unwrap()
+                            .insert(done_key(id, message));
+                    }
+                    Relabel::of(id, &[label], &["INBOX"])
+                }
+                None => Relabel::of(id, &[], &["INBOX"]),
+            },
+            // The label Done added comes off; one the thread had before stays.
+            Change::Unarchive => match self.gmail_archive() {
+                Some(label)
+                    if self
+                        .done_labelled
+                        .lock()
+                        .unwrap()
+                        .remove(&done_key(id, message)) =>
+                {
+                    Relabel::of(id, &["INBOX"], &["ARCHIVE", label])
+                }
+                _ => Relabel::of(id, &["INBOX"], &["ARCHIVE"]),
+            },
             Change::Star => Relabel::of(id, &["STARRED"], &[]),
             Change::Unstar => Relabel::of(id, &[], &["STARRED"]),
             Change::MarkRead => Relabel::of(id, &[], &["UNREAD"]),
@@ -6689,7 +6757,9 @@ impl Provider for Client {
     fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
         let parts: Vec<Result<(&str, Option<&str>)>> = ids.iter().map(|id| row_parts(id)).collect();
         let threads: Vec<&str> = parts.iter().flatten().map(|(thread, _)| *thread).collect();
-        let copies = if matches!(change, Change::Trash | Change::Spam) {
+        // Done with a label to add: whether each thread has it already (`gmail_archive`).
+        let labelled = change == Change::Archive && self.gmail_archive().is_some();
+        let copies = if matches!(change, Change::Trash | Change::Spam) || labelled {
             let looked = self.with(true, |connection| {
                 let folders = self.folders(connection)?;
                 Ok(self.copies_of(&folders, threads.iter().copied()))
@@ -6986,6 +7056,33 @@ impl Provider for Client {
         };
         self.save();
         Ok(Label::tag(tag_id(&key), shown))
+    }
+
+    fn role_folders(&self) -> Vec<(crate::mail::Role, Label)> {
+        let folders = self.listed.lock().unwrap().clone();
+        if self.servers.is_gmail() {
+            return Vec::new();
+        }
+        let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let namespaces = self.namespaces.lock().unwrap().clone().unwrap_or_default();
+        let proton = self.is_bridge();
+        crate::settings::Mailboxes::ROLES
+            .into_iter()
+            .filter_map(|role| {
+                let folder = folders
+                    .iter()
+                    .find(|f| f.shared.is_none() && f.role == Role::of(role))?;
+                let as_label = Folder::own(folder.name.clone(), Role::Label);
+                let label = folder_label(
+                    as_label,
+                    &hierarchy,
+                    &namespaces,
+                    proton,
+                    &self.servers.imap.host,
+                );
+                Some((role, label))
+            })
+            .collect()
     }
 
     fn folders_only(&self) -> bool {
@@ -8500,6 +8597,11 @@ impl Relabel {
     }
 }
 
+/// A thread's or message row's key in `Client::done_labelled`.
+fn done_key(thread: &str, message: Option<&str>) -> String {
+    message.map_or_else(|| thread.to_string(), |m| format!("{thread}/{m}"))
+}
+
 /// UIDs in one command at most: a set of them stays far below the line length servers
 /// take, even when none are next to each other.
 const UIDS_AT_ONCE: usize = 250;
@@ -9456,6 +9558,47 @@ fn folder_role(
             role => (role, false),
         }),
     }
+}
+
+/// The account's own folders with those chosen in Settings (`settings::Mailboxes`) doing
+/// their roles: a chosen folder takes its role from the one the server marked, which is a
+/// label from then on. One that is not listed (renamed or deleted on the server since), or
+/// that the server gave a job (the inbox, Sent, Trash...), leaves the server's own, even
+/// once a chosen folder took that job from it: Empty Trash would wipe the inbox or the
+/// archive chosen as Trash or Spam. On Proton Mail Bridge (`proton`) only one of its
+/// folders can: its labels are copies beside a message's one folder (`is_bridge_label`),
+/// never a place to move mail to.
+fn chosen_roles(
+    mut folders: Vec<Folder>,
+    chosen: &crate::settings::Mailboxes,
+    proton: bool,
+) -> Vec<Folder> {
+    let free: Vec<bool> = folders.iter().map(|f| f.role == Role::Label).collect();
+    for wanted in crate::settings::Mailboxes::ROLES {
+        let Some(label) = chosen.get(wanted) else {
+            continue;
+        };
+        let role = Role::of(wanted);
+        let Some(at) = folders.iter().position(|f| {
+            f.shared.is_none()
+                && f.role == Role::Label
+                && label_id(&f.name) == label
+                && !(proton && is_bridge_label(f))
+        }) else {
+            continue;
+        };
+        if !free[at] {
+            continue;
+        }
+        for folder in folders
+            .iter_mut()
+            .filter(|f| f.shared.is_none() && f.role == role)
+        {
+            folder.role = Role::Label;
+        }
+        folders[at].role = role;
+    }
+    folders
 }
 
 /// One folder per role, the rest labels: the first the server flags for it (SPECIAL-USE),
@@ -12376,6 +12519,85 @@ mod tests {
                 ("Sent Items", Role::Label),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_chosen_in_settings_takes_its_job_from_the_servers() {
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some(&label_id("Old mail")));
+        chosen.set(crate::mail::Role::Trash, Some(&label_id("Gone")));
+        // Already the inbox: it keeps that job.
+        chosen.set(crate::mail::Role::Spam, Some(&label_id("INBOX")));
+        let folders = chosen_roles(
+            vec![
+                folder("INBOX", Role::Inbox),
+                folder("Archive", Role::Archive),
+                folder("Trash", Role::Trash),
+                folder("Junk", Role::Junk),
+                folder("Old mail", Role::Label),
+            ],
+            &chosen,
+            false,
+        );
+        let roles: Vec<(&str, Role)> = folders.iter().map(|f| (f.name.as_str(), f.role)).collect();
+        assert_eq!(
+            roles,
+            [
+                ("INBOX", Role::Inbox),
+                ("Archive", Role::Label),
+                // "Gone" is not there (renamed or deleted): the server's stays.
+                ("Trash", Role::Trash),
+                ("Junk", Role::Junk),
+                ("Old mail", Role::Archive),
+            ]
+        );
+        // On Proton Mail Bridge a label is no place to move mail to; a folder is.
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some(&label_id("Labels/Todo")));
+        chosen.set(crate::mail::Role::Trash, Some(&label_id("Folders/Bin")));
+        let folders = chosen_roles(
+            vec![
+                folder("Archive", Role::Archive),
+                folder("Trash", Role::Trash),
+                folder("Labels/Todo", Role::Label),
+                folder("Folders/Bin", Role::Label),
+            ],
+            &chosen,
+            true,
+        );
+        let roles: Vec<Role> = folders.iter().map(|f| f.role).collect();
+        assert_eq!(
+            roles,
+            [Role::Archive, Role::Label, Role::Label, Role::Trash]
+        );
+    }
+
+    /// A folder the server gave a job never takes another, not even once a folder chosen
+    /// in Settings took its job: Empty Trash would wipe the archive chosen as Trash.
+    #[test]
+    fn a_folder_with_a_job_of_the_servers_is_never_chosen_as_trash_or_spam() {
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some(&label_id("Old mail")));
+        chosen.set(crate::mail::Role::Trash, Some(&label_id("Archive")));
+        chosen.set(crate::mail::Role::Spam, Some(&label_id("INBOX")));
+        let folders = chosen_roles(
+            vec![
+                folder("INBOX", Role::Inbox),
+                folder("Archive", Role::Archive),
+                folder("Trash", Role::Trash),
+                folder("Junk", Role::Junk),
+                folder("Old mail", Role::Label),
+            ],
+            &chosen,
+            false,
+        );
+        let role = |name: &str| folders.iter().find(|f| f.name == name).unwrap().role;
+        assert_eq!(role("Old mail"), Role::Archive);
+        // The server's Archive is a label now, never Trash; the inbox is never Spam.
+        assert_eq!(role("Archive"), Role::Label);
+        assert_eq!(role("Trash"), Role::Trash);
+        assert_eq!(role("INBOX"), Role::Inbox);
+        assert_eq!(role("Junk"), Role::Junk);
     }
 
     fn folder(name: &str, role: Role) -> Folder {
@@ -15338,6 +15560,49 @@ mod tests {
         assert!(!row.unread);
     }
 
+    /// On Gmail's servers, Done adds the label chosen for Archive; Undo takes it off only
+    /// where Done added it.
+    #[test]
+    fn gmail_done_adds_the_chosen_archive_label_and_undo_takes_off_only_its_own() {
+        let work = label_id("Work");
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        )
+        .with_mailboxes(crate::settings::Mailboxes {
+            archive: Some(work.clone()),
+            ..Default::default()
+        });
+        let all = Folder {
+            name: "[Gmail]/All Mail".into(),
+            role: Role::All,
+            shared: None,
+        };
+        let labelled = |labels: &[&str]| {
+            vec![(
+                all.clone(),
+                1,
+                Entry {
+                    labels: Some(labels.iter().map(|l| l.to_string()).collect()),
+                    ..entry("<a@x>", "t", 1, true)
+                },
+            )]
+        };
+        let done = client.relabel_for("t", None, Change::Archive, &labelled(&["INBOX"]));
+        assert_eq!(
+            (done.add, done.remove),
+            (vec![work.clone()], vec!["INBOX".to_string()])
+        );
+        let undo = client.relabel_for("t", None, Change::Unarchive, &[]);
+        assert_eq!(undo.remove, ["ARCHIVE".to_string(), work.clone()]);
+        // It had the label before Done: Undo leaves it.
+        client.relabel_for("t", None, Change::Archive, &labelled(&["INBOX", &work]));
+        let undo = client.relabel_for("t", None, Change::Unarchive, &[]);
+        assert_eq!(undo.remove, ["ARCHIVE"]);
+    }
+
     /// core#185: on Gmail, a message trashed from the inbox goes back to the inbox only,
     /// never to All Mail beside it: a copy there took it out of Trash before its move to
     /// the inbox, which then found nothing to move.
@@ -17997,6 +18262,92 @@ mod live {
                 .unwrap()
             })
             .collect()
+    }
+
+    /// Folders chosen in Settings do the jobs: Done files into the chosen archive and the
+    /// Done view lists it, Undo brings it back; Delete goes to the chosen Trash. The server's
+    /// own Archive and Trash are labels from then on.
+    #[test]
+    #[ignore]
+    fn live_done_and_delete_use_the_folders_chosen_in_settings() {
+        let user = format!("ch{}x{}@example.org", std::process::id(), line!());
+        let plain = client(&user);
+        plain.profile().unwrap();
+        for name in ["Old mail", "Bin", "Bulk", "Outbox copies", "Unsent"] {
+            plain.with(false, |x| Ok(x.session.create(name)?)).unwrap();
+        }
+        let mut chosen = crate::settings::Mailboxes::default();
+        for (role, name) in [
+            (crate::mail::Role::Archive, "Old mail"),
+            (crate::mail::Role::Trash, "Bin"),
+            (crate::mail::Role::Spam, "Bulk"),
+            (crate::mail::Role::Sent, "Outbox copies"),
+            (crate::mail::Role::Drafts, "Unsent"),
+        ] {
+            chosen.set(role, Some(&label_id(name)));
+        }
+        let c = client(&user).with_mailboxes(chosen);
+        for n in 0..3 {
+            let raw = mail(&format!("<ch{n}@x>"), &format!("C{n}"), "", ".");
+            c.with(false, |x| {
+                Ok(x.session.append("INBOX", raw.as_bytes()).finish()?)
+            })
+            .unwrap();
+        }
+        let (rows, _) = c.threads_page(View::Inbox, None, 10, None).unwrap();
+        let id = |subject: &str| {
+            rows.iter()
+                .find(|r| r.subject == subject)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let (done, gone, junk) = (id("C0"), id("C1"), id("C2"));
+
+        c.change(&done, Change::Archive).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Old mail", "Archive"]), vec![2, 1, 0]);
+        let (rows, _) = c.threads_page(View::Done, None, 10, None).unwrap();
+        assert!(rows.iter().any(|r| r.subject == "C0"));
+        c.change(&done, Change::Unarchive).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Old mail"]), vec![3, 0]);
+
+        c.change(&gone, Change::Trash).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Bin", "Trash"]), vec![2, 1, 0]);
+        c.change(&junk, Change::Spam).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Bulk", "Junk"]), vec![1, 1, 0]);
+        // Empty Trash empties the chosen one.
+        assert_eq!(c.empty_bin(crate::mail::Bin::Trash).unwrap(), 1);
+        assert_eq!(held(&c, &["Bin", "Bulk"]), vec![0, 1]);
+
+        // A draft is kept in the chosen Drafts, and a sent copy in the chosen Sent.
+        let draft = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Plans".into(),
+            body: "First go".into(),
+            ..Default::default()
+        };
+        c.save_draft(None, &draft).unwrap();
+        assert_eq!(held(&c, &["Unsent", "Drafts"]), vec![1, 0]);
+        let (drafts, _) = c.threads_page(View::Drafts, None, 10, None).unwrap();
+        assert_eq!(drafts.len(), 1);
+        c.send_message(&Outgoing {
+            subject: "Sent here".into(),
+            ..draft
+        })
+        .unwrap();
+        assert_eq!(held(&c, &["Outbox copies", "Sent"]), vec![1, 0]);
+        let roles = c.role_folders();
+        let named = |role| {
+            roles
+                .iter()
+                .find(|(r, _)| *r == role)
+                .map(|(_, l)| l.name.as_str())
+        };
+        assert_eq!(named(crate::mail::Role::Archive), Some("Old mail"));
+        assert_eq!(named(crate::mail::Role::Trash), Some("Bin"));
+        let labels: Vec<String> = c.labels().unwrap().into_iter().map(|l| l.name).collect();
+        assert!(labels.contains(&"Archive".to_string()) && labels.contains(&"Trash".to_string()));
+        assert!(!labels.contains(&"Old mail".to_string()));
     }
 
     /// A thread with a message in the inbox and a label, the user's reply in Sent and a

@@ -2771,6 +2771,13 @@ pub trait Provider: Send + Sync {
     fn folders_only(&self) -> bool {
         false
     }
+    /// The folder doing each job that Settings can give another one (`settings::Mailboxes`),
+    /// named as it would be as one of the user's labels: its label id then, which is what
+    /// Settings keeps, and its path. Not blocking: what is known so far, empty before the
+    /// folders are listed, and where those jobs are the server's own (Gmail's labels).
+    fn role_folders(&self) -> Vec<(Role, Label)> {
+        Vec::new()
+    }
     fn create_label(&self, name: &str) -> Result<Label>;
     /// Whether the account keeps tags (`LabelKind::Tag`) beside its folders: an IMAP server
     /// that lets a client make its own keywords (INBOX's PERMANENTFLAGS has `\*`), and is

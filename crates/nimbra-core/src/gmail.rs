@@ -574,6 +574,13 @@ pub struct Client {
     /// The account's address (`with_address`): who a message without a From is from, as
     /// S/MIME signs it.
     address: String,
+    /// The label Done adds as it takes mail out of the inbox (`settings::Mailboxes::archive`),
+    /// and Undo takes off; `None` for only the inbox's (All Mail, as on Gmail).
+    archive_label: Option<String>,
+    /// Threads Done gave `archive_label` that did not have it before, for Undo (and Move to
+    /// Inbox) to take it off again; one that had it keeps it, as Gmail's own Move to Inbox
+    /// keeps labels. Kept in memory only: after a restart, Undo leaves the label on.
+    done_labelled: Mutex<std::collections::HashSet<String>>,
     /// Changes asked of Gmail, so that what was listed before one is known to be old.
     writes: AtomicU64,
     /// List rows by thread (and whether they name the recipient), each with the thread's
@@ -607,6 +614,8 @@ impl Client {
             deadline: None,
             account,
             address: String::new(),
+            archive_label: None,
+            done_labelled: Mutex::default(),
             writes: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
             rows_kept_in: Mutex::new(None),
@@ -628,6 +637,61 @@ impl Client {
     pub fn with_address(mut self, address: &str) -> Self {
         self.address = address.to_string();
         self
+    }
+
+    /// With Done adding one of the user's labels as it archives (`archive_label`). Gmail's
+    /// own Trash, Spam, Sent and Drafts are kept whatever else is chosen.
+    pub fn with_mailboxes(mut self, mailboxes: &crate::settings::Mailboxes) -> Self {
+        self.archive_label = mailboxes
+            .archive
+            .clone()
+            .filter(|label| label.starts_with("Label_") && is_label_id(label));
+        self
+    }
+
+    /// The one call a change is (`one_call`), the same for every thread: Done adds the
+    /// chosen archive label (`archive_label`). `None` too for Undo with one chosen, which
+    /// is each thread's own (`unarchive_body`).
+    fn call_of(&self, change: Change) -> Option<(&'static str, serde_json::Value)> {
+        match (change, self.archive_label.as_deref()) {
+            (Change::Archive, Some(label)) => Some(("modify", labels_body(&[label], &["INBOX"]))),
+            (Change::Unarchive, Some(_)) => None,
+            _ => one_call(change),
+        }
+    }
+
+    /// Before Done with an archive label goes out: the threads (by row id, a message's
+    /// row standing for its thread) whose listed rows do not have the label yet, for Undo
+    /// to take it off them alone. One not listed is taken as without it.
+    fn note_done(&self, ids: &[String], change: Change) {
+        let Some(label) = self.archive_label.as_deref() else {
+            return;
+        };
+        if change != Change::Archive {
+            return;
+        }
+        let rows = self.rows.lock().unwrap();
+        let mut labelled = self.done_labelled.lock().unwrap();
+        for id in ids {
+            let thread = message_row(id).map_or(id.as_str(), |(thread, _)| thread);
+            let had = rows
+                .iter()
+                .any(|((t, _), (_, row))| t == thread && row.labels.iter().any(|l| l == label));
+            if !had {
+                labelled.insert(thread.to_string());
+            }
+        }
+    }
+
+    /// Undo's (or Move to Inbox's) body for a thread with an archive label chosen: back to
+    /// the inbox, and the label off only where Done put it there (`done_labelled`).
+    fn unarchive_body(&self, id: &str, label: &str) -> serde_json::Value {
+        let thread = message_row(id).map_or(id, |(thread, _)| thread);
+        if self.done_labelled.lock().unwrap().remove(thread) {
+            labels_body(&["INBOX"], &[label])
+        } else {
+            labels_body(&["INBOX"], &[])
+        }
     }
 
     /// The account's S/MIME certificates.
@@ -2167,7 +2231,13 @@ impl Client {
                 )?;
                 ("modify", labels_body(&["INBOX"], &[]))
             }
-            plain => one_call(plain).expect("a change of one call"),
+            Change::Unarchive if let Some(label) = self.archive_label.as_deref() => {
+                ("modify", self.unarchive_body(id, label))
+            }
+            plain => {
+                self.note_done(&[id.to_string()], plain);
+                self.call_of(plain).expect("a change of one call")
+            }
         };
         self.send::<serde_json::Value>(
             http().post(&format!("{API}/threads/{id}/{action}")),
@@ -2190,7 +2260,13 @@ impl Client {
                 )?;
                 ("modify", labels_body(&["INBOX"], &[]))
             }
-            plain => one_call(plain).expect("a change of one call"),
+            Change::Unarchive if let Some(label) = self.archive_label.as_deref() => {
+                ("modify", self.unarchive_body(id, label))
+            }
+            plain => {
+                self.note_done(&[id.to_string()], plain);
+                self.call_of(plain).expect("a change of one call")
+            }
         };
         self.send::<serde_json::Value>(http().post(&format!("{API}/{path}/{action}")), Some(body))?;
         Ok(())
@@ -2207,9 +2283,10 @@ impl Client {
     /// only made again). Not spam and Restore look at a thread's messages first: those go
     /// one thread at a time, as `change`. Blocking (network).
     pub fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
-        let Some((action, body)) = one_call(change) else {
+        let Some((action, body)) = self.call_of(change) else {
             return ids.iter().map(|id| self.change(id, change)).collect();
         };
+        self.note_done(ids, change);
         self.send_many(
             ids,
             |path| gmail_batch::Call::post(format!("{API_PATH}/{path}/{action}"), &body),
@@ -5492,6 +5569,49 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn done_adds_the_chosen_archive_label_and_undo_takes_it_off() {
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some("Label_7"));
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into())
+            .with_mailboxes(&chosen);
+        assert_eq!(
+            client.call_of(Change::Archive).unwrap().1,
+            serde_json::json!({ "addLabelIds": ["Label_7"], "removeLabelIds": ["INBOX"] })
+        );
+        // Undo takes the label off only where Done put it.
+        let listed = |labels: &[&str]| crate::testing::Fake::thread("t", labels, 0);
+        client
+            .rows
+            .lock()
+            .unwrap()
+            .insert(("t1".into(), false), ("1".into(), listed(&["INBOX"])));
+        client.rows.lock().unwrap().insert(
+            ("t2".into(), false),
+            ("1".into(), listed(&["INBOX", "Label_7"])),
+        );
+        client.note_done(&["t1".into(), "t2".into()], Change::Archive);
+        assert_eq!(client.call_of(Change::Unarchive), None);
+        assert_eq!(
+            client.unarchive_body("t1", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": ["Label_7"] })
+        );
+        assert_eq!(
+            client.unarchive_body("t2", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": [] })
+        );
+        // Once: Move to Inbox later keeps it, as Gmail's own does.
+        assert_eq!(
+            client.unarchive_body("t1", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": [] })
+        );
+        // Only one of the user's labels: Gmail's own stay Gmail's.
+        chosen.set(crate::mail::Role::Archive, Some("TRASH"));
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "b".into())
+            .with_mailboxes(&chosen);
+        assert_eq!(client.call_of(Change::Archive), one_call(Change::Archive));
     }
 
     #[test]

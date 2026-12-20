@@ -4,8 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `AccountRef` has a new public field, `mailboxes`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Added
 - A Space can be kept off the app's badge while its new mail still notifies: `Settings::unbadged_spaces`, set with `hide_space_from_badge`, and `badges_account`, which says whether an account's Space counts on the badge (not when it is muted or kept off). Removing a Space, going down to one and `migrate` clear it as they clear the muted ones, and a settings backup keeps it per Space (`SpaceBackup::off_badge`); older versions ignore it.
+- An account can use folders of its own for Archive, Trash, Spam, Sent and Drafts in place of those its server marks: `AccountRef::mailboxes` (`settings::Mailboxes`, a label id per job, set with `Mailboxes::set`, one folder per job), passed to the IMAP, JMAP and Gmail clients. `Provider::role_folders` (default none) says which folder does each job. A chosen folder that is renamed or deleted on the server falls back to the server's own, and the inbox or a folder the server gives a job can never take another, so Empty Trash never wipes it. On Gmail (IMAP and API) only Archive can be chosen: a label Done adds, which Undo takes off where Done added it. Settings backups keep the choice; older versions ignore it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 - A thread read from the mail store without its content no longer reads every kept content first. `LEFT JOIN contents c ON 0` made SQLite walk the whole `contents` table again for each thread it read, so on a big account whose messages the fill has kept, opening a mailbox for the first time (`kept_for`) held the database writer for many minutes or never finished, and keeping each thread a server listed (`stored_thread`) slowed with every content kept. Every check, list and write waited behind it: "The mail server took too long to answer", an empty list. They join a row of NULLs now (`NO_CONTENTS`). Thanks, [wbonis](https://github.com/wbonis).
