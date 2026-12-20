@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.107] - 2026-12-20
+
 ### Breaking
 - `AccountRef` has a new public field, `mailboxes`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `mailstore::Pace` has a new field, `daily_bytes`: the most the background fill downloads in a day (`None`: no limit). Apps that build a `Pace` must set it, or take the rest from `..Pace::DEFAULT`, the new default pace. Thanks, [kwinchester531](https://github.com/kwinchester531).
