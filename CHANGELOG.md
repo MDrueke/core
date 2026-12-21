@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.110] - 2026-12-21
+
 ### Added
 - The Swift and Kotlin API says what became of a sent message's copy in Sent, for core#301's report: `SentCopy` (`ProviderManaged`, `Confirmed`, `SavedLocally`, `Unconfirmed`), from `OutgoingSend::sent_copy` once `deliver` said `Sent`, and `CatchUpResult::sent_copy` (the copy most worth telling about of the messages `catch_up` sent; it defaults to `None`, so code that builds a `CatchUpResult` builds as before). `Engine::file_sent_copies` (network) files in Sent the copies an IMAP account kept, never sending one again, and says what became of them (`None`: none was kept). `Engine::send_due_with_report` (network) is `send_due` with a `ScheduledReport` (draft id, subject, `ScheduledOutcome`: `Sent` with its `SentCopy`, `Unknown` or `Gone`) for each message that left the send-later list: `Unknown` is one whose server's answer never came, never sent again by itself, for the app to tell the user to check Sent. Thanks, [Retengart](https://github.com/Retengart).
 - `testing::Fake::send_answer_lost` (a send the server takes but whose answer never comes) and `Fake::kept_copies`, with `retry_sent_copies` filing them once `sent_copy_missing` is off.
