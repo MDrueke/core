@@ -2163,7 +2163,7 @@ fn read_row(
     {
         let listed_in = listed.listed_in;
         content.fill(&mut listed);
-        listed.html = html;
+        listed.html = html.map(listing::Shared::from);
         if view.is_some() && listed.listed_in != listed_in {
             listed.listed_in = listed_in;
             listed.rearrange();

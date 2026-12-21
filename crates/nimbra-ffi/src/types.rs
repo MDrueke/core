@@ -1464,7 +1464,7 @@ impl From<&listing::Row> for MailThread {
                     &e.snippet
                 };
                 let mut message = MailMessage::kept(&e.header, &sender, snippet, &e.blocks);
-                message.html = e.html.clone();
+                message.html = e.html.as_deref().map(str::to_string);
                 // An older message keeps whether it was unread (it opens expanded); the
                 // latest is kept with the row, whose unread is the thread's.
                 message.unread = if e.header == row.header {

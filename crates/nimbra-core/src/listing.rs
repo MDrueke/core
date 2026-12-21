@@ -35,23 +35,24 @@ pub const MOST_CHANGES: usize = 40;
 /// A thread's messages, shared between the copies of its row (the list, the cache of each
 /// mailbox, what is being saved) instead of copied for each. Changed in place only where no
 /// other copy has it; stored as the value itself.
+/// Also for text (`Shared<str>`, a row's HTML), read as a `&str`.
 #[derive(Default, Debug, PartialEq)]
-pub struct Shared<T>(Arc<T>);
+pub struct Shared<T: ?Sized>(Arc<T>);
 
-impl<T> Shared<T> {
+impl<T: ?Sized> Shared<T> {
     /// Where the value is, to tell copies that share it apart from ones that do not.
     pub fn as_ptr(&self) -> *const T {
         Arc::as_ptr(&self.0)
     }
 }
 
-impl<T> Clone for Shared<T> {
+impl<T: ?Sized> Clone for Shared<T> {
     fn clone(&self) -> Self {
         Shared(self.0.clone())
     }
 }
 
-impl<T> Deref for Shared<T> {
+impl<T: ?Sized> Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
@@ -70,6 +71,24 @@ impl<T> From<T> for Shared<T> {
     }
 }
 
+impl From<String> for Shared<str> {
+    fn from(value: String) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl From<&str> for Shared<str> {
+    fn from(value: &str) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl PartialEq<str> for Shared<str> {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
 impl<'a, T> IntoIterator for &'a Shared<T>
 where
     &'a T: IntoIterator,
@@ -81,7 +100,7 @@ where
     }
 }
 
-impl<T: Serialize> Serialize for Shared<T> {
+impl<T: Serialize + ?Sized> Serialize for Shared<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
@@ -90,6 +109,33 @@ impl<T: Serialize> Serialize for Shared<T> {
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         T::deserialize(deserializer).map(Shared::from)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shared<str> {
+    /// Read from the text as it is stored, copied once into the shared value: going through
+    /// a `String` first would copy a long HTML twice.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Shared<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            // As a `String` takes it, for formats that keep text as bytes.
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                std::str::from_utf8(bytes)
+                    .map(Into::into)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(bytes), &self))
+            }
+        }
+        deserializer.deserialize_str(Text)
     }
 }
 
@@ -188,9 +234,9 @@ pub struct Earlier {
     pub expanded: bool,
     #[serde(default)]
     pub header: Header,
-    /// Its original HTML, if it has one, for the original view.
+    /// Its original HTML, if it has one, for the original view. Shared, as `Row::html` is.
     #[serde(default)]
-    pub html: Option<String>,
+    pub html: Option<Shared<str>>,
 }
 
 impl Earlier {
@@ -201,7 +247,7 @@ impl Earlier {
             sender: message.sender,
             snippet: message.snippet,
             blocks: message.blocks,
-            html: message.html,
+            html: message.html.map(Shared::from),
             expanded: message.unread,
         }
     }
@@ -257,8 +303,9 @@ pub struct Row {
     pub reply: Option<(String, mail::ReplyTo)>,
     /// The other recipients of the latest message, for reply-all.
     pub reply_all: Vec<String>,
-    /// The latest message's original HTML.
-    pub html: Option<String>,
+    /// The latest message's original HTML, shared by the row's copies (the list, each
+    /// mailbox's cache, what is being saved) instead of copied for each.
+    pub html: Option<Shared<str>>,
     /// When the latest message arrived.
     pub timestamp_ms: i64,
     /// Headers of the latest message (sender, recipients, date, attachments).
@@ -1686,6 +1733,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_html_is_shared_by_its_copies_and_kept_as_text() {
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>A long newsletter</p>".into());
+        row.loaded = true;
+        let copy = row.clone();
+        let (a, b) = (row.html.as_ref().unwrap(), copy.html.as_ref().unwrap());
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()), "one copy of the HTML");
+        let kept = kept([&row]);
+        assert!(std::ptr::eq(
+            kept[0].html.as_ref().unwrap().as_ptr(),
+            a.as_ptr()
+        ));
+        // Through the latest message and back (`messages`, `arrange`): still the same.
+        let mut moved = row.clone();
+        moved.rearrange();
+        assert_eq!(moved.html.as_deref(), Some("<p>A long newsletter</p>"));
+        // Stored as the text itself, as before, and read back.
+        let stored = serde_json::to_value(&row).unwrap();
+        assert_eq!(stored["html"], "<p>A long newsletter</p>");
+        let back: Row = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.html.as_deref(), row.html.as_deref());
+    }
+
+    #[test]
     fn rows_stored_before_messages_were_shared_still_load() {
         let mut row = thread("a", "hello");
         row.body = rich::from_text(vec!["Body".into()]).into();
@@ -1693,6 +1764,48 @@ mod tests {
         assert!(stored["body"].is_array(), "stored as the list itself");
         let back: Row = serde_json::from_value(stored).unwrap();
         assert_eq!(back.body[0].text, "Body");
+    }
+
+    #[test]
+    fn html_kept_as_text_loads_both_ways() {
+        // As a version before the HTML was shared kept it: text with escapes (read through
+        // serde_json's own buffer), text without (read in place), none, and missing.
+        let stored = r#"{"html": "<p class=\"x\">Caf\u00e9\n</p>", "earlier": [
+            {"sender": "Ben", "snippet": "", "blocks": [], "html": "<b>plain</b>"},
+            {"sender": "Ana", "snippet": "", "blocks": [], "html": null},
+            {"sender": "Cy", "snippet": "", "blocks": []}]}"#;
+        for row in [
+            serde_json::from_str::<Row>(stored).unwrap(),
+            serde_json::from_slice::<Row>(stored.as_bytes()).unwrap(),
+        ] {
+            assert_eq!(row.html.as_deref(), Some("<p class=\"x\">Café\n</p>"));
+            assert_eq!(row.earlier[0].html.as_deref(), Some("<b>plain</b>"));
+            assert_eq!(row.earlier[1].html, None);
+            assert_eq!(row.earlier[2].html, None);
+        }
+        assert!(serde_json::from_str::<Row>(r#"{"html": 5}"#).is_err());
+
+        // What this version keeps, read as a version before it read it.
+        #[derive(Deserialize)]
+        struct Before {
+            html: Option<String>,
+            earlier: Vec<BeforeEarlier>,
+        }
+        #[derive(Deserialize)]
+        struct BeforeEarlier {
+            html: Option<String>,
+        }
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>\"latest\"</p>".into());
+        let older = Earlier {
+            html: Some("<p>older</p>".into()),
+            ..Default::default()
+        };
+        row.earlier = vec![older, Earlier::default()].into();
+        let before: Before = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(before.html.as_deref(), Some("<p>\"latest\"</p>"));
+        assert_eq!(before.earlier[0].html.as_deref(), Some("<p>older</p>"));
+        assert_eq!(before.earlier[1].html, None);
     }
 
     #[test]
