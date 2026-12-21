@@ -23,10 +23,10 @@ fn body_fields(i: &[u8]) -> IResult<&[u8], BodyFields<'_>> {
         // body id seems to refer to the Message-ID or possibly Content-ID header, which
         // by the definition in RFC 2822 seems to resolve to all ASCII characters (through
         // a large amount of indirection which I did not have the patience to fully explore)
-        nstring_utf8,
+        nstring_text,
         tag(" "),
         // Per https://tools.ietf.org/html/rfc2045#section-8, description should be all ASCII
-        nstring_utf8,
+        nstring_text,
         tag(" "),
         body_encoding,
         tag(" "),
@@ -36,8 +36,8 @@ fn body_fields(i: &[u8]) -> IResult<&[u8], BodyFields<'_>> {
         i,
         BodyFields {
             param,
-            id: id.map(Cow::Borrowed),
-            description: description.map(Cow::Borrowed),
+            id,
+            description,
             transfer_encoding,
             octets,
         },
@@ -55,7 +55,7 @@ fn body_ext_1part(i: &[u8]) -> IResult<&[u8], BodyExt1Part<'_>> {
         opt_opt(preceded(tag(" "), body_disposition)),
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
-        opt_opt(preceded(tag(" "), nstring_utf8)),
+        opt_opt(preceded(tag(" "), nstring_text)),
         opt(preceded(tag(" "), body_extension)),
     ))(i)?;
     Ok((
@@ -64,7 +64,7 @@ fn body_ext_1part(i: &[u8]) -> IResult<&[u8], BodyExt1Part<'_>> {
             md5: md5.map(Cow::Borrowed),
             disposition,
             language,
-            location: location.map(Cow::Borrowed),
+            location,
             extension,
         },
     ))
@@ -80,7 +80,7 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
         opt_opt(preceded(tag(" "), body_disposition)),
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
-        opt_opt(preceded(tag(" "), nstring_utf8)),
+        opt_opt(preceded(tag(" "), nstring_text)),
         opt(preceded(tag(" "), body_extension)),
     ))(i)?;
     Ok((
@@ -89,7 +89,7 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
             param,
             disposition,
             language,
-            location: location.map(Cow::Borrowed),
+            location,
             extension,
         },
     ))
@@ -139,8 +139,8 @@ fn body_param(i: &[u8]) -> IResult<&[u8], BodyParams<'_>> {
         map(tag("()"), |_| None),
         map(
             parenthesized_nonempty_list(map(
-                tuple((string_utf8, tag(" "), string_utf8)),
-                |(key, _, val)| (Cow::Borrowed(key), Cow::Borrowed(val)),
+                tuple((string_text, tag(" "), string_text)),
+                |(key, _, val)| (key, val),
             )),
             Option::from,
         ),
@@ -152,7 +152,7 @@ fn body_extension(i: &[u8]) -> IResult<&[u8], BodyExtension<'_>> {
         map(number, BodyExtension::Num),
         // Cannot find documentation on character encoding for body extension values.
         // So far, assuming UTF-8 seems fine, please report if you run into issues here.
-        map(nstring_utf8, |v| BodyExtension::Str(v.map(Cow::Borrowed))),
+        map(nstring_text, BodyExtension::Str),
         map(
             parenthesized_nonempty_list(body_extension),
             BodyExtension::List,
@@ -334,6 +334,40 @@ mod tests {
     use assert_matches::assert_matches;
 
     const EMPTY: &[u8] = &[];
+
+    // Nimbra: Dovecot's reply for a file name written in raw Latin-1.
+    #[test]
+    fn a_file_name_in_latin_1_is_read() {
+        let param = body_param(b"(\"name\" {7}\r\nGr\xfc\xdfe.x) ");
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        let param = body_param("(\"name\" \"Gr\u{fc}\u{df}e.x\") ".as_bytes());
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        // The same bytes in a quoted string, and in a disposition's parameters.
+        let param = body_param(b"(\"name\" \"Gr\xfc\xdfe.x\") ");
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        let disposition =
+            body_disposition(b"(\"attachment\" (\"filename\" {7}\r\nGr\xfc\xdfe.x)) ");
+        assert_matches!(disposition, Ok((b" ", Some(ContentDisposition { ty, params: Some(params) }))) => {
+            assert_eq!(ty, "attachment");
+            assert_eq!(params, [("filename".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+    }
+
+    // Nimbra: valid UTF-8 is borrowed as before, not copied.
+    #[test]
+    fn utf_8_text_is_borrowed() {
+        assert_matches!(
+            string_text("\"Gr\u{fc}\u{df}e.x\" ".as_bytes()),
+            Ok((b" ", Cow::Borrowed("Gr\u{fc}\u{df}e.x")))
+        );
+        assert_matches!(nstring_text(b"NIL "), Ok((b" ", None)));
+    }
 
     // Nimbra: iCloud's reply for a part with no Content-Transfer-Encoding header.
     #[test]

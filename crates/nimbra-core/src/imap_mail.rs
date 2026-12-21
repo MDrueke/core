@@ -8570,6 +8570,9 @@ impl SlimPart {
         *bytes += 512;
         let (common, other) = match structure {
             BodyStructure::Multipart { common, bodies, .. } => {
+                // A boundary is ASCII (RFC 2046). One that is not came as raw bytes the
+                // parser read as Latin-1, which would not be written back as sent: such a
+                // message is fetched whole.
                 let boundary = common
                     .ty
                     .params
@@ -8577,7 +8580,7 @@ impl SlimPart {
                     .flatten()
                     .find(|(name, _)| name.eq_ignore_ascii_case("boundary"))
                     .map(|(_, value)| value.to_string())
-                    .filter(|b| !b.is_empty() && !b.contains(['\r', '\n']))?;
+                    .filter(|b| !b.is_empty() && b.is_ascii() && !b.contains(['\r', '\n']))?;
                 let mut parts = Vec::new();
                 for (at, body) in bodies.iter().enumerate() {
                     let mut place = path.clone();
@@ -16563,8 +16566,18 @@ mod tests {
 
     /// The parts' outline of one FETCH answer, as the server sends it.
     fn outline(bodystructure: &str) -> imap_proto::BodyStructure<'static> {
-        let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {bodystructure})\r\n");
-        let (_, response) = imap_proto::parser::parse_response(line.as_bytes()).unwrap();
+        outline_of(bodystructure.as_bytes())
+    }
+
+    /// `outline` of raw bytes, which need not be UTF-8.
+    fn outline_of(bodystructure: &[u8]) -> imap_proto::BodyStructure<'static> {
+        let line = [
+            b"* 1 FETCH (UID 7 BODYSTRUCTURE ".as_slice(),
+            bodystructure,
+            b")\r\n",
+        ]
+        .concat();
+        let (_, response) = imap_proto::parser::parse_response(&line).unwrap();
         let imap_proto::Response::Fetch(_, attributes) = response else {
             panic!("not a FETCH: {response:?}");
         };
@@ -16575,6 +16588,48 @@ mod tests {
                 _ => None,
             })
             .expect("a BODYSTRUCTURE")
+    }
+
+    // A file name an older mail program wrote in raw Latin-1, as Dovecot passes it on
+    // (core#292): the message still has its paperclip.
+    #[test]
+    fn a_file_named_in_raw_latin_1_is_attached() {
+        let part =
+            b"(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 30 2 NIL NIL NIL NIL)";
+        let file = b"(\"image\" \"gif\" (\"name\" {7}\r\nGr\xfc\xdfe.x) NIL NIL \"base64\" 900 NIL (\"attachment\" (\"filename\" {7}\r\nGr\xfc\xdfe.x)) NIL NIL)";
+        let message = [
+            b"(".as_slice(),
+            part,
+            file,
+            b" \"mixed\" (\"boundary\" \"m\") NIL NIL NIL)",
+        ]
+        .concat();
+        assert!(has_attachment(&outline_of(&message)));
+    }
+
+    // A boundary is ASCII; one in raw bytes could not be written back as sent, so the
+    // message is fetched whole rather than put together from its parts.
+    #[test]
+    fn a_boundary_that_is_not_ascii_is_fetched_whole() {
+        let big = format!(
+            "(\"application\" \"pdf\" (\"name\" \"a.pdf\") NIL NIL \"base64\" {} NIL NIL NIL NIL)",
+            SLIM_KEEPS * 4
+        );
+        let text = r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 30 2 NIL NIL NIL NIL)"#;
+        let with = |boundary: &[u8]| {
+            let message = [
+                b"(".as_slice(),
+                text.as_bytes(),
+                big.as_bytes(),
+                b" \"mixed\" (\"boundary\" ",
+                boundary,
+                b") NIL NIL NIL)",
+            ]
+            .concat();
+            Slim::of(&outline_of(&message))
+        };
+        assert!(with(b"\"m\"").is_some());
+        assert!(with(b"{2}\r\nm\xe9").is_none());
     }
 
     #[test]

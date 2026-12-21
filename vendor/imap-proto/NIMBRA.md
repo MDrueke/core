@@ -42,6 +42,11 @@ And one allowance for Gmail: a label in `X-GM-LABELS` may come as a literal
 (`gmail_label_list` in `src/parser/gmail.rs`, with a test in `src/parser/tests.rs`). A
 message with such a label failed its whole FETCH, even asked alone, so it was passed over.
 
+And one allowance for Dovecot: a file name its message wrote in raw Latin-1 comes so in a
+`BODYSTRUCTURE`, and is read as that when it is not UTF-8 (`string_text` in
+`src/parser/core.rs`, with a test in `src/parser/rfc3501/body_structure.rs`). One umlaut in
+an attachment's name failed the whole FETCH.
+
 Used through `[patch.crates-io]` in this workspace and in the desktop app. Remove this
 folder and both patches once `imap` depends on an imap-proto that does all of this.
 

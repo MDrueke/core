@@ -20,6 +20,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - An IMAP account no longer takes a missing Sent folder, a failed search or a refused APPEND as a message filed in Sent. Until its copy is in Sent, the message is kept in the account's encrypted store, for 14 days at most, so the copy can be filed later without sending the message again; it is appended only when the server took the message and a search found no copy. Thanks, [Retengart](https://github.com/Retengart).
+- IMAP: an attachment name an older mail program wrote in raw Latin-1 (an umlaut, say), which Dovecot passes on as it is, no longer makes the whole FETCH unreadable. Such a message was asked for again alone, on a new connection each time, so a folder with many of them took minutes to load and other requests timed out, and the message lost its paperclip. Text in a part's parameters, id, description and location that is not UTF-8 is now read as Latin-1 (`vendor/imap-proto`); a multipart boundary that is not ASCII has the message fetched whole. Thanks, [kurrat](https://github.com/kurrat).
 
 ## [0.1.108] - 2026-12-21
 
