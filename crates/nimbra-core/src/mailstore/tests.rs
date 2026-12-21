@@ -1113,14 +1113,15 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
-    // One thread a week, two years back, half a day off the week's boundary: the window's
-    // edges (91, 182 and 365 days) fall on whole weeks, and a thread right on one would be
-    // kept or not by whether the store reads the clock in the same millisecond as the test.
+    // One thread a week, two years back, two and a half days past each week: the window
+    // starts at the beginning of the day (UTC) its 91, 182 or 365 days back fall on, so up
+    // to a day earlier, and a thread within a day of that would be kept or not by the
+    // time of day the test runs.
     for n in 0..104 {
         fake.add(Fake::thread(
             &format!("w{n}"),
             &["INBOX"],
-            now - n * 7 * DAY - DAY / 2,
+            now - n * 7 * DAY - 5 * DAY / 2,
         ));
     }
     db.set_window(Window::ThreeMonths).unwrap();
@@ -1138,7 +1139,7 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
     db.set_window(Window::OneYear).unwrap();
     assert!(!backfill_progress(&db).unwrap().done);
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
-    assert_eq!(backfill_progress(&db).unwrap().threads, 53);
+    assert_eq!(backfill_progress(&db).unwrap().threads, 52);
     db.set_window(Window::Everything).unwrap();
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
     let everything = backfill_progress(&db).unwrap();
@@ -1352,6 +1353,56 @@ fn nothing_older_than_the_window_is_kept_and_scrolling_past_it_still_works() {
     changed(&fake, &["m4"]);
     sync(&*fake, &db, &[]).unwrap();
     assert!(db.thread("m4").unwrap().is_none());
+    remove_db(&db);
+}
+
+#[test]
+fn the_window_moves_once_a_day_not_with_every_check() {
+    let now = now_ms();
+    let cutoff = Window::OneYear.cutoff_ms(now).unwrap();
+    assert_eq!(cutoff % DAY, 0, "the start of a day");
+    assert!(cutoff <= now - 365 * DAY && cutoff > now - 366 * DAY);
+    let start = cutoff + 365 * DAY;
+    assert_eq!(Window::OneYear.cutoff_ms(start + DAY - 1), Some(cutoff));
+    assert_eq!(Window::OneYear.cutoff_ms(start + DAY), Some(cutoff + DAY));
+}
+
+#[test]
+fn a_sync_keeps_where_the_page_past_the_window_starts() {
+    // The window moves at midnight (UTC): the two prunes are on the same day.
+    let left = DAY - now_ms().rem_euclid(DAY);
+    if left < 60_000 {
+        std::thread::sleep(Duration::from_millis(left as u64 + 1_000));
+    }
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..6 {
+        // Two inside the year, four older.
+        fake.add(Fake::thread(
+            &format!("m{n}"),
+            &["INBOX"],
+            now - (n * 200) * DAY,
+        ));
+    }
+    let first = page(&*fake, &db, View::Inbox, None, None, 3).unwrap();
+    page(&*fake, &db, View::Inbox, None, first.cursor.as_deref(), 3).unwrap();
+    let edges = || {
+        db.read(|c| {
+            Ok(c.query_row(
+                "SELECT group_concat(name || ':' || IFNULL(edge_ms, '-') || ':'
+                 || IFNULL(next_page, '-') || ':' || at_window, ';') FROM mailboxes",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    db.prune().unwrap();
+    let before = edges();
+    sync(&*fake, &db, &[]).unwrap();
+    db.prune().unwrap();
+    assert_eq!(edges(), before, "nothing moved: each mailbox's edge stays");
     remove_db(&db);
 }
 

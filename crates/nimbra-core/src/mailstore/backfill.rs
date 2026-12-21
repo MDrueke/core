@@ -67,10 +67,14 @@ impl Window {
         })
     }
 
-    /// The oldest time it keeps, `None` for everything.
+    /// The oldest time it keeps, `None` for everything: the start (UTC) of the day that
+    /// many days back, so it moves once a day, not with every check. A cutoff that moved
+    /// with the clock had the prune (`MailStore::prune`) set every mailbox's edge again on
+    /// each sync, and forget where the server's page past the window starts.
     pub fn cutoff_ms(self, now_ms: i64) -> Option<i64> {
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-        self.days().map(|days| now_ms - days * DAY_MS)
+        self.days()
+            .map(|days| (now_ms - days * DAY_MS).div_euclid(DAY_MS) * DAY_MS)
     }
 }
 

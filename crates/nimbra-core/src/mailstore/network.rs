@@ -946,15 +946,16 @@ pub fn recheck(client: &mail::Client, db: &MailStore, row_id: &str) -> Result<Op
     })
 }
 
-/// The feed's point moves on, never back (two syncs at once land in any order).
+/// The feed's point moves on, never back (two syncs at once land in any order), and is
+/// not written again where it already is.
 fn move_point(tx: &Transaction, latest: &str) -> Result<()> {
     if latest.is_empty() {
         return Ok(());
     }
     let now: Option<String> = get_value(tx, HISTORY)?;
     let newer = match now.as_deref().map(str::parse::<u128>) {
-        Some(Ok(now)) => latest.parse::<u128>().is_ok_and(|latest| latest >= now),
-        _ => true,
+        Some(Ok(now)) => latest.parse::<u128>().is_ok_and(|latest| latest > now),
+        _ => now.as_deref() != Some(latest),
     };
     if newer {
         set_value(tx, HISTORY, &latest)?;
