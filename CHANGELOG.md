@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.109] - 2026-12-21
+
 ### Breaking
 - `Settings` has a new public field, `compose_in_window`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `listing::Row::html` and `listing::Earlier::html` are `Option<Shared<str>>` instead of `Option<String>`. Read them as before with `html.as_deref()` (an `Option<&str>`); set them from a `String` or a `&str` with `.into()`. `Shared` now takes unsized values (`Shared<str>`). The Swift API is unchanged. Thanks, [nils-fl](https://github.com/nils-fl).
