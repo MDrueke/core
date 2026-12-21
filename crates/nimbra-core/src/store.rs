@@ -457,15 +457,43 @@ impl Store {
         holding(&self.key(name), || self.write(name, value))
     }
 
+    /// Do not start a submission until the recovery record has reached disk.
+    pub(crate) fn checkpoint<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || self.write_record(name, value, true))
+    }
+
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         self.write_json(name, Json::of(value)?)
+    }
+
+    fn write_record<T: Serialize>(&self, name: &str, value: &T, durable: bool) -> Result<()> {
+        self.write_sealed(name, Json::of(value)?.0, durable)
     }
 
     /// Writes a record already turned into JSON: encrypted where it is, its header filled in
     /// front of it, with no second copy of it made.
     fn write_json(&self, name: &str, json: Json) -> Result<()> {
+        self.write_sealed(name, json.0, false)
+    }
+
+    /// MIME is already encoded. Avoid a second base64 layer and its intermediate buffers.
+    pub(crate) fn checkpoint_bytes(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || {
+            let mut file =
+                Vec::with_capacity(HEADER + bytes.len() + self.cipher.algorithm().tag_len());
+            file.resize(HEADER, 0);
+            file.extend_from_slice(bytes);
+            self.write_sealed(name, file, true)
+        })
+    }
+
+    /// Encrypts a record where it is and writes it. `file` holds `HEADER` bytes of room for
+    /// the header, then the plain record. `durable`: on disk, and its folder entry too where
+    /// the system can say so, before this returns.
+    fn write_sealed(&self, name: &str, mut file: Vec<u8>, durable: bool) -> Result<()> {
         let path = self.path(name)?;
-        let mut file = json.0;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
         file[0] = FORMAT;
@@ -483,12 +511,30 @@ impl Store {
         file.extend_from_slice(tag.as_ref());
         // A temporary file of its own: two writes of a record never share one.
         let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
-        let written = std::fs::write(&temp, &file)
-            .and_then(|()| {
-                restrict(&temp, 0o600);
-                std::fs::rename(&temp, &path)
-            })
-            .context("writing the mail store");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options
+            .open(&temp)
+            .context("creating the mail store record")?;
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            output.write_all(&file)?;
+            if durable {
+                output.sync_all()?;
+            }
+            drop(output);
+            std::fs::rename(&temp, &path)?;
+            // The rename too, where the system can say so. Some file systems cannot sync a
+            // folder: the record itself is on disk already, so that is no reason to fail.
+            #[cfg(unix)]
+            if durable {
+                let _ = std::fs::File::open(&self.dir).and_then(|dir| dir.sync_all());
+            }
+            Ok(())
+        })()
+        .context("writing the mail store");
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -506,6 +552,15 @@ impl Store {
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.read_record(name, |bytes| serde_json::from_slice(bytes).ok())
+    }
+
+    pub(crate) fn load_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.wait_for_writer(name, Some(READ_WAIT)).then_some(())?;
+        self.read_record(name, |bytes| Some(bytes.to_vec()))
+    }
+
+    fn read_record<T>(&self, name: &str, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         let mut file = std::fs::read(self.path(name).ok()?).ok()?;
         if file.len() < HEADER || file[0] != FORMAT {
             return None;
@@ -515,7 +570,7 @@ impl Store {
             .cipher
             .open_within(nonce, Aad::from(name.as_bytes()), &mut file, HEADER..)
             .ok()?;
-        serde_json::from_slice(plain).ok()
+        decode(plain)
     }
 
     /// Numbers a copy that is about to be saved in the background, for `save_newest`.
@@ -552,11 +607,20 @@ impl Store {
         name: &str,
         change: impl FnOnce(&mut T),
     ) -> Result<T> {
+        self.update_record(name, change, false)
+    }
+
+    pub(crate) fn update_record<T: Serialize + DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T),
+        durable: bool,
+    ) -> Result<T> {
         self.wait_for_writer(name, None);
         holding(&self.key(name), || {
             let mut value: T = self.read(name).unwrap_or_default();
             change(&mut value);
-            self.write(name, &value)?;
+            self.write_record(name, &value, durable)?;
             Ok(value)
         })
     }
@@ -796,6 +860,20 @@ impl Store {
         }
     }
 
+    /// The same, saying whether the record is gone (one that was never there is). Its
+    /// claim stays when the record could not be deleted.
+    pub(crate) fn try_remove(&self, name: &str) -> Result<()> {
+        let path = self.path(name)?;
+        for file in [&path, &path.with_extension("lock")] {
+            if let Err(error) = std::fs::remove_file(file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the list saved under `name` is empty, as far as can be told without the key
     /// (which waits on the keychain): from its size. Good for choosing what to draw until
     /// the store is open and `load` has the real answer, and for nothing else.
@@ -820,6 +898,15 @@ impl Store {
                 }
             }
         }
+    }
+
+    pub(crate) fn has_record(&self, name: &str) -> Result<bool> {
+        Ok(self.path(name)?.try_exists()?)
+    }
+
+    /// When a record was last written.
+    pub(crate) fn written(&self, name: &str) -> Option<std::time::SystemTime> {
+        self.path(name).ok()?.metadata().ok()?.modified().ok()
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
@@ -1254,6 +1341,24 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(store.load::<u32>("meta"), Some(4));
         std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn binary_checkpoints_use_the_same_record_binding_and_permissions() {
+        let store = Store::temp();
+        let data = b"synthetic mail body kept locally";
+        store.checkpoint_bytes("original", data).unwrap();
+        let original = store.path("original").unwrap();
+        let file = std::fs::read(&original).unwrap();
+        assert!(!file.windows(data.len()).any(|part| part == data));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(original.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(store.load_bytes("original").unwrap(), data);
+        std::fs::copy(original, store.path("other").unwrap()).unwrap();
+        assert!(store.load_bytes("other").is_none());
     }
 
     #[test]

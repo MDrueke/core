@@ -2476,6 +2476,19 @@ impl SearchCount {
     };
 }
 
+/// Filing after the server accepted a message. None of these outcomes calls for resending.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentCopy {
+    /// The provider handles filing itself.
+    ProviderManaged,
+    /// Found by Message-ID or accepted by IMAP APPEND.
+    Confirmed,
+    /// Accepted, with the original kept in the account store for an IMAP-only retry.
+    SavedLocally,
+    /// Accepted for delivery, but the copy could not be confirmed.
+    Unconfirmed,
+}
+
 /// A connection to one account's mail, whichever provider it is with. Blocking: the app
 /// calls it from background threads. Ids (threads, messages, drafts, labels) are the
 /// provider's, and only ever handed back to the connection that gave them.
@@ -2750,8 +2763,28 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
+    /// The same, saying what became of its copy in Sent. Blocking (network).
+    fn send_saved_with_copy(&self, id: &str) -> Result<SentCopy> {
+        self.send_saved_draft(id)?;
+        Ok(SentCopy::ProviderManaged)
+    }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
+    /// Files in Sent the copies an IMAP account kept of messages it sent (`SavedLocally`),
+    /// never sending one again; for when the user reloads Sent. `None`: there were none.
+    /// Blocking (network).
+    fn retry_sent_copies(&self) -> Option<SentCopy> {
+        None
+    }
+    /// Sends a message (and deletes its draft, when it has one) once, saying what became of
+    /// its copy in Sent apart from whether it was sent. Blocking (network).
+    fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
+        match draft {
+            Some(id) => self.send_draft(id, outgoing)?,
+            None => self.send_message(outgoing)?,
+        }
+        Ok(SentCopy::ProviderManaged)
+    }
     /// Deletes a thread for good; given a message row's id (`message_row_id`), only that
     /// message.
     fn delete_thread(&self, id: &str) -> Result<()>;
