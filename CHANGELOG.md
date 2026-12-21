@@ -13,6 +13,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - The window of mail kept (`Window::cutoff_ms`) now starts at the beginning of a day (UTC), so it moves once a day instead of with the clock, and a thread is kept up to a day longer than the window says. Before, every sync's prune found every kept mailbox's edge older than the moving cutoff, moved it on by the seconds since the last sync, and forgot where the server's page past the window starts (`next_page`): each sync rewrote those rows, and scrolling past the kept mail always listed the server from its first page again. Thanks, [nils-fl](https://github.com/nils-fl).
 - A sync that found nothing new no longer writes the feed's point again where it already is. Thanks, [nils-fl](https://github.com/nils-fl).
+- IMAP: a mail check that found nothing new no longer saves the whole index again. It used to be turned into JSON, encrypted and written on every check (every 30 seconds by default, per account), a few MB to tens of MB on a large mailbox, while pages and thread opens waited for it. It is saved when its change feed moved, a folder was indexed for the first time or its messages changed, or what the server can do is new to it, and otherwise at most every five minutes. The index is now held only while it is turned into JSON, not while it is encrypted and written, and a record is encrypted where it lies instead of being copied whole once more. The file format is unchanged. Thanks, [nils-fl](https://github.com/nils-fl).
 
 ## [0.1.108] - 2026-12-21
 

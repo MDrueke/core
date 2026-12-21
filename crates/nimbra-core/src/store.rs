@@ -31,6 +31,20 @@ const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "store-key";
 /// Bumped whenever the stored shapes change; older stores are discarded, not misread.
 const FORMAT: u8 = 2;
+/// A record file's header: `FORMAT`, then the nonce.
+const HEADER: usize = 13;
+
+/// A record turned into JSON for `Store::save_newest_json`, with room kept in front of it for
+/// the file's header, so it is encrypted and written where it is.
+pub(crate) struct Json(Vec<u8>);
+
+impl Json {
+    pub(crate) fn of<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
+        let mut bytes = vec![0u8; HEADER];
+        serde_json::to_writer(&mut bytes, value)?;
+        Ok(Json(bytes))
+    }
+}
 /// The size of a saved empty list: format, nonce, `[]`, and the cipher's tag.
 const EMPTY_LIST: u64 = 1 + 12 + 2 + 16;
 
@@ -444,23 +458,29 @@ impl Store {
     }
 
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.write_json(name, Json::of(value)?)
+    }
+
+    /// Writes a record already turned into JSON: encrypted where it is, its header filled in
+    /// front of it, with no second copy of it made.
+    fn write_json(&self, name: &str, json: Json) -> Result<()> {
         let path = self.path(name)?;
-        let mut sealed = serde_json::to_vec(value)?;
+        let mut file = json.0;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
+        file[0] = FORMAT;
+        file[1..HEADER].copy_from_slice(&nonce);
         // The record name is bound in as associated data, so one record cannot be swapped
         // in for another.
-        self.cipher
-            .seal_in_place_append_tag(
+        let tag = self
+            .cipher
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(name.as_bytes()),
-                &mut sealed,
+                &mut file[HEADER..],
             )
             .map_err(|_| anyhow!("encrypting the mail store failed"))?;
-        let mut file = Vec::with_capacity(1 + nonce.len() + sealed.len());
-        file.push(FORMAT);
-        file.extend_from_slice(&nonce);
-        file.extend_from_slice(&sealed);
+        file.extend_from_slice(tag.as_ref());
         // A temporary file of its own: two writes of a record never share one.
         let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
         let written = std::fs::write(&temp, &file)
@@ -487,13 +507,13 @@ impl Store {
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         let mut file = std::fs::read(self.path(name).ok()?).ok()?;
-        if file.len() < 13 || file[0] != FORMAT {
+        if file.len() < HEADER || file[0] != FORMAT {
             return None;
         }
-        let nonce = Nonce::try_assume_unique_for_key(&file[1..13]).ok()?;
+        let nonce = Nonce::try_assume_unique_for_key(&file[1..HEADER]).ok()?;
         let plain = self
             .cipher
-            .open_within(nonce, Aad::from(name.as_bytes()), &mut file, 13..)
+            .open_within(nonce, Aad::from(name.as_bytes()), &mut file, HEADER..)
             .ok()?;
         serde_json::from_slice(plain).ok()
     }
@@ -505,6 +525,12 @@ impl Store {
 
     /// Saves a copy unless a newer one already is: background saves land in any order.
     pub fn save_newest<T: Serialize>(&self, name: &str, value: &T, taken: u64) -> Result<()> {
+        self.save_newest_json(name, Json::of(value)?, taken)
+    }
+
+    /// `save_newest` of a copy already turned into JSON (`Json::of`), so what it was made
+    /// from can be let go of before the encryption and the disk.
+    pub(crate) fn save_newest_json(&self, name: &str, json: Json, taken: u64) -> Result<()> {
         self.wait_for_writer(name, None);
         let key = self.key(name);
         holding(&key, || {
@@ -514,7 +540,7 @@ impl Store {
             {
                 return Ok(());
             }
-            self.write(name, value)?;
+            self.write_json(name, json)?;
             locked(&NEWEST).insert(key.clone(), taken);
             Ok(())
         })
@@ -1039,6 +1065,30 @@ mod tests {
         )
         .unwrap();
         assert!(store.read::<serde_json::Value>("other").is_none());
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    /// A record written now is byte for byte what earlier versions wrote with its nonce
+    /// (format byte, nonce, then the JSON sealed with its tag after it), so they read it.
+    #[test]
+    fn a_record_written_now_is_laid_out_as_earlier_versions_wrote_it() {
+        let store = temp_store(7);
+        let value = serde_json::json!({ "subject": "Hello", "seen": [1, 2, 3] });
+        store.save("laid-out", &value).unwrap();
+        let file = std::fs::read(store.path("laid-out").unwrap()).unwrap();
+        let mut earlier = serde_json::to_vec(&value).unwrap();
+        store
+            .cipher
+            .seal_in_place_append_tag(
+                Nonce::try_assume_unique_for_key(&file[1..HEADER]).unwrap(),
+                Aad::from("laid-out".as_bytes()),
+                &mut earlier,
+            )
+            .unwrap();
+        let mut expected = vec![FORMAT];
+        expected.extend_from_slice(&file[1..HEADER]);
+        expected.extend_from_slice(&earlier);
+        assert_eq!(file, expected);
         std::fs::remove_dir_all(&store.dir).unwrap();
     }
 
