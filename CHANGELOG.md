@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.108] - 2026-12-21
+
 ### Fixed
 - Answering a message whose subject already has another mail program's mark no longer adds a second one: a reply to "AW: Plan", "SV: Plan" or "Re[2]: Plan" keeps it, and a forward of "Fw: Plan" or "WG: Plan" is not "Fwd: Fw: Plan" (`composing::answer`). The reply marks known are Re, AW, SV, Antw, Odp and VS; the forward marks Fwd, Fw, WG, TR, RV, VB, VL and Doorst. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
