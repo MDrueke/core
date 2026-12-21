@@ -121,6 +121,9 @@ pub struct Settings {
     /// Before a message goes (or is scheduled), it asks when what was written mentions an
     /// attachment and none is attached. On unless turned off.
     pub attachment_reminder: bool,
+    /// New messages, replies and forwards open in a window of their own rather than in the
+    /// main window (desktop app). Off unless turned on.
+    pub compose_in_window: bool,
     /// New-mail notifications play a sound.
     pub notify_sound: bool,
     /// The first screen's hello has played (it plays once, ever).
@@ -1264,6 +1267,7 @@ impl Default for Settings {
             quote_replies: true,
             done_after_answer: false,
             attachment_reminder: true,
+            compose_in_window: false,
             notify_sound: true,
             welcomed: false,
             dock_badge: true,
@@ -3091,6 +3095,8 @@ mod tests {
         assert!(settings.reader_images);
         // Space moves on to the next unread conversation only when asked to.
         assert!(!settings.space_next_unread);
+        // The composer opens in the main window until asked to open in its own.
+        assert!(!settings.compose_in_window);
         // The sidebar starts docked until it has been put in auto-hide.
         assert!(!settings.sidebar_auto_hide);
         let hidden: Settings = serde_json::from_str(r#"{"sidebar_auto_hide":true}"#).unwrap();

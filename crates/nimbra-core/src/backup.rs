@@ -478,6 +478,7 @@ preferences! {
     quote_replies: bool,
     done_after_answer: bool,
     attachment_reminder: bool,
+    compose_in_window: bool,
     keep_mail: crate::mailstore::Window,
     avatar_sources: Vec<AvatarSourceSetting>,
     secure_dns: bool,
@@ -1408,6 +1409,7 @@ mod tests {
                 "theme": "sepia",
                 "mark_read": "never",
                 "space_next_unread": true,
+                "compose_in_window": true,
                 "collapsed": ["labels", "", "labels", "a\u{7}b"],
                 "sidebar_order": { "labels:a": ["x"], "split": ["one"] },
             },
@@ -1431,6 +1433,7 @@ mod tests {
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
         assert!(into.space_next_unread);
+        assert!(into.compose_in_window);
         assert_eq!(into.collapsed, ["labels"]);
         // Only the shared sections' order comes from the preferences.
         assert_eq!(into.sidebar_order.get("labels:a"), None);
