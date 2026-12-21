@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.111] - 2026-12-21
+
 ### Fixed
 - The app badge and the inbox's unread count no longer stay behind after reading or archiving (ios#181). `badge_count` and `cached_counts` read the inbox's count as the last listing kept it, so reading a conversation or marking it Done left the old number on the icon until the next refresh. Once the server takes a change that can move it (`apply`, `apply_many` and `catch_up` for everything but a star, `relabel`, `relabel_many` and `move_to_label` into or out of the inbox, `move_to_inbox`, `snooze`, `unsnooze`, `wake_due` and `delete_thread`), the engine asks for the inbox's count again (one request) and keeps it. A count that fails keeps the last one, and an inbox never listed is left alone.
 - IMAP: a search for text that is not ASCII ("colchão", a name with an accent, a Gmail label in another script) no longer fails on Gmail ("Could not parse command") and Outlook ("Command Error. 11"). Such text was sent as a quoted string, which IMAP allows only for ASCII; it now goes as a literal with `CHARSET UTF-8` to servers that take one without waiting (LITERAL+, LITERAL- or IMAP4rev2), and quoted as before to others, which is what servers such as iCloud's accept. ASCII searches are sent as before.
