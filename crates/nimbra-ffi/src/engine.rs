@@ -1099,7 +1099,12 @@ impl Engine {
     ) -> Result<ActionOutcome> {
         let open = self.connect(&account_id)?;
         match open.client.change(&thread_id, action.change()) {
-            Ok(()) => Ok(ActionOutcome::Done),
+            Ok(()) => {
+                if action.changes_counts() {
+                    Self::recount_inbox(&open);
+                }
+                Ok(ActionOutcome::Done)
+            }
             // Offline, or the server too busy for it now: it waits, as on the Mac.
             Err(error) if mail::retry_later(&error) => {
                 nimbra_core::outbox::queue(&open.store, &thread_id, action.change())?;
@@ -1123,7 +1128,7 @@ impl Engine {
         let change = action.change();
         let results = open.client.change_many(&thread_ids, change);
         let mut waiting = Vec::new();
-        let outcomes = thread_ids
+        let outcomes: Vec<ThreadOutcome> = thread_ids
             .iter()
             .zip(results)
             .map(|(id, result)| match result {
@@ -1141,6 +1146,9 @@ impl Engine {
         if !waiting.is_empty() {
             nimbra_core::outbox::queue_all(&open.store, waiting)?;
         }
+        if action.changes_counts() && outcomes.contains(&ThreadOutcome::Done) {
+            Self::recount_inbox(&open);
+        }
         Ok(outcomes)
     }
 
@@ -1155,7 +1163,7 @@ impl Engine {
         let open = self.connect(&account_id)?;
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
         let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
-        Ok(open
+        let outcomes: Vec<ThreadOutcome> = open
             .client
             .relabel_many(&thread_ids, &add, &remove)
             .into_iter()
@@ -1165,7 +1173,11 @@ impl Engine {
                     reason: NimbraError::from(error).to_string(),
                 },
             })
-            .collect())
+            .collect();
+        if Self::moves_inbox(&add, &remove) && outcomes.contains(&ThreadOutcome::Done) {
+            Self::recount_inbox(&open);
+        }
+        Ok(outcomes)
     }
 
     /// Adds and removes labels in one change (a move: add the label, remove "INBOX").
@@ -1181,6 +1193,9 @@ impl Engine {
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
         let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
         open.client.relabel(&thread_id, &add, &remove)?;
+        if Self::moves_inbox(&add, &remove) {
+            Self::recount_inbox(&open);
+        }
         Ok(())
     }
 
@@ -1270,6 +1285,7 @@ impl Engine {
     pub fn delete_thread(&self, account_id: String, thread_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_thread(&thread_id)?;
+        Self::recount_inbox(&open);
         Ok(())
     }
 
@@ -1313,6 +1329,7 @@ impl Engine {
             })?;
         if row.labels.iter().any(|label| label == "INBOX") {
             open.client.change(&thread_id, mail::Change::Archive)?;
+            Self::recount_inbox(&open);
         }
         Ok(())
     }
@@ -1336,6 +1353,7 @@ impl Engine {
             })?;
         if had {
             open.client.change(&thread_id, mail::Change::Unarchive)?;
+            Self::recount_inbox(&open);
         }
         Ok(())
     }
@@ -1359,6 +1377,7 @@ impl Engine {
                 snooze::wake_kept(&open.store, &*theirs.client, &item),
                 Ok(true)
             ) {
+                Self::recount_inbox(&theirs);
                 back.push(SnoozedThread::from(&item));
             }
         }
@@ -1425,6 +1444,7 @@ impl Engine {
             return self.apply(account_id, thread_id, ThreadAction::from_change(change));
         };
         blocking::release(&*open.client, &open.store, &thread_id, change, &blocked)?;
+        Self::recount_inbox(&open);
         Ok(ActionOutcome::Done)
     }
 
@@ -1447,6 +1467,9 @@ impl Engine {
         };
         open.client
             .relabel(&thread_id, &[label_id.as_str()], leaves)?;
+        if !leaves.is_empty() {
+            Self::recount_inbox(&open);
+        }
         Ok(())
     }
 
@@ -2120,6 +2143,31 @@ impl Engine {
             .accounts
             .iter()
             .any(|a| a.email.eq_ignore_ascii_case(email))
+    }
+
+    /// After a change the server took that can change the inbox (read, Done, a move): the
+    /// inbox's unread and total as the server counts them now, kept for `badge_count` and
+    /// `cached_counts`, which otherwise hold the last listing's until the next refresh.
+    /// Only once the inbox was listed; a count that fails keeps the last one. Network (one
+    /// request), then disk.
+    pub(crate) fn recount_inbox(open: &Open) {
+        if open.store.load::<listing::Meta>(listing::META).is_none() {
+            return;
+        }
+        let Some(&inbox) = open.client.counts(&["INBOX".to_string()]).get("INBOX") else {
+            return;
+        };
+        // The action was made: a count that cannot be kept is caught up by the next listing.
+        let _ = open
+            .store
+            .update(listing::META, |meta: &mut listing::Meta| {
+                meta.counts.insert("INBOX".to_string(), inbox);
+            });
+    }
+
+    /// Whether a relabel takes threads into or out of the inbox.
+    fn moves_inbox(add: &[&str], remove: &[&str]) -> bool {
+        add.contains(&"INBOX") || remove.contains(&"INBOX")
     }
 
     /// Changes the account's kept labels (sorted, as they are listed) as the server has
@@ -4104,6 +4152,86 @@ pub(crate) mod tests {
         assert_eq!(left, ["s1", "i1"]);
         assert_eq!(engine.empty_bin(id.clone(), MessageBin::Trash).unwrap(), 0);
         assert_eq!(engine.empty_bin(id, MessageBin::Spam).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_change_the_server_took_recounts_the_inbox_for_the_badge() {
+        use nimbra_core::testing::Fake;
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "badge@example.com");
+        for (thread, at) in [("r1", 1), ("r2", 2), ("r3", 3)] {
+            fake.add(Fake::thread(thread, &["INBOX", "UNREAD"], at));
+        }
+        let inbox = |engine: &Engine| {
+            engine
+                .cached_counts(id.clone())
+                .unwrap()
+                .into_iter()
+                .find(|c| c.label_id == "INBOX")
+                .map(|c| (c.unread, c.total))
+        };
+        // Not listed yet: nothing is asked for or kept.
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Star)
+            .unwrap();
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Unstar)
+            .unwrap();
+        engine.refresh_mailbox(id.clone(), Mailbox::Inbox).unwrap();
+        assert_eq!(inbox(&engine), Some((3, 3)));
+
+        let asked = fake.counts_asked.load(Ordering::SeqCst);
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Star)
+            .unwrap();
+        assert_eq!(
+            fake.counts_asked.load(Ordering::SeqCst),
+            asked,
+            "a star counts nothing"
+        );
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::MarkRead)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((2, 3)));
+        engine
+            .apply(id.clone(), "r2".into(), ThreadAction::Done)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .apply_many(id.clone(), vec!["r3".into()], ThreadAction::Done)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine
+            .relabel(id.clone(), "r2".into(), vec!["INBOX".into()], vec![])
+            .unwrap();
+        // Back in the inbox, still unread.
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .snooze(id.clone(), "r2".into(), i64::MAX, false)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine.unsnooze(id.clone(), "r2".into()).unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .move_to_label(id.clone(), "r2".into(), "L1".into(), Mailbox::Inbox)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine
+            .move_to_inbox(id.clone(), "r2".into(), Mailbox::Label { id: "L1".into() })
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+
+        // Made offline: recounted once it goes out.
+        fake.offline.store(true, Ordering::SeqCst);
+        let outcome = engine
+            .apply(id.clone(), "r1".into(), ThreadAction::MarkUnread)
+            .unwrap();
+        assert_eq!(outcome, ActionOutcome::Queued);
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        fake.offline.store(false, Ordering::SeqCst);
+        assert_eq!(engine.catch_up(id.clone()).unwrap().changes, 1);
+        assert_eq!(inbox(&engine), Some((2, 2)));
     }
 
     #[test]
