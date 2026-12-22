@@ -171,6 +171,23 @@ fn a_quiet_database_lets_its_page_cache_go() {
 }
 
 #[test]
+fn an_open_error_leaves_the_sidecars_alone() {
+    let store = Store::temp();
+    let path = store.dir().join(FOLDER).join(FILE);
+    // A directory in place of the file makes opening it fail even as root.
+    std::fs::create_dir_all(&path).unwrap();
+    let sidecars = &files_of(&path)[1..];
+    for file in sidecars {
+        std::fs::write(file, b"kept").unwrap();
+    }
+    assert!(MailStore::open_at(&path, DbKey::from_bytes([3; 32])).is_err());
+    for file in sidecars {
+        assert_eq!(std::fs::read(file).unwrap(), b"kept");
+    }
+    std::fs::remove_dir_all(store.dir()).unwrap();
+}
+
+#[test]
 fn a_database_with_another_key_starts_afresh() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
@@ -181,6 +198,28 @@ fn a_database_with_another_key_starts_afresh() {
     let other = MailStore::open_at(&path, DbKey::from_bytes([4; 32])).unwrap();
     assert_eq!(other.counts().unwrap(), (0, 0));
     remove_db(&other);
+}
+
+#[test]
+fn only_a_database_that_is_not_this_keys_or_damaged_is_made_afresh() {
+    use rusqlite::ffi;
+    let failed = |code| {
+        anyhow::Error::new(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+            .context("reading the mail database")
+    };
+    assert!(unreadable(&failed(ffi::SQLITE_NOTADB)));
+    assert!(unreadable(&failed(ffi::SQLITE_CORRUPT)));
+    for passing in [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_IOERR,
+        ffi::SQLITE_FULL,
+        ffi::SQLITE_CANTOPEN,
+        ffi::SQLITE_PERM,
+    ] {
+        assert!(!unreadable(&failed(passing)), "{passing}");
+    }
+    assert!(!unreadable(&anyhow::anyhow!("no folder")));
 }
 
 #[test]
