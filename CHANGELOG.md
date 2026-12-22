@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.113] - 2026-12-22
+
 ### Fixed
 - `NimbraError::CertificateName` suggests a name (`suggested`) only when it is of the same organisation (registered domain) as the server asked for or the address. Someone on the network could answer for a mail server with a valid certificate for a name of their own, which was then offered, and the apps signed in to it with the password at one tap. Another organisation's names are still in `names`, to show; a hosting company's has to be typed in. `tls::same_organisation` tells which is which. Thanks, [kurrat](https://github.com/kurrat).
 
