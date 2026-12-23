@@ -651,10 +651,23 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             Err(error) if !error.is::<crate::quota::Held>() => Stalled::of(error),
             _ => None,
         };
+        // A failed step waits longer each time, up to the longest wait. Worked out before
+        // `stalled` is shown, so that it is never shown without when it is tried again.
+        let retries = match &step {
+            Err(error) if !error.is::<crate::quota::Held>() => stalled != Some(Stalled::SignedOut),
+            _ => false,
+        };
+        if let (true, Err(error)) = (retries, &step) {
+            wait = (wait.max(pace.pause) * 2).min(pace.longest_wait);
+            if adaptive && error.is::<mail::RateLimited>() {
+                wait = wait.max(Duration::from_secs(5)).min(pace.longest_wait);
+            }
+        }
         {
             let mut control = locked(&shared.control);
             control.progress.stalled = stalled;
-            control.progress.retry_at = None;
+            control.progress.retry_at =
+                (retries && stalled.is_some()).then(|| SystemTime::now() + wait);
             // A wake ends the next wait from now on, even one that comes while what is kept
             // is counted below, but never one from before the step ended.
             control.woken = false;
@@ -698,19 +711,11 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             }
             Ok(Step::More) => wait = page_pause(pace, adaptive, started.elapsed()),
             Err(error) if error.is::<crate::quota::Held>() => {}
-            Err(error) => {
+            Err(_) => {
                 let why = stalled.map_or("the account is busy", Stalled::words);
                 if stalled == Some(Stalled::SignedOut) {
                     eprintln!("nimbra: older mail stopped ({why})");
                     break;
-                }
-                // Slower after each failure, up to the longest wait.
-                wait = (wait.max(pace.pause) * 2).min(pace.longest_wait);
-                if adaptive && error.is::<mail::RateLimited>() {
-                    wait = wait.max(Duration::from_secs(5)).min(pace.longest_wait);
-                }
-                if stalled.is_some() {
-                    control.progress.retry_at = Some(SystemTime::now() + wait);
                 }
                 eprintln!(
                     "nimbra: older mail paused ({why}); trying again in {} s",
