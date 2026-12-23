@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.117] - 2026-12-23
+
 ### Added
 - `Settings::always_bcc`, read and changed through `always_bcc_of` and `set_always_bcc_of`: addresses every message an account sends gets as Bcc (Always Bcc). Each is kept once, case aside, and only when it is an address. `accounts::remove` forgets them with the account.
 
