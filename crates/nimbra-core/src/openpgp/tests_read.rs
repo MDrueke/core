@@ -1082,6 +1082,31 @@ Content-Transfer-Encoding: quoted-printable\r\n\r\nSubject: Caf=C3=A9\r\n\r\nHel
     assert!(without_legacy_displays(prose, 0).is_none());
 }
 
+/// One pass over the message, however many tags a sender puts in it: a search to its end
+/// from each one held the reader for minutes.
+#[test]
+fn a_legacy_display_of_many_tags_is_taken_off_in_one_pass() {
+    let many = 60_000;
+    let html = format!(
+        "<div class=\"header-protection-legacy-display\">{}{}</div><p>body</p>",
+        "<div>".repeat(many),
+        "</div>".repeat(many)
+    );
+    let stripped = without_legacy_display_html(html.as_bytes()).unwrap();
+    assert_eq!(stripped, b"<p>body</p>");
+    let unclosed = format!(
+        "<div class=\"header-protection-legacy-display\">{}",
+        "<div></div>".repeat(many)
+    );
+    assert!(without_legacy_display_html(unclosed.as_bytes()).is_none());
+    let nested = b"<b>x</b><DIV class=\"header-protection-legacy-display\"><div>a</div>\
+        b<div><div>c</div></div ></div\n><div>kept</div>";
+    assert_eq!(
+        without_legacy_display_html(nested).unwrap(),
+        b"<b>x</b><div>kept</div>"
+    );
+}
+
 #[test]
 fn a_panic_inside_the_reader_is_an_unreadable_answer_not_a_crash() {
     let answer = super::super::guarded(|| "unreadable", || panic!("rPGP fell over"));

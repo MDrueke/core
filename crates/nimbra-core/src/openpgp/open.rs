@@ -711,15 +711,16 @@ fn without_legacy_display_html(html: &[u8]) -> Option<Vec<u8>> {
     if lower[start..class_at].contains(&b'>') {
         return None;
     }
+    // Each tag is looked for only once past the last one found: a search from every tag to
+    // the end of the message took minutes for one of many.
     let mut depth = 0usize;
-    let mut at = start;
+    let mut open = Some(start);
+    let mut close = find(&lower, b"</div", start)?;
     loop {
-        let open = find(&lower, b"<div", at);
-        let close = find(&lower, b"</div", at)?;
         match open {
-            Some(open) if open < close => {
+            Some(at) if at < close => {
                 depth += 1;
-                at = open + 4;
+                open = find(&lower, b"<div", at + 4);
             }
             _ => {
                 depth = depth.checked_sub(1)?;
@@ -729,7 +730,10 @@ fn without_legacy_display_html(html: &[u8]) -> Option<Vec<u8>> {
                     out.extend_from_slice(&html[end..]);
                     return Some(out);
                 }
-                at = end;
+                if open.is_some_and(|open| open < end) {
+                    open = find(&lower, b"<div", end);
+                }
+                close = find(&lower, b"</div", end)?;
             }
         }
     }

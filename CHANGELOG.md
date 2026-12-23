@@ -6,6 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - A message that holds hundreds of others one inside the other (13 KB is enough) no longer ends the Mac and iOS apps when they read an IMAP account. The `imap-proto` parser went one call deeper for each level of a `BODYSTRUCTURE`, with no limit, and overflowed the stack of a background thread from about 80 levels (on macOS, and on GCD's threads on iOS). It now refuses one nested more than 32 levels deep, as an ordinary error (`vendor/imap-proto/NIMBRA.md`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- An OpenPGP message with tens of thousands of nested tags in its legacy display (RFC 9788) opens at once: taking that part off searched the message to its end from every tag, 80 seconds of a full core for 700 KB. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.114] - 2026-12-22
 
