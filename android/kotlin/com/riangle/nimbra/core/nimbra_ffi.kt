@@ -811,6 +811,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_func_is_email_address(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_func_jmap_foreign_host(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_func_known_servers(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_func_parse_message(
@@ -1564,6 +1566,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_nimbra_ffi_fn_func_is_email_address(`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_nimbra_ffi_fn_func_jmap_foreign_host(`sessionUrl`: RustBuffer.ByValue,`email`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_func_known_servers(`email`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_func_parse_message(`raw`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1745,6 +1749,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_func_is_email_address() and 0xFFFF) != 2153) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_nimbra_ffi_checksum_func_jmap_foreign_host() and 0xFFFF) != 62486) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_nimbra_ffi_checksum_func_known_servers() and 0xFFFF) != 39027) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1832,10 +1839,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_imap_account() and 0xFFFF) != 59495) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_jmap_account() and 0xFFFF) != 12729) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_jmap_account() and 0xFFFF) != 18779) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_jmap_password_account() and 0xFFFF) != 2251) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_jmap_password_account() and 0xFFFF) != 16298) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_signature() and 0xFFFF) != 16943) {
@@ -1919,7 +1926,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_thread() and 0xFFFF) != 47410) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() and 0xFFFF) != 43303) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() and 0xFFFF) != 15548) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_discover_servers() and 0xFFFF) != 32236) {
@@ -3585,7 +3592,12 @@ public interface EngineInterface {
     
     /**
      * Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
-     * `discover_jmap` found it, or typed in: HTTPS only). Checks first that the token opens
+     * `discover_jmap` found it, or typed in: HTTPS only). The token goes to that server: when
+     * it is of another organisation than the address (`JmapDiscovery::foreign_host`, or
+     * `jmap_foreign_host` for a typed URL), the app shows its name and gets the user's
+     * agreement first. A `.well-known/jmap` URL that redirects to another organisation is
+     * `invalid` with nothing sent, and after signing in only redirects within the same
+     * origin are followed. Checks first that the token opens
      * the session, may read and send mail, and sends as `email`; a refused token is
      * `invalid` with what to do, and nothing is kept. The token is kept in the Keychain,
      * never in the settings. An existing Fastmail account added over IMAP stays as it is.
@@ -3596,9 +3608,11 @@ public interface EngineInterface {
     /**
      * Adds a JMAP account that signs in with its password (Stalwart's, and most servers'
      * other than Fastmail; an app password works too), at `session_url` as
-     * `discover_jmap` found it. `login` is the user name; when `None` the address signs in,
-     * and a password refused that looks like an API token is tried as one (Stalwart's API
-     * keys), so one field takes either. Checks
+     * `discover_jmap` found it. The password goes to that server: as for `add_jmap_account`,
+     * one of another organisation (`JmapDiscovery::foreign_host`, `jmap_foreign_host`) is
+     * shown to the user and agreed to first. `login` is the user name; when `None` the
+     * address signs in, and a password refused that looks like an API token is tried as
+     * one (Stalwart's API keys), so one field takes either. Checks
      * it as `add_jmap_account` does; a refused password is `invalid` with what to do, and
      * nothing is kept. The password is kept in the Keychain, never in the settings.
      * Network (the session and two requests), then Keychain and disk.
@@ -3822,10 +3836,15 @@ public interface EngineInterface {
      * Finds where an address's JMAP session is: Fastmail's for its own domains and for a
      * domain whose mail Fastmail runs (its MX records), else the first place a server
      * answers (asked without any token or password): where the domain's `_jmap._tcp` SRV
-     * record points (where the app's DNS resolver answers SRV), the domain's own
-     * `.well-known/jmap`, then `mail.{domain}`'s. `None` when there is none to be found:
-     * then IMAP is the way in (`discover_servers`). Network (MX and SRV lookups and up to
-     * three HTTPS requests; none for Fastmail's own domains).
+     * record points within the address's own organisation (where the app's DNS resolver
+     * answers SRV), the domain's own `.well-known/jmap`, `mail.{domain}`'s, and last an SRV
+     * target of another organisation. A provider whose servers are known
+     * (`known_servers`: iCloud, Yahoo) is `None` without a lookup. A session of another
+     * organisation has `foreign_host`: show it and get the user's agreement before
+     * `add_jmap_account` or `add_jmap_password_account` sends anything there. `None` when
+     * there is none to be found: then IMAP is the way in (`discover_servers`). Network (MX
+     * and SRV lookups, then an HTTPS request to each place in turn; none for Fastmail's
+     * own domains and the known providers).
      */
     fun `discoverJmap`(`email`: kotlin.String): JmapDiscovery?
     
@@ -4898,7 +4917,12 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     
     /**
      * Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
-     * `discover_jmap` found it, or typed in: HTTPS only). Checks first that the token opens
+     * `discover_jmap` found it, or typed in: HTTPS only). The token goes to that server: when
+     * it is of another organisation than the address (`JmapDiscovery::foreign_host`, or
+     * `jmap_foreign_host` for a typed URL), the app shows its name and gets the user's
+     * agreement first. A `.well-known/jmap` URL that redirects to another organisation is
+     * `invalid` with nothing sent, and after signing in only redirects within the same
+     * origin are followed. Checks first that the token opens
      * the session, may read and send mail, and sends as `email`; a refused token is
      * `invalid` with what to do, and nothing is kept. The token is kept in the Keychain,
      * never in the settings. An existing Fastmail account added over IMAP stays as it is.
@@ -4924,9 +4948,11 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Adds a JMAP account that signs in with its password (Stalwart's, and most servers'
      * other than Fastmail; an app password works too), at `session_url` as
-     * `discover_jmap` found it. `login` is the user name; when `None` the address signs in,
-     * and a password refused that looks like an API token is tried as one (Stalwart's API
-     * keys), so one field takes either. Checks
+     * `discover_jmap` found it. The password goes to that server: as for `add_jmap_account`,
+     * one of another organisation (`JmapDiscovery::foreign_host`, `jmap_foreign_host`) is
+     * shown to the user and agreed to first. `login` is the user name; when `None` the
+     * address signs in, and a password refused that looks like an API token is tried as
+     * one (Stalwart's API keys), so one field takes either. Checks
      * it as `add_jmap_account` does; a refused password is `invalid` with what to do, and
      * nothing is kept. The password is kept in the Keychain, never in the settings.
      * Network (the session and two requests), then Keychain and disk.
@@ -5517,10 +5543,15 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * Finds where an address's JMAP session is: Fastmail's for its own domains and for a
      * domain whose mail Fastmail runs (its MX records), else the first place a server
      * answers (asked without any token or password): where the domain's `_jmap._tcp` SRV
-     * record points (where the app's DNS resolver answers SRV), the domain's own
-     * `.well-known/jmap`, then `mail.{domain}`'s. `None` when there is none to be found:
-     * then IMAP is the way in (`discover_servers`). Network (MX and SRV lookups and up to
-     * three HTTPS requests; none for Fastmail's own domains).
+     * record points within the address's own organisation (where the app's DNS resolver
+     * answers SRV), the domain's own `.well-known/jmap`, `mail.{domain}`'s, and last an SRV
+     * target of another organisation. A provider whose servers are known
+     * (`known_servers`: iCloud, Yahoo) is `None` without a lookup. A session of another
+     * organisation has `foreign_host`: show it and get the user's agreement before
+     * `add_jmap_account` or `add_jmap_password_account` sends anything there. `None` when
+     * there is none to be found: then IMAP is the way in (`discover_servers`). Network (MX
+     * and SRV lookups, then an HTTPS request to each place in turn; none for Fastmail's
+     * own domains and the known providers).
      */
     @Throws(NimbraException::class)override fun `discoverJmap`(`email`: kotlin.String): JmapDiscovery? {
             return FfiConverterOptionalTypeJmapDiscovery.lift(
@@ -10307,7 +10338,8 @@ public object FfiConverterTypeFoundPerson: FfiConverterRustBuffer<FoundPerson> {
  */
 data class JmapDiscovery (
     /**
-     * The session URL to hand to `add_jmap_account`, HTTPS.
+     * The session URL to hand to `add_jmap_account`, HTTPS: where the redirects of the
+     * place that answered ended.
      */
     var `sessionUrl`: kotlin.String
     , 
@@ -10316,6 +10348,15 @@ data class JmapDiscovery (
      * API tokens), with Email and Email submission access.
      */
     var `fastmail`: kotlin.Boolean
+    , 
+    /**
+     * The session's host (with its port, when not 443) when it is of another organisation
+     * than the address (`jmap_foreign_host`): only a DNS answer or a redirect named it,
+     * and either can be someone posing as the provider. The app shows this name and gets
+     * the user's agreement before it sends a password or token there. `None` for Fastmail
+     * and a server of the address's own organisation.
+     */
+    var `foreignHost`: kotlin.String? = null 
     
 ){
     
@@ -10334,17 +10375,20 @@ public object FfiConverterTypeJmapDiscovery: FfiConverterRustBuffer<JmapDiscover
         return JmapDiscovery(
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
     override fun allocationSize(value: JmapDiscovery) = (
             FfiConverterString.allocationSize(value.`sessionUrl`) +
-            FfiConverterBoolean.allocationSize(value.`fastmail`)
+            FfiConverterBoolean.allocationSize(value.`fastmail`) +
+            FfiConverterOptionalString.allocationSize(value.`foreignHost`)
     )
 
     override fun write(value: JmapDiscovery, buf: ByteBuffer) {
             FfiConverterString.write(value.`sessionUrl`, buf)
             FfiConverterBoolean.write(value.`fastmail`, buf)
+            FfiConverterOptionalString.write(value.`foreignHost`, buf)
     }
 }
 
@@ -18001,6 +18045,25 @@ public object FfiConverterSequenceOptionalTypeThreadRow: FfiConverterRustBuffer<
     
         
         FfiConverterString.lower(`text`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * The host of a JMAP `session_url` (with its port, when not 443) when it is of another
+         * organisation than the address `email`, as `JmapDiscovery::foreign_host` says it for one
+         * found: for a session URL typed in or kept. The app shows it and gets the user's
+         * agreement before it sends a password or token there. `None` for Fastmail's session and a
+         * server under the address's domain or of its registered domain. Memory only.
+         */ fun `jmapForeignHost`(`sessionUrl`: kotlin.String, `email`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_func_jmap_foreign_host(
+    
+        
+        FfiConverterString.lower(`sessionUrl`),
+        FfiConverterString.lower(`email`),_status)
 }
     )
     }
