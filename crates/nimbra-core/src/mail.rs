@@ -1972,6 +1972,50 @@ pub fn normal_message_id(raw: &str) -> Option<String> {
     (!inner.is_empty() && !inner.contains(['<', '>']) && is_message_id(&id)).then_some(id)
 }
 
+/// A Message-ID canonicalized for cross-account duplicate matching: `normal_message_id`,
+/// requiring a non-empty `left@right` inside the brackets, preserving the left part's case
+/// and lowercasing the domain on the right.
+pub fn dedup_message_id(raw: &str) -> Option<String> {
+    let normal = normal_message_id(raw)?;
+    let inner = normal.strip_prefix('<')?.strip_suffix('>')?;
+    let (left, right) = inner.rsplit_once('@')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some(format!("<{left}@{}>", right.to_ascii_lowercase()))
+}
+
+/// What makes two accounts' emails the same one: the latest message's Message-ID and who
+/// sent it. The sender writes the Message-ID, so it alone says nothing, and an email whose
+/// sender check failed (`Authenticity::Fail`) has no key: it is never taken for another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmailKey {
+    message_id: String,
+    sender: String,
+}
+
+impl EmailKey {
+    pub(crate) fn new(
+        latest: Option<&str>,
+        sender: &str,
+        authenticity: Authenticity,
+    ) -> Option<Self> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || authenticity == Authenticity::Fail {
+            return None;
+        }
+        Some(Self {
+            message_id: dedup_message_id(latest?)?,
+            sender,
+        })
+    }
+
+    pub fn of_summary(summary: &Summary) -> Option<Self> {
+        let latest = summary.message_ids.last().map(String::as_str);
+        Self::new(latest, &summary.sender_address, summary.authenticity)
+    }
+}
+
 pub(crate) fn is_message_id(value: &str) -> bool {
     value.len() <= 998
         && value.starts_with('<')
@@ -3452,6 +3496,33 @@ mod tests {
         );
         assert_eq!(sanitize_address("a\r\nb\"<x>@y"), "abx@y");
         assert_eq!(sanitize("ana@example.com"), "anaexample.com");
+    }
+
+    #[test]
+    fn dedup_message_id_lowercases_domain_and_keeps_left_case() {
+        assert_eq!(
+            dedup_message_id(" <AbC@EXAMPLE.COM> "),
+            Some("<AbC@example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("AbC@Sub.Example.COM"),
+            Some("<AbC@sub.example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("<a@b@EXAMPLE.COM>"),
+            Some("<a@b@example.com>".into())
+        );
+        assert_eq!(dedup_message_id("<no-at-sign>"), None);
+        assert_eq!(dedup_message_id("<@example.com>"), None);
+        assert_eq!(dedup_message_id("<local@>"), None);
+        assert_eq!(dedup_message_id("<@>"), None);
+        assert_eq!(dedup_message_id(""), None);
+        assert_eq!(dedup_message_id("<>"), None);
+        assert_eq!(dedup_message_id("<has space@example.com>"), None);
+        assert_ne!(
+            dedup_message_id("<AbC@example.com>"),
+            dedup_message_id("<abc@example.com>")
+        );
     }
 
     #[test]

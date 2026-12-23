@@ -8,7 +8,7 @@
 //!
 //! Fetching is blocking: call it from a background thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -283,6 +283,10 @@ pub struct Row {
     /// link to the row before its messages are read (`Row::message_id`). `None` when the
     /// provider gave none, or for a row kept before they were asked for.
     pub latest_message_id: Option<String>,
+    /// Every normalized Message-ID known for this row (`Summary::message_ids` and loaded
+    /// headers), preserving order and case. Empty for rows kept before it was stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<String>,
     pub sender: String,
     /// The address of whoever `sender` names (`Summary::sender_address`). Empty for rows
     /// kept before it was (until the thread changes) and for sample data.
@@ -363,10 +367,33 @@ impl Row {
             .or(self.latest_message_id.as_deref())
     }
 
+    /// Every normalized Message-ID known for this row, preserving order and case. Falls
+    /// back to `message_id()` when `message_ids` is empty (such as rows kept earlier).
+    pub fn all_message_ids(&self) -> Vec<String> {
+        let ids = normalize_message_ids(self.message_ids.iter().map(String::as_str));
+        if !ids.is_empty() {
+            ids
+        } else {
+            self.message_id()
+                .and_then(mail::normal_message_id)
+                .into_iter()
+                .collect()
+        }
+    }
+
+    /// What makes it the same email as another account's row (`mail::EmailKey`): a reply that
+    /// only one account has makes it another email.
+    pub fn email_key(&self) -> Option<mail::EmailKey> {
+        let latest = self.latest_message_id.as_deref().or(self.message_id());
+        mail::EmailKey::new(latest, &self.sender_address, self.authenticity)
+    }
+
     pub fn from_summary(summary: Summary) -> Self {
+        let message_ids = normalize_message_ids(summary.message_ids.iter().map(String::as_str));
         Row {
             message: mail::message_row(&summary.id).map(|(_, message)| message.to_string()),
             latest_message_id: summary.message_ids.last().cloned(),
+            message_ids,
             id: Some(summary.id),
             participants: summary.sender.clone(),
             cast: mail::Cast::of(&summary.people),
@@ -454,6 +481,13 @@ impl Row {
     /// Fills in the thread once its messages (oldest first) have been fetched: those set
     /// aside where it is listed (`listed_in`) go to `aside`.
     pub fn fill(&mut self, messages: Vec<mail::Message>) {
+        self.message_ids = normalize_message_ids(
+            self.message_ids
+                .iter()
+                .map(String::as_str)
+                .chain(self.latest_message_id.as_deref())
+                .chain(messages.iter().map(|m| m.message_id.as_str())),
+        );
         let messages = messages.into_iter().map(Earlier::from_message).collect();
         self.arrange(messages);
         self.loaded = true;
@@ -666,6 +700,14 @@ pub fn merge<T: Listed>(cached: &[T], fresh: Vec<T>) -> Vec<T> {
                 mail.header = old.header.clone();
                 mail.reply_all = old.reply_all.clone();
                 mail.html = old.html.clone();
+                if !old.message_ids.is_empty() {
+                    mail.message_ids = normalize_message_ids(
+                        mail.message_ids
+                            .iter()
+                            .chain(old.message_ids.iter())
+                            .map(String::as_str),
+                    );
+                }
                 mail.loaded = true;
                 mail.protect_subject();
             }
@@ -693,6 +735,227 @@ pub fn kept<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<Row> {
 /// Newest first, as every mailbox is listed.
 pub fn sort_newest_first<T: Listed>(list: &mut [T]) {
     list.sort_by_key(|row| std::cmp::Reverse(row.as_ref().timestamp_ms));
+}
+
+// ------------------------------------------------------------------ deduplication
+
+fn normalize_message_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in ids.into_iter().filter_map(mail::normal_message_id) {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// One row in a deduplicated cross-account listing (`deduplicate`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grouped<T> {
+    pub primary: T,
+    pub duplicates: Vec<T>,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: Option<bool>,
+    pub has_invite: Option<bool>,
+    pub timestamp_ms: i64,
+}
+
+fn merge_flag(flags: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut any = false;
+    let mut all_false = true;
+    for flag in flags {
+        any = true;
+        match flag {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all_false = false,
+        }
+    }
+    (any && all_false).then_some(false)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PrimaryKey {
+    /// A copy its account vouches for is shown before one it knows nothing of.
+    unverified: bool,
+    neg_message_count: std::cmp::Reverse<usize>,
+    neg_id_count: std::cmp::Reverse<usize>,
+    blank_snippet: bool,
+    account_rank: usize,
+    timestamp_ms: i64,
+    account: String,
+    id: String,
+}
+
+impl PrimaryKey {
+    fn of(row: &Row, id_count: usize, account_rank: usize) -> Self {
+        Self {
+            unverified: row.authenticity != mail::Authenticity::Pass,
+            neg_message_count: std::cmp::Reverse(row.message_count),
+            neg_id_count: std::cmp::Reverse(id_count),
+            blank_snippet: row.snippet.trim().is_empty(),
+            account_rank,
+            timestamp_ms: row.timestamp_ms,
+            account: row.account.clone().unwrap_or_default(),
+            id: row.id.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// Groups the rows of different accounts that are the same email (`mail::EmailKey`). Rows without
+/// a key never collapse, nor do two threads of one account, nor conversations that diverged
+/// (each has a message the other lacks). An email is unread while any copy is.
+///
+/// The result is sorted newest first by each group's merged `timestamp_ms`.
+pub fn deduplicate<T: Listed>(
+    rows: Vec<T>,
+    account_rank: impl Fn(Option<&str>) -> usize,
+) -> Vec<Grouped<T>> {
+    struct Entry<T> {
+        row: T,
+        email: mail::EmailKey,
+        ids: HashSet<String>,
+        key: PrimaryKey,
+    }
+
+    struct Bucket<T> {
+        members: Vec<Entry<T>>,
+        accounts: HashSet<Option<String>>,
+    }
+
+    let mut singletons: Vec<T> = Vec::new();
+    let mut keyed: Vec<Entry<T>> = Vec::new();
+
+    for row in rows {
+        let Some(email) = row.as_ref().email_key() else {
+            singletons.push(row);
+            continue;
+        };
+        let listed = row.as_ref();
+        let ids: HashSet<String> = listed
+            .all_message_ids()
+            .iter()
+            .filter_map(|id| mail::dedup_message_id(id))
+            .collect();
+        let key = PrimaryKey::of(listed, ids.len(), account_rank(listed.account.as_deref()));
+        keyed.push(Entry {
+            row,
+            email,
+            ids,
+            key,
+        });
+    }
+
+    // Those with the most messages first: every later one is held against the fullest.
+    keyed.sort_by(|a, b| {
+        b.ids
+            .len()
+            .cmp(&a.ids.len())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    let mut buckets: Vec<Bucket<T>> = Vec::new();
+    let mut index: HashMap<mail::EmailKey, Vec<usize>> = HashMap::new();
+
+    for entry in keyed {
+        let account = entry.row.as_ref().account.clone();
+        let same = index.entry(entry.email.clone()).or_default();
+        let target = same.iter().copied().find(|&at| {
+            let bucket: &Bucket<T> = &buckets[at];
+            !bucket.accounts.contains(&account) && entry.ids.is_subset(&bucket.members[0].ids)
+        });
+        if let Some(at) = target {
+            buckets[at].accounts.insert(account);
+            buckets[at].members.push(entry);
+        } else {
+            same.push(buckets.len());
+            buckets.push(Bucket {
+                accounts: HashSet::from([account]),
+                members: vec![entry],
+            });
+        }
+    }
+
+    let mut out: Vec<Grouped<T>> = Vec::with_capacity(buckets.len() + singletons.len());
+
+    for mut bucket in buckets {
+        bucket.members.sort_by(|a, b| a.key.cmp(&b.key));
+        let unread = bucket.members.iter().any(|m| m.row.as_ref().unread);
+        let starred = bucket.members.iter().any(|m| m.row.as_ref().starred);
+        let has_attachments = merge_flag(
+            bucket
+                .members
+                .iter()
+                .map(|m| m.row.as_ref().has_attachments),
+        );
+        let has_invite = merge_flag(bucket.members.iter().map(|m| m.row.as_ref().has_invite));
+        let timestamp_ms = bucket
+            .members
+            .iter()
+            .map(|m| m.row.as_ref().timestamp_ms)
+            .max()
+            .unwrap_or(0);
+        let mut iter = bucket.members.into_iter().map(|m| m.row);
+        let primary = iter.next().expect("bucket has at least one member");
+        let duplicates = iter.collect();
+        out.push(Grouped {
+            primary,
+            duplicates,
+            unread,
+            starred,
+            has_attachments,
+            has_invite,
+            timestamp_ms,
+        });
+    }
+
+    for row in singletons {
+        let r = row.as_ref();
+        out.push(Grouped {
+            unread: r.unread,
+            starred: r.starred,
+            has_attachments: r.has_attachments,
+            has_invite: r.has_invite,
+            timestamp_ms: r.timestamp_ms,
+            primary: row,
+            duplicates: Vec::new(),
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.timestamp_ms.cmp(&a.timestamp_ms).then_with(|| {
+            let ap = a.primary.as_ref();
+            let bp = b.primary.as_ref();
+            ap.account
+                .as_deref()
+                .unwrap_or("")
+                .cmp(bp.account.as_deref().unwrap_or(""))
+                .then_with(|| {
+                    ap.id
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(bp.id.as_deref().unwrap_or(""))
+                })
+        })
+    });
+    out
+}
+
+/// How many extra unread copies are collapsed across `groups`, for adjusting summed raw
+/// per-account unread counts.
+pub fn duplicate_unread_overlap<T: Listed>(groups: &[Grouped<T>]) -> u32 {
+    groups
+        .iter()
+        .map(|group| {
+            let raw_unread = std::iter::once(&group.primary)
+                .chain(group.duplicates.iter())
+                .filter(|row| row.as_ref().unread)
+                .count() as u32;
+            raw_unread.saturating_sub(u32::from(group.unread))
+        })
+        .fold(0u32, u32::saturating_add)
 }
 
 // ------------------------------------------------------------------ records
@@ -2792,5 +3055,287 @@ mod tests {
             changes: 3,
         };
         assert!(!ahead.stands(3));
+    }
+
+    fn dedup_row(account: Option<&str>, id: &str, ids: &[&str], timestamp_ms: i64) -> Row {
+        Row {
+            sender_address: "ana@example.com".into(),
+            id: Some(id.to_string()),
+            account: account.map(str::to_string),
+            message_ids: ids.iter().map(|s| s.to_string()).collect(),
+            latest_message_id: ids.last().map(|s| s.to_string()),
+            message_count: ids.len().max(1),
+            snippet: "Hello".into(),
+            timestamp_ms,
+            ..Row::default()
+        }
+    }
+
+    #[derive(Clone)]
+    struct WrappedRow {
+        row: Row,
+        tag: &'static str,
+    }
+
+    impl AsRef<Row> for WrappedRow {
+        fn as_ref(&self) -> &Row {
+            &self.row
+        }
+    }
+
+    impl AsMut<Row> for WrappedRow {
+        fn as_mut(&mut self) -> &mut Row {
+            &mut self.row
+        }
+    }
+
+    impl From<Row> for WrappedRow {
+        fn from(row: Row) -> Self {
+            Self { row, tag: "" }
+        }
+    }
+
+    #[test]
+    fn row_tracks_message_ids_from_summary_fill_merge_and_legacy_fallback() {
+        let mut summary = summary("t1", &["INBOX"], 100);
+        summary.message_ids = vec![
+            " first@example.com ".into(),
+            "<first@example.com>".into(),
+            "<Second@EXAMPLE.COM>".into(),
+        ];
+        let mut row = Row::from_summary(summary);
+        assert_eq!(
+            row.message_ids,
+            vec!["<first@example.com>", "<Second@EXAMPLE.COM>"]
+        );
+        assert_eq!(row.all_message_ids(), row.message_ids);
+
+        // Legacy row without message_ids falls back to message_id().
+        let legacy = Row {
+            latest_message_id: Some("legacy@example.com".into()),
+            ..Row::default()
+        };
+        assert_eq!(legacy.all_message_ids(), vec!["<legacy@example.com>"]);
+
+        // Row::fill merges loaded message headers into message_ids.
+        let mut msg = binned("Ana", 100, None);
+        msg.message_id = "<third@example.com>".into();
+        row.fill(vec![msg]);
+        assert_eq!(
+            row.message_ids,
+            vec![
+                "<first@example.com>",
+                "<Second@EXAMPLE.COM>",
+                "<third@example.com>",
+            ]
+        );
+
+        // merge preserves loaded message_ids when refreshing from a summary with fewer IDs.
+        let fresh = Row {
+            id: row.id.clone(),
+            account: row.account.clone(),
+            snippet: row.snippet.clone(),
+            thread: row.thread.clone(),
+            timestamp_ms: row.timestamp_ms,
+            message_ids: vec!["<third@example.com>".into()],
+            ..Row::default()
+        };
+        let merged = merge(&[row], vec![fresh]);
+        assert!(merged[0].loaded);
+        assert_eq!(
+            merged[0].message_ids,
+            vec![
+                "<third@example.com>",
+                "<first@example.com>",
+                "<Second@EXAMPLE.COM>",
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicate_skips_missing_invalid_and_same_account_rows() {
+        let rows = vec![
+            dedup_row(Some("a"), "no-id", &[], 500),
+            dedup_row(Some("b"), "invalid-id", &["no-at-sign"], 400),
+            dedup_row(Some("a"), "same-1", &["<m1@example.com>"], 300),
+            dedup_row(Some("a"), "same-2", &["<m1@example.com>"], 200),
+            dedup_row(None, "none-1", &["<m2@example.com>"], 150),
+            dedup_row(None, "none-2", &["<m2@example.com>"], 100),
+        ];
+        let groups = deduplicate(rows, |_| 0);
+        assert_eq!(groups.len(), 6);
+        assert!(groups.iter().all(|g| g.duplicates.is_empty()));
+    }
+
+    #[test]
+    fn deduplicate_domain_case_and_local_case() {
+        let rows = vec![
+            dedup_row(Some("a"), "r1", &["<AbC@EXAMPLE.COM>"], 100),
+            dedup_row(Some("b"), "r2", &["<AbC@example.com>"], 200),
+            dedup_row(Some("c"), "r3", &["<abc@example.com>"], 300),
+        ];
+        let groups = deduplicate(rows, |a| match a {
+            Some("a") => 0,
+            Some("b") => 1,
+            _ => 2,
+        });
+        assert_eq!(groups.len(), 2);
+        // Newest group first: r3 has different local-part case so stays separate.
+        assert_eq!(groups[0].primary.id.as_deref(), Some("r3"));
+        assert!(groups[0].duplicates.is_empty());
+        // r1 and r2 match on domain-lowercased ID; merged timestamp is max (200), primary is a.
+        assert_eq!(groups[1].primary.id.as_deref(), Some("r1"));
+        assert_eq!(groups[1].duplicates.len(), 1);
+        assert_eq!(groups[1].duplicates[0].id.as_deref(), Some("r2"));
+        assert_eq!(groups[1].timestamp_ms, 200);
+    }
+
+    #[test]
+    fn only_the_same_latest_message_of_the_same_history_is_combined() {
+        let groups = |rows: Vec<Row>| {
+            let mut found: Vec<Vec<String>> = deduplicate(rows, |_| 0)
+                .into_iter()
+                .map(|g| {
+                    let mut ids: Vec<String> = std::iter::once(&g.primary)
+                        .chain(&g.duplicates)
+                        .filter_map(|m| m.id.clone())
+                        .collect();
+                    ids.sort();
+                    ids
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        // One account knows more of the same conversation: still the same email.
+        let part = dedup_row(Some("a"), "part", &["<m2@x>"], 200);
+        let whole = dedup_row(Some("b"), "whole", &["<m1@x>", "<m2@x>"], 200);
+        assert_eq!(groups(vec![part, whole.clone()]), [["part", "whole"]]);
+        // A reply only one of them has, and histories that diverged: apart.
+        let older = dedup_row(Some("a"), "older", &["<m1@x>"], 100);
+        assert_eq!(groups(vec![older, whole.clone()]), [["older"], ["whole"]]);
+        let other = dedup_row(Some("a"), "other", &["<m3@x>", "<m2@x>"], 200);
+        assert_eq!(groups(vec![other, whole.clone()]), [["other"], ["whole"]]);
+        // One account's two threads never are one.
+        let twice = dedup_row(Some("b"), "twice", &["<m2@x>"], 90);
+        assert_eq!(groups(vec![whole, twice]), [["twice"], ["whole"]]);
+    }
+
+    /// The sender writes the Message-ID: someone else's email with a real one's is not it.
+    #[test]
+    fn a_copied_message_id_is_not_the_same_email() {
+        let real = dedup_row(Some("a"), "real", &["<m@x>"], 100);
+        let mut other = dedup_row(Some("b"), "other", &["<m@x>"], 200);
+        assert_eq!(real.email_key(), other.email_key());
+        other.sender_address = "mallory@example.net".into();
+        assert_ne!(real.email_key(), other.email_key());
+        // Nor one that names the sender but fails their domain's check.
+        other.sender_address = "Ana@Example.com".into();
+        assert_eq!(real.email_key(), other.email_key());
+        other.authenticity = mail::Authenticity::Fail;
+        assert_ne!(real.email_key(), other.email_key());
+        assert_eq!(
+            deduplicate(vec![real.clone(), other.clone()], |_| 0).len(),
+            2
+        );
+        // Where one copy is vouched for, that is the one shown.
+        other.authenticity = mail::Authenticity::Pass;
+        let groups = deduplicate(vec![real, other], |_| 0);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].primary.id.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn deduplicate_primary_selection_is_deterministic_and_ignores_loaded() {
+        let rank = |a: Option<&str>| match a {
+            Some("default") => 0,
+            Some("second") => 1,
+            _ => 2,
+        };
+
+        // 1. Larger message_count wins even if rank is worse and loaded is false.
+        let mut r_small = dedup_row(Some("default"), "small", &["<m@x>"], 100);
+        r_small.loaded = true;
+        let mut r_big = dedup_row(Some("second"), "big", &["<m@x>"], 200);
+        r_big.message_count = 3;
+        let g = deduplicate(vec![r_small, r_big], rank);
+        assert_eq!(g[0].primary.id.as_deref(), Some("big"));
+
+        // 2. Non-empty trimmed snippet beats blank snippet (e.g. IMAP vs Gmail).
+        let mut r_blank = dedup_row(Some("default"), "blank", &["<m@x>"], 100);
+        r_blank.snippet = "   ".into();
+        r_blank.loaded = true;
+        let r_filled = dedup_row(Some("second"), "filled", &["<m@x>"], 200);
+        let g = deduplicate(vec![r_blank, r_filled], rank);
+        assert_eq!(g[0].primary.id.as_deref(), Some("filled"));
+
+        // 3. Lowest account_rank wins.
+        let r_second = dedup_row(Some("second"), "s", &["<m@x>"], 100);
+        let r_default = dedup_row(Some("default"), "d", &["<m@x>"], 200);
+        let g = deduplicate(vec![r_second, r_default], rank);
+        assert_eq!(g[0].primary.id.as_deref(), Some("d"));
+
+        // 4. Earliest timestamp_ms wins when account_rank ties.
+        let r_later = dedup_row(Some("second"), "later", &["<m@x>"], 200);
+        let r_earlier = dedup_row(Some("third"), "earlier", &["<m@x>"], 100);
+        let g = deduplicate(vec![r_later, r_earlier], |_| 0);
+        assert_eq!(g[0].primary.id.as_deref(), Some("earlier"));
+
+        // 5. Lexicographical account then id when everything else ties.
+        let r_z = dedup_row(Some("z"), "1", &["<m@x>"], 100);
+        let r_a = dedup_row(Some("a"), "2", &["<m@x>"], 100);
+        let g = deduplicate(vec![r_z, r_a], |_| 0);
+        assert_eq!(g[0].primary.id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn deduplicate_merges_flags_and_computes_unread_overlap() {
+        let mut a = dedup_row(Some("a"), "a1", &["<m@x>"], 100);
+        a.unread = true;
+        a.starred = false;
+        a.has_attachments = Some(false);
+        a.has_invite = None;
+
+        let mut b = dedup_row(Some("b"), "b1", &["<m@x>"], 200);
+        b.unread = false;
+        b.starred = true;
+        b.has_attachments = None;
+        b.has_invite = Some(true);
+
+        let any_unread = deduplicate(vec![a.clone(), b.clone()], |_| 0);
+        assert!(any_unread[0].unread);
+        assert!(any_unread[0].starred);
+        assert_eq!(any_unread[0].has_attachments, None);
+        assert_eq!(any_unread[0].has_invite, Some(true));
+        assert_eq!(any_unread[0].timestamp_ms, 200);
+        // Raw primary row stays untouched.
+        assert!(!any_unread[0].primary.starred);
+        assert_eq!(any_unread[0].primary.timestamp_ms, 100);
+        assert_eq!(duplicate_unread_overlap(&any_unread), 0);
+
+        // Both unread: one of them is extra.
+        let mut b_unread = dedup_row(Some("b"), "b2", &["<m@x>"], 200);
+        b_unread.unread = true;
+        b_unread.has_attachments = Some(false);
+        let both_unread = deduplicate(vec![a, b_unread], |_| 0);
+        assert!(both_unread[0].unread);
+        assert_eq!(both_unread[0].has_attachments, Some(false));
+        assert_eq!(duplicate_unread_overlap(&both_unread), 1);
+
+        // Custom Listed wrapper works cleanly.
+        let wrapped = vec![
+            WrappedRow {
+                row: dedup_row(Some("a"), "wa", &["<w@x>"], 10),
+                tag: "first",
+            },
+            WrappedRow {
+                row: dedup_row(Some("b"), "wb", &["<w@x>"], 20),
+                tag: "second",
+            },
+        ];
+        let grouped = deduplicate(wrapped, |_| 0);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].primary.tag, "first");
+        assert_eq!(grouped[0].duplicates[0].tag, "second");
     }
 }

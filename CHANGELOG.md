@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `listing::Row` has a new public field, `message_ids`, so code that builds or destructures one field by field must name it. See Added.
+
+### Added
+- **The same email in several accounts can be shown once and told about once.** `listing::deduplicate` groups the rows of different accounts that are the same email (`listing::Grouped`), and `listing::duplicate_unread_overlap` counts their extra unread copies. `mail::EmailKey` (`listing::Row::email_key`) says what makes them the same: the latest message's Message-ID (`mail::dedup_message_id`) and its sender, never an email that failed its sender check. `notifying::Deduplicator` and `notifying::fresh_summaries` leave out of an account's alerts what another account already told. `listing::Row::message_ids` keeps every Message-ID known for a row. Thanks, [Tsopic](https://github.com/Tsopic).
+
 ## [0.1.119] - 2026-12-23
 
 ### Breaking
