@@ -63,7 +63,7 @@ mod fake;
 mod tests;
 
 pub use discover::{
-    Discovered, check_login, check_password_login, check_password_or_token, discover,
+    Discovered, check_login, check_password_login, check_password_or_token, discover, foreign_host,
     is_fastmail_address,
 };
 
@@ -486,7 +486,11 @@ pub(crate) fn fetch_session(url: &str, authorization: &str, account: &str) -> Re
         .set("Authorization", authorization)
         .set("Accept", "application/json")
         .call();
-    let response = answer.map_err(|error| failed(error, account))?;
+    read_session(answer.map_err(|error| failed(error, account))?)
+}
+
+/// The session a server answered with. Memory only.
+fn read_session(response: crate::http::Response) -> Result<Session> {
     let body = read_capped(response, MAX_SESSION_BYTES)?;
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| anyhow!("That is not a JMAP server."))?;

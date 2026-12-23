@@ -12,8 +12,13 @@
 //!   and labels may only hold printable ASCII other than `.`. A bad reply is an error, never
 //!   a panic. Host names still go through `servers::is_host` before they are used.
 //! - Plain DNS is neither encrypted nor signed here, so an attacker on the network can
-//!   forge an answer. The answer only chooses which provider to suggest; the connection
-//!   that follows is still checked with TLS against the host name.
+//!   forge an answer. An MX answer only chooses which provider to suggest; the connection
+//!   that follows is still checked with TLS against the host name. An SRV answer
+//!   (`_jmap._tcp`) names a server, and the attacker's own has a valid certificate for its
+//!   own name, so TLS does not help there: `jmap::discover` asks the domain's own places
+//!   before an SRV target of another organisation, and marks such a target
+//!   (`Discovered::foreign`) for the app to show and the user to agree to before a password
+//!   or token goes there.
 //! - Where the app cannot read the system's resolvers (iOS has no `/etc/resolv.conf` in its
 //!   sandbox), it answers MX queries itself through the system (`set_resolver`): the same
 //!   question goes to the same resolvers, never to a third party. Its answers are checked

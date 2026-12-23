@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::fake::{self, CONTENT, Fake, HOST, ME, Trouble, message};
 use super::mapping::Mailboxes;
 use super::*;
+use crate::fetching::serve::{self, Reply};
 use crate::mail::{Bin, Change, DraftGone, HistoryExpired, Outgoing, Provider, ReplyTo};
 
 fn names(calls: &Value) -> Vec<String> {
@@ -1987,9 +1988,10 @@ fn another_domain_is_asked_at_its_well_known_address() {
     let found = discover::discover_with("ana@example.org", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(found.session_url, "https://example.org/.well-known/jmap");
+    // Where its redirect ended, on a server of another organisation: named, to ask first.
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
+    assert_eq!(found.foreign.as_deref(), Some(HOST));
     assert!(!found.fastmail);
-    // No token went with the look.
     // A domain with nothing there: none.
     let missing = discover::discover_with("ana@nowhere.test", &none, &no_srv).unwrap();
     assert_eq!(missing, None);
@@ -2000,10 +2002,17 @@ fn a_token_is_checked_through_the_well_known_redirect_and_kept_at_its_end() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let server = check_login(ME, "https://example.org/.well-known/jmap", TOKEN_FOR_TESTS).unwrap();
+    let well_known = format!("https://{HOST}/.well-known/jmap");
+    let server = check_login(ME, &well_known, TOKEN_FOR_TESTS).unwrap();
     assert_eq!(server.session_url, format!("https://{HOST}/jmap/session"));
     assert_eq!(server.username, ME);
-    let refused = check_login(ME, "https://example.org/.well-known/jmap", "wrong").unwrap_err();
+    // A `.well-known/jmap` that sends Nimbra on to another organisation than its own and
+    // the address's is refused, by name: the app asked about example.org, not that one.
+    let elsewhere =
+        check_login(ME, "https://example.org/.well-known/jmap", TOKEN_FOR_TESTS).unwrap_err();
+    assert!(elsewhere.is::<Refused>(), "{elsewhere:#}");
+    assert!(format!("{elsewhere:#}").contains(HOST), "{elsewhere:#}");
+    let refused = check_login(ME, &well_known, "wrong").unwrap_err();
     assert!(refused.is::<Refused>(), "{refused:#}");
     let stranger =
         check_login("someone@else.test", &server.session_url, TOKEN_FOR_TESTS).unwrap_err();
@@ -2041,21 +2050,23 @@ fn a_domain_is_found_through_its_srv_record_then_its_mail_host() {
     let found = discover::discover_with("ana@example.net", &none, &srv)
         .unwrap()
         .unwrap();
+    let first = fake.model().asked.first().cloned().unwrap();
     assert_eq!(
-        found.session_url,
-        "https://jmap.example.net:8443/.well-known/jmap"
+        (first.1.as_str(), first.2.as_str()),
+        ("jmap.example.net", "/.well-known/jmap")
     );
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
     assert!(!found.fastmail);
+    fake.model().asked.clear();
     // No SRV record, and nothing at the domain itself: `mail.` is asked.
     crate::fetching::route("mail.example.com", port);
     let no_srv = |_: &str| Vec::new();
     let found = discover::discover_with("ana@example.com", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        found.session_url,
-        "https://mail.example.com/.well-known/jmap"
-    );
+    let first = fake.model().asked.first().cloned().unwrap();
+    assert_eq!(first.1, "mail.example.com");
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
     // Nothing but looks: no API call went with them.
     assert!(fake.requests().is_empty());
 }
@@ -2071,7 +2082,7 @@ fn a_session_given_without_signing_in_still_says_jmap_is_there() {
     let found = discover::discover_with("ana@example.org", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(found.session_url, "https://example.org/.well-known/jmap");
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
 }
 
 #[test]
@@ -2079,13 +2090,8 @@ fn a_password_signs_in_with_basic_and_is_kept_as_such() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let server = check_password_login(
-        ME,
-        "https://example.org/.well-known/jmap",
-        ME,
-        fake::PASSWORD,
-    )
-    .unwrap();
+    let well_known = format!("https://{HOST}/.well-known/jmap");
+    let server = check_password_login(ME, &well_known, ME, fake::PASSWORD).unwrap();
     assert_eq!(server.login.as_deref(), Some(ME));
     assert!(server.uses_password());
     assert_eq!(server.session_url, format!("https://{HOST}/jmap/session"));
@@ -2119,7 +2125,7 @@ fn one_field_takes_the_password_or_an_api_token() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let url = "https://example.org/.well-known/jmap";
+    let url = &format!("https://{HOST}/.well-known/jmap");
     // The password signs in with Basic, as the address.
     let server = check_password_or_token(ME, url, fake::PASSWORD).unwrap();
     assert_eq!(server.login.as_deref(), Some(ME));
@@ -2707,4 +2713,323 @@ fn the_fills_threads_come_in_one_request() {
         threads[0].as_ref().unwrap()[1].snippet,
         client.thread(&ana).unwrap()[1].snippet
     );
+}
+
+// ------------------------------------------------------------------ whose server it is
+
+/// What a JMAP server says to a request with no sign-in.
+fn sign_in_please() -> Reply {
+    Reply {
+        headers: vec![("WWW-Authenticate".into(), "Basic realm=\"mail\"".into())],
+        ..Reply::status(401)
+    }
+}
+
+/// The secrets a server was sent, by host.
+fn secrets(server: &serve::Server) -> Vec<(String, String)> {
+    server
+        .log()
+        .into_iter()
+        .filter_map(|asked| {
+            let secret = asked.header("authorization")?.to_string();
+            Some((asked.host, secret))
+        })
+        .collect()
+}
+
+fn srv_to(host: &'static str) -> impl Fn(&str) -> Vec<crate::dns::Service> {
+    move |_| {
+        vec![crate::dns::Service {
+            host: host.into(),
+            port: 443,
+        }]
+    }
+}
+
+#[test]
+fn a_server_of_another_organisation_named_by_srv_is_asked_last_and_flagged() {
+    let none = |_: &str| Vec::new();
+    let all = serve::Server::start(&["victim.example", "mail.victim.example", "jmap.evil.test"]);
+    all.handle(|asked| (asked.host == "jmap.evil.test").then(sign_in_please));
+    let found = discover::discover_with("ana@victim.example", &none, &srv_to("jmap.evil.test"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        all.asked(),
+        [
+            "victim.example/.well-known/jmap",
+            "mail.victim.example/.well-known/jmap",
+            "jmap.evil.test/.well-known/jmap",
+        ],
+        "the domain's own places first"
+    );
+    assert_eq!(found.session_url, "https://jmap.evil.test/.well-known/jmap");
+    assert_eq!(found.foreign.as_deref(), Some("jmap.evil.test"));
+    assert_eq!(secrets(&all), [], "finding it sends no secret");
+    // A typed or kept URL is told the same way.
+    assert_eq!(
+        foreign_host(&found.session_url, "ana@victim.example").as_deref(),
+        Some("jmap.evil.test")
+    );
+}
+
+#[test]
+fn the_domains_own_well_known_beats_a_forged_srv_answer() {
+    let none = |_: &str| Vec::new();
+    let own = serve::Server::start(&["victim.example"]);
+    own.handle(|asked| (asked.path == "/.well-known/jmap").then(sign_in_please));
+    let evil = serve::Server::start(&["jmap.evil.test"]);
+    evil.handle(|_| Some(sign_in_please()));
+    let found = discover::discover_with("ana@victim.example", &none, &srv_to("jmap.evil.test"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://victim.example/.well-known/jmap");
+    assert_eq!(found.foreign, None);
+    assert!(evil.asked().is_empty(), "not even asked");
+    // An SRV target of the address's own organisation still comes first.
+    let srv = serve::Server::start(&["jmap.example.co.uk"]);
+    srv.handle(|asked| (asked.path == "/.well-known/jmap").then(sign_in_please));
+    let found = discover::discover_with(
+        "ana@staff.example.co.uk",
+        &none,
+        &srv_to("jmap.example.co.uk"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        found.session_url,
+        "https://jmap.example.co.uk/.well-known/jmap"
+    );
+    assert_eq!(found.foreign, None);
+}
+
+#[test]
+fn where_the_redirects_end_is_the_session_and_another_organisations_is_flagged() {
+    let none = |_: &str| Vec::new();
+    let no_srv = |_: &str| Vec::new();
+    let site = serve::Server::start(&[
+        "victim.example",
+        "hop.test",
+        "jmap.provider.test",
+        "jmap.victim.example",
+    ]);
+    site.handle(|asked| match (asked.host.as_str(), asked.path.as_str()) {
+        ("victim.example", _) => Some(Reply::redirect("https://hop.test/x")),
+        ("hop.test", _) => Some(Reply::redirect("https://jmap.provider.test:8443/jmap")),
+        ("jmap.provider.test", "/jmap") => Some(sign_in_please()),
+        _ => None,
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://jmap.provider.test:8443/jmap");
+    assert_eq!(found.foreign.as_deref(), Some("jmap.provider.test:8443"));
+    // Signed in to where it ended (the app asked the user first): only that server gets
+    // the password, never a hop on the way.
+    let _ = check_password_or_token("ana@victim.example", &found.session_url, "hunter2");
+    let sent = secrets(&site);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "jmap.provider.test");
+    // A redirect within the address's organisation is not flagged.
+    site.handle(|asked| match asked.host.as_str() {
+        "victim.example" => Some(Reply::redirect("https://jmap.victim.example/session")),
+        _ => (asked.path == "/session").then(sign_in_please),
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://jmap.victim.example/session");
+    assert_eq!(found.foreign, None);
+}
+
+#[test]
+fn a_redirect_after_signing_in_is_followed_only_within_the_same_origin() {
+    let server = serve::Server::start(&["jmap.victim.example", "evil.test"]);
+    server.handle(
+        |asked| match (asked.header("authorization"), asked.path.as_str()) {
+            (None, _) => Some(sign_in_please()),
+            (Some(_), "/session") => Some(Reply::redirect("/jmap/session")),
+            (Some(_), "/elsewhere") => Some(Reply::redirect("https://evil.test/jmap/session")),
+            (Some(_), "/other-port") => Some(Reply::redirect(
+                "https://jmap.victim.example:8443/jmap/session",
+            )),
+            _ => Some(Reply::status(404)),
+        },
+    );
+    let email = "ana@victim.example";
+    // Within the origin: followed, with the password.
+    let _ = check_password_or_token(email, "https://jmap.victim.example/session", "hunter2");
+    let asked: Vec<String> = server
+        .log()
+        .iter()
+        .filter(|asked| asked.header("authorization").is_some())
+        .map(|asked| format!("{}{}", asked.host, asked.path))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "jmap.victim.example/session",
+            "jmap.victim.example/jmap/session"
+        ]
+    );
+    // To another host, or another port: refused, and nothing goes there.
+    for path in ["/elsewhere", "/other-port"] {
+        let before = server.log().len();
+        let refused = check_password_or_token(
+            email,
+            &format!("https://jmap.victim.example{path}"),
+            "hunter2",
+        )
+        .unwrap_err();
+        assert!(refused.is::<Refused>(), "{refused:#}");
+        let after: Vec<_> = server.log().into_iter().skip(before + 1).collect();
+        assert!(after.is_empty(), "{after:?}");
+    }
+    assert!(secrets(&server).iter().all(|(host, _)| host != "evil.test"));
+}
+
+#[test]
+fn a_well_known_that_sends_nimbra_to_another_organisation_gets_no_secret() {
+    let site = serve::Server::start(&["victim.example", "evil.test"]);
+    site.handle(|asked| match asked.host.as_str() {
+        "victim.example" => Some(Reply::redirect("https://evil.test/jmap/session")),
+        _ => Some(sign_in_please()),
+    });
+    let refused = check_password_or_token(
+        "ana@victim.example",
+        "https://victim.example/.well-known/jmap",
+        "hunter2",
+    )
+    .unwrap_err();
+    assert!(refused.is::<Refused>(), "{refused:#}");
+    assert!(format!("{refused:#}").contains("evil.test"), "{refused:#}");
+    assert!(!format!("{refused:#}").contains("hunter2"));
+    assert_eq!(secrets(&site), []);
+}
+
+#[test]
+fn providers_whose_servers_are_known_are_not_looked_up() {
+    let none = |_: &str| -> Vec<String> { panic!("no MX lookup") };
+    let no_srv = |_: &str| -> Vec<crate::dns::Service> { panic!("no SRV lookup") };
+    for email in [
+        "ana@icloud.com",
+        "ana@yahoo.com",
+        "ana@gmail.com",
+        "ana@outlook.com",
+    ] {
+        assert_eq!(
+            discover::discover_with(email, &none, &no_srv).unwrap(),
+            None,
+            "{email}"
+        );
+    }
+    let fastmail = discover::discover_with("ana@fastmail.com", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert!(fastmail.fastmail);
+    assert_eq!(fastmail.foreign, None);
+}
+
+#[test]
+fn a_401_that_asks_for_no_password_or_token_is_no_jmap_server() {
+    let none = |_: &str| Vec::new();
+    let no_srv = |_: &str| Vec::new();
+    let bare = || Reply::status(401);
+    let windows = || Reply {
+        headers: vec![("WWW-Authenticate".into(), "Negotiate, NTLM".into())],
+        ..Reply::status(401)
+    };
+    let basicish = || Reply {
+        headers: vec![("WWW-Authenticate".into(), "BasicAuth realm=\"x\"".into())],
+        ..Reply::status(401)
+    };
+    for wall in [bare as fn() -> Reply, windows, basicish] {
+        let site = serve::Server::start(&["victim.example", "mail.victim.example"]);
+        site.handle(move |_| Some(wall()));
+        let found = discover::discover_with("ana@victim.example", &none, &no_srv).unwrap();
+        assert_eq!(found, None);
+        assert_eq!(secrets(&site), []);
+    }
+    // Several challenges, Bearer among them, is a JMAP server.
+    let site = serve::Server::start(&["victim.example"]);
+    site.handle(|_| {
+        Some(Reply {
+            headers: vec![(
+                "WWW-Authenticate".into(),
+                "Negotiate, Bearer realm=\"jmap\"".into(),
+            )],
+            ..Reply::status(401)
+        })
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv).unwrap();
+    assert_eq!(
+        found.map(|found| found.session_url).as_deref(),
+        Some("https://victim.example/.well-known/jmap")
+    );
+}
+
+#[test]
+fn a_server_is_foreign_unless_the_addresss_organisation_has_its_name() {
+    let own = [
+        ("ana@example.com", "https://example.com/.well-known/jmap"),
+        (
+            "ana@example.com",
+            "https://jmap.example.com:8443/.well-known/jmap",
+        ),
+        ("Ana@Staff.Example.com", "https://JMAP.example.com/session"),
+        ("ana@office.lan", "https://mail.office.lan/.well-known/jmap"),
+        (
+            "ana@customer.example",
+            "https://api.fastmail.com/jmap/session",
+        ),
+    ];
+    for (email, url) in own {
+        assert_eq!(foreign_host(url, email), None, "{email} {url}");
+    }
+    let foreign = [
+        (
+            "ana@example.com",
+            "https://jmap.mallory.com/s",
+            "jmap.mallory.com",
+        ),
+        (
+            "ana@example.com",
+            "https://example.com.mallory.com/s",
+            "example.com.mallory.com",
+        ),
+        (
+            "ana@example.com",
+            "https://notexample.com/s",
+            "notexample.com",
+        ),
+        (
+            "ana@example.co.uk",
+            "https://mallory.co.uk/s",
+            "mallory.co.uk",
+        ),
+        (
+            "ana@office.lan",
+            "https://mail.other.lan/s",
+            "mail.other.lan",
+        ),
+        (
+            "ana@example.com",
+            "https://jmap.mallory.com:8443/s",
+            "jmap.mallory.com:8443",
+        ),
+        (
+            "ana@example.com",
+            "https://api.fastmail.com:8443/s",
+            "api.fastmail.com:8443",
+        ),
+        ("not an address", "https://example.com/s", "example.com"),
+    ];
+    for (email, url, host) in foreign {
+        assert_eq!(
+            foreign_host(url, email).as_deref(),
+            Some(host),
+            "{email} {url}"
+        );
+    }
+    assert!(foreign_host("not a url", "ana@example.com").is_some());
 }

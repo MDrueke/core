@@ -539,7 +539,9 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
                 "",
             );
         }
-        return answer(&mut stream, 401, "text/plain", b"", "");
+        // As real servers do: what to sign in with (RFC 9110 11.6.1).
+        let ask = "WWW-Authenticate: Basic realm=\"jmap\"\r\nWWW-Authenticate: Bearer\r\n";
+        return answer(&mut stream, 401, "text/plain", b"", ask);
     }
     let path = request
         .path

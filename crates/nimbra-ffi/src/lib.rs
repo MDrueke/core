@@ -76,6 +76,16 @@ pub fn known_servers(email: String) -> Option<Discovery> {
     discover::known(&email).map(Discovery::from)
 }
 
+/// The host of a JMAP `session_url` (with its port, when not 443) when it is of another
+/// organisation than the address `email`, as `JmapDiscovery::foreign_host` says it for one
+/// found: for a session URL typed in or kept. The app shows it and gets the user's
+/// agreement before it sends a password or token there. `None` for Fastmail's session and a
+/// server under the address's domain or of its registered domain. Memory only.
+#[uniffi::export]
+pub fn jmap_foreign_host(session_url: String, email: String) -> Option<String> {
+    nimbra_core::jmap::foreign_host(&session_url, &email)
+}
+
 /// Whether a message from `address` shows its remote images: every message's with
 /// `Preferences::load_images` on, else a sender's in `Preferences::images_from`: by its
 /// address unless the message failed DMARC (`authenticity` is `fail`), by its domain only

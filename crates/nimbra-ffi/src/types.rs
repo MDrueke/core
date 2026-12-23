@@ -221,11 +221,19 @@ pub enum Discovery {
 /// Where an address's JMAP session is (`discover_jmap`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct JmapDiscovery {
-    /// The session URL to hand to `add_jmap_account`, HTTPS.
+    /// The session URL to hand to `add_jmap_account`, HTTPS: where the redirects of the
+    /// place that answered ended.
     pub session_url: String,
     /// It is Fastmail: its API tokens are made in Fastmail's settings (Privacy & Security,
     /// API tokens), with Email and Email submission access.
     pub fastmail: bool,
+    /// The session's host (with its port, when not 443) when it is of another organisation
+    /// than the address (`jmap_foreign_host`): only a DNS answer or a redirect named it,
+    /// and either can be someone posing as the provider. The app shows this name and gets
+    /// the user's agreement before it sends a password or token there. `None` for Fastmail
+    /// and a server of the address's own organisation.
+    #[uniffi(default = None)]
+    pub foreign_host: Option<String>,
 }
 
 impl From<nimbra_core::jmap::Discovered> for JmapDiscovery {
@@ -233,6 +241,7 @@ impl From<nimbra_core::jmap::Discovered> for JmapDiscovery {
         JmapDiscovery {
             session_url: found.session_url,
             fastmail: found.fastmail,
+            foreign_host: found.foreign,
         }
     }
 }
