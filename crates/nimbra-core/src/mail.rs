@@ -2271,7 +2271,8 @@ pub struct Met {
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
     pub timestamp_ms: i64,
-    /// Sent from the account (in Sent). One from its own address counts as well.
+    /// Sent from the account (in Sent). Its own address in From says nothing: anyone can
+    /// write it.
     #[serde(default)]
     pub sent: bool,
 }

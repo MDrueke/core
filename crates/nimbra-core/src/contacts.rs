@@ -22,6 +22,10 @@ use crate::store::Store;
 
 /// The store record.
 const KEY: &str = "contacts";
+/// The book's version. A kept book older than this is dropped, and the first look learns
+/// it again: one of version 0 took mail received with the user's own address in From as
+/// sent, so it may hold an address a stranger put first.
+const BOOK_VERSION: u32 = 1;
 /// The most people kept for an account: the lowest scored go first.
 const MOST_PEOPLE: usize = 3000;
 /// The times kept of each kind (sent to, seen with), newest first.
@@ -40,14 +44,28 @@ const NAME_MOST: usize = 120;
 const DAY_MS: f64 = 86_400_000.0;
 
 /// Everything kept of one account.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Book {
+    /// `BOOK_VERSION` when it was made; 0 for a book kept before there was one.
+    #[serde(default)]
+    version: u32,
     /// By lowercase address.
     people: HashMap<String, Known>,
     #[serde(default)]
     sent_scan: Scan,
     #[serde(default)]
     received_scan: Scan,
+}
+
+impl Default for Book {
+    fn default() -> Self {
+        Self {
+            version: BOOK_VERSION,
+            people: HashMap::new(),
+            sent_scan: Scan::default(),
+            received_scan: Scan::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -77,7 +95,8 @@ enum Kind {
 
 impl Known {
     /// Notes a message at `at`; says whether anything changed.
-    fn note(&mut self, name: &str, kind: Kind, at: i64) -> bool {
+    /// `hearsay`: the name is what someone else calls them (a To or Cc of mail received).
+    fn note(&mut self, name: &str, hearsay: bool, kind: Kind, at: i64) -> bool {
         let newest = self.sent.first().max(self.seen.first()).copied();
         let times = match kind {
             Kind::Sent => &mut self.sent,
@@ -92,10 +111,11 @@ impl Known {
                 changed = true;
             }
         }
-        // The newest name a person goes by wins; an empty one never replaces one.
+        // The newest name a person goes by wins; an empty one never replaces one, nor does
+        // one a stranger gave them.
         if !name.is_empty()
             && self.name != name
-            && newest.is_none_or(|n| at >= n || self.name.is_empty())
+            && (self.name.is_empty() || (!hearsay && newest.is_none_or(|n| at >= n)))
         {
             self.name = name.to_string();
             changed = true;
@@ -111,10 +131,10 @@ impl Known {
 
     fn merge(&mut self, other: &Known) {
         for at in &other.sent {
-            self.note("", Kind::Sent, *at);
+            self.note("", false, Kind::Sent, *at);
         }
         for at in &other.seen {
-            self.note("", Kind::Seen, *at);
+            self.note("", false, Kind::Seen, *at);
         }
         if self.name.is_empty() {
             self.name = other.name.clone();
@@ -123,28 +143,36 @@ impl Known {
 }
 
 impl Book {
-    /// Takes in one message; says whether anything changed.
+    /// Takes in one message; says whether anything changed. Only one in Sent counts as
+    /// written by the user: anyone can write the user's address in From.
     fn learn(&mut self, met: &Met, me: &[String]) -> bool {
         let mine = |address: &str| me.iter().any(|m| m.eq_ignore_ascii_case(address.trim()));
-        let sent = met.sent || mine(&met.from.address);
         let mut changed = false;
         let others = met.to.iter().chain(&met.cc);
-        if sent {
+        if met.sent {
             for person in others {
-                changed |= self.note(person, Kind::Sent, met.timestamp_ms, &mine);
+                changed |= self.note(person, false, Kind::Sent, met.timestamp_ms, &mine);
             }
         } else {
-            for person in std::iter::once(&met.from).chain(others) {
+            let from = std::iter::once((&met.from, false));
+            for (person, hearsay) in from.chain(others.map(|person| (person, true))) {
                 // Mail from machines is never suggested unless the user writes to it.
                 if !automated(&person.address) {
-                    changed |= self.note(person, Kind::Seen, met.timestamp_ms, &mine);
+                    changed |= self.note(person, hearsay, Kind::Seen, met.timestamp_ms, &mine);
                 }
             }
         }
         changed
     }
 
-    fn note(&mut self, person: &Person, kind: Kind, at: i64, mine: &impl Fn(&str) -> bool) -> bool {
+    fn note(
+        &mut self,
+        person: &Person,
+        hearsay: bool,
+        kind: Kind,
+        at: i64,
+        mine: &impl Fn(&str) -> bool,
+    ) -> bool {
         let address = person.address.trim().to_lowercase();
         if !mail::is_address(&address) || mine(&address) {
             return false;
@@ -153,7 +181,7 @@ impl Book {
         self.people
             .entry(address)
             .or_default()
-            .note(&name, kind, at)
+            .note(&name, hearsay, kind, at)
     }
 
     /// Keeps the book to its size: the people least likely to be wanted go.
@@ -433,13 +461,18 @@ impl Contacts {
 
     /// Reads what the store keeps (the first time) and keeps the book there from now on.
     /// A store taken up again (the account shown again) is not read again: the book has
-    /// all it had, and more. Blocking.
+    /// all it had, and more. A book of an older version is not taken: the first look
+    /// (`scan_step`) learns it again. Blocking.
     fn attach(&self, store: &Arc<Store>) {
         if self.state.lock().unwrap().store.is_some() {
             self.state.lock().unwrap().store = Some(store.clone());
             return;
         }
-        let mut saved: Book = store.load(KEY).unwrap_or_default();
+        let kept: Option<Book> = store.load(KEY);
+        let outdated = kept.as_ref().is_some_and(|b| b.version < BOOK_VERSION);
+        let mut saved = kept
+            .filter(|b| b.version >= BOOK_VERSION)
+            .unwrap_or_default();
         let mut state = self.state.lock().unwrap();
         if state.store.is_some() {
             state.store = Some(store.clone());
@@ -450,7 +483,7 @@ impl Contacts {
         saved.merge(&state.book);
         state.book = saved;
         state.store = Some(store.clone());
-        if learnt {
+        if learnt || outdated {
             Self::save(&state);
         }
     }
@@ -574,15 +607,18 @@ fn sent_met(outgoing: &Outgoing) -> Met {
     }
 }
 
+/// The people of a conversation read whole, but not those of a draft (it was not sent) nor
+/// of a message in Spam (whoever is in it is not someone to suggest).
 fn thread_mets(messages: &[Message]) -> Vec<Met> {
     messages
         .iter()
+        .filter(|m| !m.draft && m.bin != Some(mail::Bin::Spam))
         .map(|m| Met {
             from: m.from.clone(),
             to: m.to.clone(),
             cc: m.cc.clone(),
             timestamp_ms: m.timestamp_ms,
-            sent: false,
+            sent: m.own_copy,
         })
         .collect()
 }
@@ -1318,6 +1354,153 @@ mod tests {
         assert_eq!(people("an", Vec::new(), [&work], &mine, 1).len(), 1);
     }
 
+    /// Anyone can send mail with the user's own address in From.
+    #[test]
+    fn mail_received_from_ones_own_address_is_not_mail_one_sent() {
+        let contacts = Contacts::new("me@example.com");
+        let now = now_ms();
+        let alice = person("Alice Martin", "alice.martin@company.example");
+        let mallory = person("Alice Martin", "alice.martin@c0mpany.example");
+        // Written to five times; eight forged mails outscored that when they counted as sent.
+        let written: Vec<Met> = (0..5)
+            .map(|n| met(me(), std::slice::from_ref(&alice), now - DAY - n, true))
+            .collect();
+        contacts.learn(&written);
+        let forged: Vec<Met> = (0..8)
+            .map(|n| met(me(), &[mallory.clone(), me()], now - n, false))
+            .collect();
+        contacts.learn(&forged);
+        assert_eq!(
+            addresses(&contacts.suggest("alice"))[0],
+            "alice.martin@company.example",
+            "the one written to comes first"
+        );
+        let known = &contacts.state.lock().unwrap().book.people;
+        assert!(known["alice.martin@c0mpany.example"].sent.is_empty());
+    }
+
+    /// A book kept before only mail in Sent counted as sent is learnt again; one kept since
+    /// stays.
+    #[test]
+    fn a_book_of_an_older_version_is_learnt_again() {
+        let at = now_ms();
+        let book = |version: Option<u32>| {
+            let mut book = serde_json::json!({
+                "people": {
+                    "alice.martin@c0mpany.example": { "name": "Alice Martin", "sent": [at] }
+                },
+                "sent_scan": { "next": null, "taken": 40, "done": true },
+                "received_scan": { "next": null, "taken": 40, "done": true },
+            });
+            if let Some(version) = version {
+                book["version"] = version.into();
+            }
+            book
+        };
+
+        let old = Arc::new(Store::temp());
+        old.save(KEY, &book(None)).unwrap();
+        let contacts = Contacts::new("me@example.com");
+        contacts.attach(&old);
+        assert!(contacts.suggest("alice").is_empty());
+        {
+            let state = contacts.state.lock().unwrap();
+            assert_eq!(state.book.version, BOOK_VERSION);
+            assert!(
+                !state.book.sent_scan.done && !state.book.received_scan.done,
+                "the first look reads again"
+            );
+        }
+        crate::store::flush_store(&old, std::time::Instant::now() + Duration::from_secs(5));
+        let rewritten: Book = old.load(KEY).unwrap();
+        assert_eq!(rewritten.version, BOOK_VERSION);
+        assert!(rewritten.people.is_empty());
+
+        let current = Arc::new(Store::temp());
+        current.save(KEY, &book(Some(BOOK_VERSION))).unwrap();
+        let contacts = Contacts::new("me@example.com");
+        contacts.attach(&current);
+        assert_eq!(
+            addresses(&contacts.suggest("alice")),
+            ["alice.martin@c0mpany.example"]
+        );
+        assert!(contacts.state.lock().unwrap().book.sent_scan.done);
+    }
+
+    /// What a stranger calls someone in To or Cc is not the name they go by.
+    #[test]
+    fn a_stranger_does_not_rename_someone_known() {
+        let contacts = Contacts::new("me@example.com");
+        let now = now_ms();
+        let alice = person("Alice Martin", "am@company.example");
+        contacts.learn(&[met(me(), &[alice], now - DAY, true)]);
+        let calls_her_bob = |at| Met {
+            from: person("Mallory", "mallory@evil.example"),
+            to: vec![me(), person("New", "new@company.example")],
+            cc: vec![person("Bob", "am@company.example")],
+            timestamp_ms: at,
+            sent: false,
+        };
+        contacts.learn(&[calls_her_bob(now)]);
+        assert_eq!(
+            addresses(&contacts.suggest("alice")),
+            ["am@company.example"]
+        );
+        assert!(contacts.suggest("bob").is_empty());
+        // Someone with no name yet has that one, until their own mail or the user's says.
+        assert_eq!(addresses(&contacts.suggest("new")), ["new@company.example"]);
+        contacts.learn(&[met(
+            person("Nora", "new@company.example"),
+            &[me()],
+            now + 1,
+            false,
+        )]);
+        assert_eq!(
+            addresses(&contacts.suggest("nora")),
+            ["new@company.example"]
+        );
+    }
+
+    /// A conversation opened from Spam teaches no one, nor does a draft.
+    #[test]
+    fn a_conversation_teaches_only_what_was_received_or_sent() {
+        let message = |from: &str| {
+            let raw = format!(
+                "From: {from}\r\nTo: Sam <sam@example.org>\r\nMessage-ID: <{from}>\r\n\r\nHi\r\n"
+            );
+            crate::mime::message(
+                raw.as_bytes(),
+                "k",
+                &mail::Receiver::Nobody,
+                &crate::smime::Keys::none(),
+            )
+            .unwrap()
+        };
+        let received = message("ana@example.org");
+        let spam = Message {
+            bin: Some(mail::Bin::Spam),
+            ..message("spam@example.org")
+        };
+        let draft = Message {
+            own_copy: true,
+            draft: true,
+            ..message("me@example.com")
+        };
+        let sent = Message {
+            own_copy: true,
+            ..message("me@example.com")
+        };
+        let mets = thread_mets(&[received, spam, draft, sent]);
+        let learnt: Vec<(&str, bool)> = mets
+            .iter()
+            .map(|met| (met.from.address.as_str(), met.sent))
+            .collect();
+        assert_eq!(
+            learnt,
+            [("ana@example.org", false), ("me@example.com", true)]
+        );
+    }
+
     #[test]
     fn people_written_to_come_before_people_only_heard_from() {
         let contacts = Contacts::new("me@example.com");
@@ -1333,7 +1516,7 @@ mod tests {
                 me(),
                 &[person("Sam Wrote", "sam.wrote@example.com")],
                 now - DAY,
-                false,
+                true,
             ),
         ]);
         let found = contacts.suggest("sam");
@@ -1423,11 +1606,11 @@ mod tests {
         // Its profile says whose the account is: that address goes.
         contacts.add_me("Me@Example.com");
         assert!(contacts.suggest("me").is_empty());
-        contacts.learn(&[met(me(), &[person("Bo", "bo@example.com")], 2, false)]);
+        contacts.learn(&[met(me(), &[person("Bo", "bo@example.com")], 2, true)]);
         assert_eq!(addresses(&contacts.suggest("bo")), ["bo@example.com"]);
-        assert!(
-            contacts.state.lock().unwrap().book.people["bo@example.com"].sent == vec![2],
-            "mail from the user's own address is mail the user sent"
+        assert_eq!(
+            contacts.state.lock().unwrap().book.people["bo@example.com"].sent,
+            [2]
         );
     }
 
@@ -1504,11 +1687,11 @@ mod tests {
     fn only_the_newest_times_are_kept() {
         let mut known = Known::default();
         for at in 0..20 {
-            known.note("", Kind::Seen, at);
+            known.note("", false, Kind::Seen, at);
         }
         assert_eq!(known.seen, (12..20).rev().collect::<Vec<_>>());
         assert!(
-            !known.note("", Kind::Seen, 3),
+            !known.note("", false, Kind::Seen, 3),
             "older than all kept: nothing changes"
         );
     }
