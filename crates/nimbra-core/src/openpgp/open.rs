@@ -60,7 +60,7 @@ use mail_parser::MessageParser;
 
 use super::engine_read::{self, Checked, NotDecrypted, Outcome};
 use super::{Fingerprint, PublicKey, Trust};
-use crate::protection::layers::{body_offset, canonical, fields, parts, spliced};
+use crate::protection::layers::{body_offset, canonical, fields, parts, spliced, spliced_with};
 use crate::protection::{
     Encryption, Keys, Opened, Scheme, Security, Signature, Verdict, scheme_of,
 };
@@ -72,7 +72,7 @@ const MAX_LAYERS: usize = 3;
 const MAX_ATTACHED_KEYS: usize = 8;
 
 /// Inner headers a protected-headers entity speaks for, lowercase.
-const PROTECTED: [&[u8]; 5] = [b"subject", b"to", b"cc", b"reply-to", b"date"];
+const PROTECTED: [&str; 5] = ["subject", "to", "cc", "reply-to", "date"];
 
 /// Takes `raw`'s OpenPGP layers off. Anything else is handed back as it is.
 pub(crate) fn open<'a>(raw: &'a [u8], keys: &Keys) -> Opened<'a> {
@@ -347,12 +347,12 @@ fn peel(raw: &[u8], reader: &mut Reader, top: bool) -> Peeled {
                 .get(1)
                 .and_then(|part| decoded(part));
             match encrypted {
-                Some(ciphertext) => decrypted(raw, body, &ciphertext, reader, None),
+                Some(ciphertext) => decrypted(raw, &ciphertext, reader, None),
                 None => Peeled::Locked,
             }
         }
         "multipart/mixed" if top => match boundary.and_then(|b| mixed_up(&raw[body..], &b)) {
-            Some(ciphertext) => decrypted(raw, body, &ciphertext, reader, None),
+            Some(ciphertext) => decrypted(raw, &ciphertext, reader, None),
             None => Peeled::Plain,
         },
         "text/plain" => inline(raw, body, charset.as_deref(), reader),
@@ -367,7 +367,7 @@ fn detached(raw: &[u8], body: usize, boundary: &str, reader: &mut Reader) -> Pee
         return Peeled::Plain;
     };
     let content = canonical(content);
-    let inner = splice(raw, body, &content);
+    let inner = splice(raw, &content);
     let Some(signature) = parts.get(1) else {
         // No signature at all: what was meant to be signed, read as ordinary mail.
         return Peeled::Layer {
@@ -389,13 +389,7 @@ fn detached(raw: &[u8], body: usize, boundary: &str, reader: &mut Reader) -> Pee
 /// An encrypted message (`ciphertext`, armored or binary) decrypted with the account's
 /// key: the entity it holds put under `raw`'s headers (or `text`, for inline PGP, as a
 /// text body in that charset).
-fn decrypted(
-    raw: &[u8],
-    body: usize,
-    ciphertext: &[u8],
-    reader: &mut Reader,
-    text: Option<&str>,
-) -> Peeled {
+fn decrypted(raw: &[u8], ciphertext: &[u8], reader: &mut Reader, text: Option<&str>) -> Peeled {
     let Some(secret) = reader.secret() else {
         return Peeled::Locked;
     };
@@ -442,7 +436,7 @@ fn decrypted(
         Some(opened.signatures)
     };
     Peeled::Layer {
-        inner: splice(raw, body, &entity),
+        inner: splice(raw, &entity),
         checked,
         decrypted: true,
     }
@@ -485,7 +479,7 @@ fn inline(raw: &[u8], body: usize, charset: Option<&str>, reader: &mut Reader) -
             return Peeled::Plain;
         };
         return Peeled::Layer {
-            inner: splice(raw, body, &text_entity(signed_text.as_bytes(), "utf-8")),
+            inner: splice(raw, &text_entity(signed_text.as_bytes(), "utf-8")),
             checked: Some(checked),
             decrypted: false,
         };
@@ -495,7 +489,7 @@ fn inline(raw: &[u8], body: usize, charset: Option<&str>, reader: &mut Reader) -
         && count(text, b"-----BEGIN PGP ") == 1
         && count(text, b"-----END PGP ") == 1
     {
-        return decrypted(raw, body, text, reader, Some(charset));
+        return decrypted(raw, text, reader, Some(charset));
     }
     Peeled::Plain
 }
@@ -560,45 +554,17 @@ fn text_entity(text: &[u8], charset: &str) -> Vec<u8> {
 }
 
 /// The message inside: `spliced` (the outer headers but their `Content-*` ones, then
-/// `entity`), save that an entity carrying protected headers gives its own.
-fn splice(raw: &[u8], body: usize, entity: &[u8]) -> Vec<u8> {
+/// `entity`'s and its body), save that an entity carrying protected headers gives its own.
+fn splice(raw: &[u8], entity: &[u8]) -> Vec<u8> {
     let Some(protection) = protected(entity) else {
-        return spliced(raw, body, entity);
+        return spliced(raw, entity);
     };
     // RFC 9788: the Legacy Display Element of each part marked with one goes.
     let stripped = match protection {
         Protected::Rfc9788 => without_legacy_displays(entity, 0),
         Protected::MemoryHole => None,
     };
-    let entity = stripped.as_deref().unwrap_or(entity);
-    let Some(entity_body) = body_offset(entity) else {
-        return spliced(raw, body, entity);
-    };
-    let inner_fields = fields(&entity[..entity_body]);
-    let given: Vec<Vec<u8>> = inner_fields
-        .iter()
-        .map(|field| name_of(field))
-        .filter(|name| PROTECTED.contains(&name.as_slice()))
-        .collect();
-    let mut out = Vec::with_capacity(raw.len().min(body) + entity.len());
-    for field in fields(&raw[..body.min(raw.len())]) {
-        let name = name_of(field);
-        if !name.starts_with(b"content-") && !given.contains(&name) {
-            out.extend_from_slice(field);
-        }
-    }
-    for field in &inner_fields {
-        let name = name_of(field);
-        if name.starts_with(b"content-") || PROTECTED.contains(&name.as_slice()) {
-            out.extend_from_slice(field);
-            if !field.ends_with(b"\n") {
-                out.extend_from_slice(b"\r\n");
-            }
-        }
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&entity[entity_body..]);
-    out
+    spliced_with(raw, stripped.as_deref().unwrap_or(entity), &PROTECTED)
 }
 
 /// Which protected headers an entity carries.

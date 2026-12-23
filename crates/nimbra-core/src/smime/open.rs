@@ -8,7 +8,8 @@
 //!   decrypted with the account's key.
 //!
 //! What is left keeps the outer message's headers (From, Subject, Date) and takes the
-//! inner entity's `Content-*` ones. Anything that cannot be opened is left as it is, so a
+//! inner entity's `Content-*` ones, and no other: whoever signed or encrypted it wrote
+//! those, and nothing checked them. Anything that cannot be opened is left as it is, so a
 //! message is always shown.
 
 use std::borrow::Cow;
@@ -51,7 +52,22 @@ pub(crate) fn open<'a>(raw: &'a [u8], keys: &Keys) -> Opened<'a> {
             }
         }
     }
+    // The signature was checked against the sender `raw` names. Should what is read name
+    // another all the same (`spliced` keeps it from that), it does not speak for them.
+    if let Some(signature) = &mut opened.security.signature
+        && signature.verdict != Verdict::Invalid
+        && sender(raw) != sender(&opened.raw)
+    {
+        signature.verdict = Verdict::Mismatch;
+    }
     opened
+}
+
+/// The From address of a message, as the reader shows it.
+fn sender(raw: &[u8]) -> String {
+    crate::mime::headers(raw)
+        .map(|headers| headers.from.address)
+        .unwrap_or_default()
 }
 
 enum Peeled {
@@ -111,7 +127,7 @@ fn detached(raw: &[u8], boundary: &str) -> Peeled {
     let content = canonical(content);
     let checked = cms::verify(&der, Some(&content));
     Peeled::Layer {
-        inner: spliced(raw, body, &content),
+        inner: spliced(raw, &content),
         signature: Some(signature_of(raw, checked.verdict, checked.signer)),
     }
 }
@@ -123,7 +139,6 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
     };
     let decoded = parsed.root_part().decoded();
     let der: &[u8] = &decoded;
-    let body = parsed.root_part().offset_body() as usize;
     match cms::kind(der) {
         Kind::Signed => {
             let checked = cms::verify(der, None);
@@ -131,7 +146,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
                 return Peeled::Unopened(signature_of(raw, checked.verdict, checked.signer));
             }
             Peeled::Layer {
-                inner: spliced(raw, body, &checked.content),
+                inner: spliced(raw, &checked.content),
                 signature: Some(signature_of(raw, checked.verdict, checked.signer)),
             }
         }
@@ -143,7 +158,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
                 .and_then(|identity| cms::decrypt(&identity, der).ok());
             match decrypted {
                 Some(entity) => Peeled::Layer {
-                    inner: spliced(raw, body, &entity),
+                    inner: spliced(raw, &entity),
                     signature: None,
                 },
                 None => Peeled::Locked,
@@ -156,9 +171,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
 /// The signature as the user is shown it: a `Mismatch` when its certificate is not for
 /// the sender; a trusted one's certificate is kept to encrypt to them.
 fn signature_of(raw: &[u8], verdict: Verdict, signer: Option<openssl::x509::X509>) -> Signature {
-    let from = crate::mime::headers(raw)
-        .map(|headers| headers.from.address)
-        .unwrap_or_default();
+    let from = sender(raw);
     let certificate = signer.as_ref().map(|cert| Certificate::of(cert));
     let verdict = match (&certificate, verdict) {
         (_, Verdict::Invalid) => Verdict::Invalid,

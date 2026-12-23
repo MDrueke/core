@@ -748,6 +748,72 @@ fn pgp_mail_kept_before_it_was_told_from_s_mime_is_fetched_again_once() {
     remove_db(&db);
 }
 
+#[test]
+fn signed_mail_kept_when_its_signed_part_could_name_the_sender_is_fetched_again_once() {
+    use crate::protection::{Encryption, Security, Signature, Verdict};
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("plain", &["INBOX"], 1_000),
+        ("signed", &["INBOX"], 2_000),
+        ("sealed", &["INBOX"], 3_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    // Signed mail, and encrypted mail, whose entity was put under the outer headers too.
+    let keep_protected = |db: &MailStore| {
+        for (id, security) in [
+            (
+                "signed",
+                Security {
+                    signature: Some(Signature {
+                        verdict: Verdict::Trusted,
+                        signer: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sealed",
+                Security {
+                    encryption: Encryption::Decrypted,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut messages = fake.thread(id).unwrap();
+            for message in &mut messages {
+                message.security = security.clone();
+            }
+            assert!(db.keep_thread(id, messages).unwrap(), "{id}");
+        }
+    };
+    db.keep_thread("plain", fake.thread("plain").unwrap())
+        .unwrap();
+    keep_protected(&db);
+    // Kept before the mark.
+    db.write(|tx| {
+        tx.execute("DELETE FROM state WHERE key = ?1", params![SIGNED_SENDER])?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let reopen = || MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let db = reopen();
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    assert!(loaded(&db, "plain"));
+    assert!(!loaded(&db, "signed"));
+    assert!(!loaded(&db, "sealed"));
+    // Once only.
+    keep_protected(&db);
+    db.close();
+    drop(db);
+    let db = reopen();
+    assert!(loaded(&db, "signed"));
+    assert!(loaded(&db, "sealed"));
+    remove_db(&db);
+}
+
 /// Keeps a fake thread's messages, each with this HTML.
 fn keep_with(db: &MailStore, fake: &Fake, id: &str, html: Option<&str>) {
     let mut messages = fake.thread(id).unwrap();

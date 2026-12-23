@@ -2,21 +2,62 @@
 //! its body starts, a multipart body's parts exactly as they were signed, and the message
 //! inside put back under the outer headers.
 
-/// The message inside: the outer headers but its `Content-*` ones, then `entity`.
-pub(crate) fn spliced(raw: &[u8], body: usize, entity: &[u8]) -> Vec<u8> {
-    let mut inner = Vec::with_capacity(body + entity.len());
-    for field in fields(&raw[..body.min(raw.len())]) {
-        let name = field.split(|&b| b == b':').next().unwrap_or_default();
-        if !name
-            .trim_ascii()
-            .to_ascii_lowercase()
-            .starts_with(b"content-")
-        {
-            inner.extend_from_slice(field);
+use mail_parser::MessageParser;
+
+/// The message inside: the outer headers but its `Content-*` ones, then `entity`'s
+/// `Content-*` headers and its body.
+///
+/// `entity` gives no other header. A signed part may carry a From, a Reply-To or an
+/// `Authentication-Results` of its own, and where a header comes twice the last is the one
+/// read: taken along, it would stand in for the sender the provider checked, whoever
+/// signed the part, or with no signature at all.
+pub(crate) fn spliced(raw: &[u8], entity: &[u8]) -> Vec<u8> {
+    spliced_with(raw, entity, &[])
+}
+
+/// `spliced`, but for the headers `spoken_for` (lowercase), which `entity` gives in place
+/// of the outer ones where it has them (protected headers).
+pub(crate) fn spliced_with(raw: &[u8], entity: &[u8], spoken_for: &[&str]) -> Vec<u8> {
+    let (outer, _) = read_head(raw);
+    let (mut inner, body) = read_head(entity);
+    inner.retain(|(name, _)| is_content(name) || spoken_for.contains(&name.as_str()));
+    let outer = outer
+        .iter()
+        .filter(|(name, _)| !is_content(name) && !inner.iter().any(|(given, _)| given == name));
+    let mut out = Vec::with_capacity(raw.len().min(16 * 1024) + entity.len());
+    for (_, field) in outer.chain(&inner) {
+        out.extend_from_slice(field);
+        if !field.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
         }
     }
-    inner.extend_from_slice(entity);
-    inner
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&entity[body..]);
+    out
+}
+
+fn is_content(name: &str) -> bool {
+    name.starts_with("content-")
+}
+
+/// The header fields `raw` starts with (their names lowercase, and their bytes with the
+/// folded lines and line breaks) and where its body starts, as `mail_parser` reads them:
+/// it reads the spliced message too, and a field the two saw differently
+/// (`Content-Note\r\n From: …` is a From to it) would pass for one that may be kept.
+fn read_head(raw: &[u8]) -> (Vec<(String, &[u8])>, usize) {
+    let Some(head) = MessageParser::default().parse_headers(raw) else {
+        return (Vec::new(), 0);
+    };
+    let part = head.root_part();
+    let fields = part
+        .headers()
+        .iter()
+        .filter_map(|header| {
+            let field = raw.get(header.offset_field() as usize..header.offset_end() as usize)?;
+            Some((header.raw_name().trim().to_ascii_lowercase(), field))
+        })
+        .collect();
+    (fields, (part.offset_body() as usize).min(raw.len()))
 }
 
 /// A header block's fields, each with its folded lines and line breaks.

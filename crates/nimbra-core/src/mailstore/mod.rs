@@ -214,6 +214,7 @@ impl MailStore {
         refetch_html_cut_by_old_limits(&mut connection)?;
         refetch_smime(&mut connection)?;
         refetch_openpgp_misread(&mut connection)?;
+        refetch_signed_sender(&mut connection)?;
         tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
@@ -1418,6 +1419,27 @@ fn refetch_openpgp_misread(connection: &mut Connection) -> Result<()> {
          WHERE CAST(data AS TEXT) LIKE '%pgp-signature%'
             OR CAST(data AS TEXT) LIKE '%pgp-encrypted%'
             OR CAST(data AS TEXT) LIKE '%encrypted.asc%'",
+    )
+}
+
+/// Set once the threads kept with a signed message read before its signed part stopped
+/// naming the sender are let go: one may be kept with a sender its writer made up. They are
+/// read again (`protection::layers::spliced`). Signed mail is found by its verdict, and
+/// encrypted mail, whose decrypted entity was put under the outer headers the same way, by
+/// its `encryption` (`Security`, written only when it is not `None`).
+///
+/// The limit: an OpenPGP `multipart/signed` message without its signature part was read as
+/// ordinary mail and kept with no `Security` at all, so nothing kept marks it, and it is
+/// not read again. Only core 0.1.113 and 0.1.114, which read OpenPGP, kept one that way.
+const SIGNED_SENDER: &str = "refetch_signed_sender";
+
+fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
+    once(
+        connection,
+        SIGNED_SENDER,
+        "DELETE FROM contents
+         WHERE CAST(data AS TEXT) LIKE '%\"verdict\":%'
+            OR CAST(data AS TEXT) LIKE '%\"encryption\":%'",
     )
 }
 

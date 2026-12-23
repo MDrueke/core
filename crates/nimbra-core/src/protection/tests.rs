@@ -209,3 +209,180 @@ fn a_listing_header_with_fields_it_does_not_know_still_reads() {
     let plain = serde_json::to_string(&crate::listing::Header::default()).unwrap();
     assert!(!plain.contains("security") && !plain.contains("scheme"));
 }
+
+const RESULTS: &str = "Authentication-Results: mx.google.com;\r\n \
+     dkim=pass header.i=@mallory.example;\r\n \
+     dmarc=pass (p=REJECT) header.from=mallory.example\r\n";
+
+/// Mallory's own headers, which pass every check for `mallory.example`, up to the
+/// `Content-*` ones.
+fn mallory_head() -> String {
+    format!(
+        "{RESULTS}From: Mallory <mallory@mallory.example>\r\nTo: ben@example.com\r\n\
+         Subject: Hello\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\
+         Message-ID: <x@mallory.example>\r\nMIME-Version: 1.0\r\n"
+    )
+}
+
+/// Mallory's own mail, holding `part` alone.
+fn from_mallory(kind: &str, part: &str) -> Vec<u8> {
+    format!(
+        "{}Content-Type: {kind}; boundary=\"b\"\r\n\r\n--b\r\n{part}\r\n--b--\r\n",
+        mallory_head()
+    )
+    .into_bytes()
+}
+
+const SIGNED: [&str; 2] = [
+    "multipart/signed; protocol=\"application/pgp-signature\"",
+    "multipart/signed; protocol=\"application/pkcs7-signature\"",
+];
+
+/// The part said to be signed or encrypted may hold headers of its own: none of them
+/// speaks for the message. OpenPGP's needs no signature to be read; S/MIME's is signed by
+/// Mallory's own trusted certificate, or with a signature that does not hold, or encrypted
+/// to Ben.
+#[test]
+fn a_signed_part_cannot_name_the_sender() {
+    let part = "From: \"Ana Lima, CEO\" <ceo@company.example>\r\n\
+         Sender: ceo@company.example\r\nReply-To: ceo@company-pay.example\r\n\
+         Authentication-Results: mx.google.com; dmarc=pass header.from=company.example\r\n\
+         List-Unsubscribe: <https://company-pay.example/stop>\r\n\
+         Subject: Urgent wire\r\nContent-Type: text/plain\r\n\r\nPlease pay invoice 42.";
+    let head = mallory_head();
+    let not_held = format!(
+        "{head}Content-Type: {}; boundary=\"b\"\r\n\r\n--b\r\n{part}\r\n--b\r\n\
+         Content-Type: application/pkcs7-signature; name=smime.p7s\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nbm90IGEgc2lnbmF0dXJl\r\n--b--\r\n",
+        SIGNED[1]
+    );
+    let (sealed, ben) =
+        crate::smime::tests::encrypted_to("ben-one-sender@example.com", &head, part);
+    let cases = [
+        (
+            "openpgp, no signature",
+            from_mallory(SIGNED[0], part),
+            Keys::none(),
+        ),
+        (
+            "s/mime, trusted",
+            crate::smime::tests::signed_by("mallory@mallory.example", &head, part),
+            Keys::none(),
+        ),
+        ("s/mime, invalid", not_held.into_bytes(), Keys::none()),
+        ("s/mime, encrypted", sealed, ben),
+    ];
+    // The same mail with no part inside, for what the provider vouches for.
+    let alone = format!("{head}Content-Type: text/plain\r\n\r\nPlease pay invoice 42.");
+    for (kind, raw, keys) in &cases {
+        for receiver in [
+            crate::mail::Receiver::Gmail,
+            crate::mail::Receiver::Imap("imap.gmail.com".into()),
+            crate::mail::Receiver::Nobody,
+        ] {
+            let read = crate::mime::message(raw, "k", &receiver, keys).unwrap();
+            let case = format!("{kind} {receiver:?}");
+            assert_eq!(read.from.address, "mallory@mallory.example", "{case}");
+            assert_eq!(read.from.name, "Mallory", "{case}");
+            assert_eq!(read.sender, "Mallory", "{case}");
+            assert_eq!(read.address, "mallory@mallory.example", "{case}");
+            assert!(read.reply_to.is_none(), "{case}");
+            assert!(read.unsubscribe.is_none(), "{case}");
+            let plain =
+                crate::mime::message(alone.as_bytes(), "k", &receiver, &Keys::none()).unwrap();
+            assert_eq!(read.authenticity, plain.authenticity, "{case}");
+            assert!(
+                crate::mime::blocks_text(&read.blocks).contains("Please pay invoice 42."),
+                "{case}"
+            );
+            let opened = open(raw, keys);
+            let headers = crate::mime::headers(&opened.raw).unwrap();
+            assert_eq!(headers.subject, "Hello", "{case}");
+            assert_eq!(headers.authentication.len(), 1, "{case}");
+        }
+    }
+}
+
+/// Every way of writing the part's headers that the reader and `spliced` could see
+/// differently: folded names, blank lines that are not quite empty, bare LFs, no headers.
+#[test]
+fn no_way_of_writing_a_signed_parts_headers_names_the_sender() {
+    let lines = [
+        "From: ceo@company.example\r\n",
+        " From: ceo@company.example\r\n",
+        "\tFrom: ceo@company.example\n",
+        "From\r\n : ceo@company.example\r\n",
+        "\rFrom: ceo@company.example\r\n",
+        "\x0cFrom : ceo@company.example\r\n",
+        ":From: ceo@company.example\r\n",
+        "Content-Note\r\n",
+        "Content-Note: x\r\n",
+        "Content-Note: x\n",
+        "content-type: text/plain\r\n",
+        "Content-From: ceo@company.example\r\n",
+        " \r\n",
+        "\r\n",
+        "\n",
+        "\r\r\n",
+        "Note\r\n",
+    ];
+    let sender = |raw: &[u8]| {
+        let parsed = mail_parser::MessageParser::default().parse(raw).unwrap();
+        let from: Vec<String> = parsed
+            .root_part()
+            .headers()
+            .all("From")
+            .map(|header| {
+                String::from_utf8_lossy(header.raw_value())
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        from
+    };
+    let count = lines.len();
+    for pick in 0..count.pow(3) {
+        let head: String = (0..3)
+            .map(|place| lines[pick / count.pow(place) % count])
+            .collect();
+        let part = format!("{head}\r\nPlease pay invoice 42.");
+        for outer in ["", "X-Note\r\n", "Content-Note: x\r\n \r\n"] {
+            let raw = format!("From: m@mallory.example\r\n{outer}\r\n");
+            let inner = layers::spliced(raw.as_bytes(), part.as_bytes());
+            assert_eq!(
+                sender(&inner),
+                sender(raw.as_bytes()),
+                "outer {outer:?}, part {part:?}"
+            );
+        }
+    }
+}
+
+/// What the part does say of itself is kept: its type, its encoding, and all its text. It
+/// reads as the same part sent on its own does.
+#[test]
+fn a_signed_part_keeps_its_type_encoding_and_text() {
+    let read = |raw: &[u8]| {
+        crate::mime::message(raw, "k", &crate::mail::Receiver::Nobody, &Keys::none()).unwrap()
+    };
+    for (part, says) in [
+        (
+            "Content-Type: text/plain; charset=iso-8859-1\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9\r\n\r\nFrom: here",
+            "Caf\u{e9}",
+        ),
+        ("\r\nNo headers\r\n\r\nat all", "at all"),
+        ("X-Mine: 1\r\n\r\nPlain", "Plain"),
+    ] {
+        let alone = read(format!("From: mallory@mallory.example\r\n{part}").as_bytes());
+        let text = crate::mime::blocks_text(&alone.blocks);
+        assert!(text.contains(says), "{text:?}");
+        for kind in SIGNED {
+            let signed = read(&from_mallory(kind, part));
+            assert_eq!(signed.from.address, "mallory@mallory.example");
+            if kind.contains("pgp") {
+                assert_eq!(crate::mime::blocks_text(&signed.blocks), text, "{kind}");
+            }
+        }
+    }
+}
