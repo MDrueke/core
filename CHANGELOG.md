@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.120] - 2026-12-23
+
 ### Breaking
 - `listing::Row` has a new public field, `message_ids`, so code that builds or destructures one field by field must name it. See Added.
 - `AccountRef` has a new public field, `default_from`, so code that builds one with a struct literal must add it. See Added.
