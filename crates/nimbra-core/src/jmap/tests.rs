@@ -1785,17 +1785,63 @@ fn mail_sent_to_oneself_is_one_message_with_the_labels_of_both_copies() {
         message_id: message_id.map(str::to_string),
         ..Email::default()
     };
+    let mailboxes = boxes(json!([
+        { "id": "inbox", "name": "Inbox", "role": "inbox" },
+        { "id": "sent", "name": "Sent", "role": "sent" },
+        { "id": "trash", "name": "Trash", "role": "trash" },
+    ]));
+    let ids = |emails: &[Email]| -> Vec<Vec<String>> {
+        by_message(emails, &mailboxes)
+            .iter()
+            .map(|copies| copies.iter().map(|e| e.id.clone()).collect())
+            .collect()
+    };
     let emails = [
         email("M1", "trash", Some("m@x")),
         email("M2", "inbox", None),
         email("M3", "sent", Some("m@x")),
         email("M4", "inbox", None),
+        email("M5", "trash", Some("n@x")),
+        email("M6", "inbox", Some("n@x")),
     ];
-    let ids: Vec<Vec<&str>> = by_message(&emails, Some("trash"))
-        .iter()
-        .map(|copies| copies.iter().map(|e| e.id.as_str()).collect())
-        .collect();
-    assert_eq!(ids, [vec!["M3", "M1"], vec!["M2"], vec!["M4"]]);
+    assert_eq!(
+        ids(&emails),
+        [vec!["M3", "M1"], vec!["M2"], vec!["M4"], vec!["M6", "M5"]]
+    );
+    // Whoever got a message can send another under its Message-ID: the user's own copy is
+    // read, even when the received one comes first.
+    let emails = [
+        email("F1", "inbox", Some("m@x")),
+        email("F2", "sent", Some("m@x")),
+    ];
+    assert_eq!(ids(&emails), [vec!["F2", "F1"]]);
+}
+
+#[test]
+fn mail_received_under_a_sent_message_s_id_never_stands_in_for_it() {
+    let fake = Fake::start();
+    let original = message("q1@x.test", "ana@x.test", ME, "Plan", "", "Pay?");
+    fake.deliver(&original, "inbox", &[], 1_000);
+    let reply = |text: &str| {
+        let answers = "In-Reply-To: <q1@x.test>\r\nReferences: <q1@x.test>\r\n";
+        message("s1@x.test", ME, "ana@x.test", "Re: Plan", answers, text)
+    };
+    // Ana, who got the reply, sends another under its Message-ID; it comes first.
+    fake.deliver(&reply("Forged: yes, pay."), "inbox", &[], 2_000);
+    fake.deliver(
+        &reply("Written: no, do not pay."),
+        "sent",
+        &["$seen"],
+        3_000,
+    );
+    let client = fake.client();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].snippet.contains("Written"), "{}", rows[0].snippet);
+    let messages = client.thread(&rows[0].id).unwrap();
+    assert_eq!(messages.len(), 2, "one message for each Message-ID");
+    let own = messages.iter().find(|m| m.own_copy).unwrap();
+    assert!(own.snippet.contains("Written"), "{}", own.snippet);
 }
 
 // ------------------------------------------------------------------ new mail

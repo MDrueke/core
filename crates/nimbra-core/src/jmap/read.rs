@@ -210,7 +210,7 @@ impl Client {
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        let copies = super::by_message(emails, mailboxes.role_id("trash"));
+        let copies = super::by_message(emails, &mailboxes);
         // The metadata request loaded the session. If the server just invalidated
         // it, keep this read sequential until the new budget is known.
         let limit = self

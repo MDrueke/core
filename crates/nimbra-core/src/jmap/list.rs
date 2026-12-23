@@ -575,7 +575,7 @@ pub(crate) fn row(
     mailboxes: &Mailboxes,
     receiver: &crate::mail::Receiver,
 ) -> Summary {
-    let mut groups = super::by_message(emails, mailboxes.role_id("trash"));
+    let mut groups = super::by_message(emails, mailboxes);
     groups.sort_by_key(|copies| copies[0].timestamp_ms());
     let messages: Vec<&Email> = groups.iter().map(|copies| copies[0]).collect();
     let latest = messages.last().copied();

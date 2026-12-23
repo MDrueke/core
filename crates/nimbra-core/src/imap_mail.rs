@@ -4574,7 +4574,7 @@ impl Client {
     }
 
     /// The messages of these copies (a thread's, or one message's), oldest first: one for
-    /// each Message-ID, read from a copy outside Trash when there is one. Blocking
+    /// each Message-ID, read from the copy that ranks highest (`copy_rank`). Blocking
     /// (network, for what is not kept in memory).
     fn read_copies(&self, copies: Vec<(Folder, u32, Entry)>) -> Result<Vec<Message>> {
         self.read_copies_from(copies, &mut HashMap::new())
@@ -8802,14 +8802,29 @@ fn fails_all(error: anyhow::Error) -> Option<anyhow::Error> {
     }
 }
 
-/// One copy of each message of a thread, by Message-ID: not the one in Trash when there is
-/// another.
+/// Which copy of a message is shown, by its folder's role: the one in Sent first, then the
+/// one in Drafts, then any other, the one in Trash last. A message with a copy in Sent is
+/// said to be the user's (`Message::own_copy`), and a Message-ID proves nothing: whoever
+/// got the message can send another with the same one, which must not be read as what the
+/// user wrote. The thread (`one_copy_each`), its row (`summary`) and the row's place in the
+/// list (`shown_at`) all choose by it, so they show the same copy.
+fn copy_rank(role: Role) -> u8 {
+    match role {
+        Role::Sent => 3,
+        Role::Drafts => 2,
+        Role::Trash => 0,
+        _ => 1,
+    }
+}
+
+/// One copy of each message of a thread, by Message-ID: the one that ranks highest
+/// (`copy_rank`), the first of those when several do.
 fn one_copy_each(copies: Vec<(Folder, u32, Entry)>) -> BTreeMap<String, (Folder, u32, Entry)> {
     let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
     for copy in copies {
         let better = chosen
             .get(&copy.2.message_id)
-            .is_none_or(|kept| kept.0.role == Role::Trash && copy.0.role != Role::Trash);
+            .is_none_or(|kept| copy_rank(copy.0.role) > copy_rank(kept.0.role));
         if better {
             chosen.insert(copy.2.message_id.clone(), copy);
         }
@@ -9501,9 +9516,32 @@ fn copy_labels(folder: &Folder, entry: &Entry) -> impl Iterator<Item = String> {
         .chain(tags)
 }
 
-/// A list row from a thread's copies.
+/// Each message of these copies once, by Message-ID, in the order they came: its copy that
+/// ranks highest (`copy_rank`), the first of those when several do, as `one_copy_each`.
+fn shown_copies<'a>(copies: &[(&'a Folder, &'a Entry)]) -> Vec<&'a Entry> {
+    let mut at: HashMap<&'a str, usize> = HashMap::new();
+    let mut chosen: Vec<(u8, &'a Entry)> = Vec::new();
+    for &(folder, entry) in copies {
+        let rank = copy_rank(folder.role);
+        match at.get(entry.message_id.as_str()) {
+            Some(&i) => {
+                if rank > chosen[i].0 {
+                    chosen[i] = (rank, entry);
+                }
+            }
+            None => {
+                at.insert(entry.message_id.as_str(), chosen.len());
+                chosen.push((rank, entry));
+            }
+        }
+    }
+    chosen.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// A list row from a thread's copies: each message's text, sender and time from the copy
+/// its thread shows (`shown_copies`).
 fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
-    let mut messages: Vec<&Entry> = Vec::new();
+    let mut messages: Vec<&Entry> = shown_copies(copies);
     let mut labels_of: HashMap<&str, Vec<String>> = HashMap::new();
     for (folder, entry) in copies {
         let labels = labels_of.entry(&entry.message_id).or_default();
@@ -9511,9 +9549,6 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             if !labels.contains(&label) {
                 labels.push(label);
             }
-        }
-        if !messages.iter().any(|m| m.message_id == entry.message_id) {
-            messages.push(entry);
         }
     }
     // Flags: a message is read or starred if any of its copies is. The account's own copy
@@ -9862,13 +9897,11 @@ impl<'a> Unmade<'a> {
 }
 
 /// The time a row of these copies shows (`summary`'s): its latest message's, each
-/// message's from its first copy.
+/// message's from the copy its thread shows (`shown_copies`).
 fn shown_at(copies: &[(&Folder, &Entry)]) -> i64 {
-    let mut messages = HashSet::new();
-    copies
+    shown_copies(copies)
         .iter()
-        .filter(|(_, entry)| messages.insert(entry.message_id.as_str()))
-        .map(|(_, entry)| entry.timestamp_ms)
+        .map(|entry| entry.timestamp_ms)
         .max()
         .unwrap_or(0)
 }
@@ -15720,12 +15753,12 @@ mod tests {
             .raw
             .lock()
             .unwrap()
-            .push_back((message_key("INBOX", 7, 2), Arc::new(raw.to_vec())));
+            .push_back((message_key("Sent", 7, 3), Arc::new(raw.to_vec())));
         let id = crate::mail::message_row_id(&thread, &message_hash("<b@x>"));
         let message = client.message(&id).unwrap();
-        assert_eq!(message.key, message_key("INBOX", 7, 2));
+        // Its copy in Sent makes it the account's own, as in its thread, and is the one read.
+        assert_eq!(message.key, message_key("Sent", 7, 3));
         assert_eq!(message.address, "ben@example.com");
-        // Its copy in Sent makes it the account's own, as in its thread.
         assert!(message.own_copy);
         // A message not in the thread is gone; a thread's id is no message's.
         let other = crate::mail::message_row_id(&thread, &message_hash("<c@x>"));
@@ -15735,6 +15768,77 @@ mod tests {
                 .is_err_and(|e| crate::mail::is_gone(&e))
         );
         assert!(client.message(&thread).is_err());
+    }
+
+    /// Whoever got a message knows its Message-ID, and can send another under the same one.
+    #[test]
+    fn mail_received_under_a_sent_message_s_id_never_stands_in_for_it() {
+        let client = offline_client();
+        let (folders, thread) = two_messages(&client);
+        let raw = |id: &str, from: &str, text: &str| {
+            let raw = format!(
+                "Message-ID: {id}\r\nFrom: {from}\r\nSubject: Trip\r\n\
+                 Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\r\n{text}\r\n"
+            );
+            Arc::new(raw.into_bytes())
+        };
+        let fetched = HashMap::from([
+            (
+                message_key("INBOX", 7, 1),
+                raw("<a@x>", "Ben <ben@example.com>", "Pay?"),
+            ),
+            (
+                message_key("INBOX", 7, 2),
+                raw("<b@x>", "Me <me@example.com>", "Forged: yes, pay."),
+            ),
+            (
+                message_key("Sent", 7, 3),
+                raw("<b@x>", "Me <me@example.com>", "Written: no, do not pay."),
+            ),
+        ]);
+        let mut copies = client.copies_in(&folders, &thread);
+        for _ in 0..2 {
+            let messages = client
+                .read_copies_from(copies.clone(), &mut fetched.clone())
+                .unwrap();
+            let own = messages.iter().find(|m| m.message_id == "<b@x>").unwrap();
+            assert!(own.own_copy);
+            assert_eq!(own.key, message_key("Sent", 7, 3));
+            assert!(own.snippet.contains("Written"), "{}", own.snippet);
+            // Whichever copy comes first.
+            copies.reverse();
+        }
+    }
+
+    /// The list row shows the copy the thread does: the user's own in Sent, never a
+    /// received one under its Message-ID, whichever folder comes first.
+    #[test]
+    fn a_row_shows_the_sent_copy_of_a_message_not_one_received_under_its_id() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let sent = folder("Sent", Role::Sent);
+        let mut forged = entry("<b@x>", "t", 2, false);
+        forged.snippet = "Forged: yes, pay.".into();
+        forged.from = Person {
+            name: "Mallory".into(),
+            address: "mallory@example.com".into(),
+        };
+        let mut own = entry("<b@x>", "t", 1, true);
+        own.snippet = "Written: no, do not pay.".into();
+        own.from = Person {
+            name: "Me".into(),
+            address: "me@example.com".into(),
+        };
+        for copies in [
+            [(&inbox, &forged), (&sent, &own)],
+            [(&sent, &own), (&inbox, &forged)],
+        ] {
+            let row = summary("t", &copies, false);
+            assert_eq!(row.message_count, 1);
+            assert_eq!(row.snippet, own.snippet);
+            assert_eq!(row.sender_address, "me@example.com");
+            assert_eq!(row.timestamp_ms, 1);
+            assert_eq!(shown_at(&copies), 1);
+        }
     }
 
     #[test]

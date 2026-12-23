@@ -861,9 +861,15 @@ impl Email {
 /// A thread's messages one for each Message-ID, as IMAP and Gmail show them: the copies of
 /// one message (mail sent to oneself is two, one in Sent and one in the Inbox, with the
 /// same Message-ID) are one message, as each provider's messages are known by it in the
-/// app. Each group is a message's copies, in the order they came, the one to read first:
-/// not one in Trash when another is not (`trash`). One without a Message-ID is its own.
-pub(crate) fn by_message<'a>(emails: &'a [Email], trash: Option<&str>) -> Vec<Vec<&'a Email>> {
+/// app. Each group is a message's copies, the one to read first: the user's own
+/// (`Mailboxes::own_copy`) before any other, as a Message-ID proves nothing (whoever got
+/// the message can send another with the same one, which must not be read as what the user
+/// wrote), then one not in Trash before one in Trash, otherwise in the order they came. One
+/// without a Message-ID is its own.
+pub(crate) fn by_message<'a>(
+    emails: &'a [Email],
+    mailboxes: &mapping::Mailboxes,
+) -> Vec<Vec<&'a Email>> {
     let mut groups: Vec<Vec<&Email>> = Vec::new();
     for email in emails {
         let same = email.message_id.as_deref().and_then(|id| {
@@ -876,12 +882,10 @@ pub(crate) fn by_message<'a>(emails: &'a [Email], trash: Option<&str>) -> Vec<Ve
             None => groups.push(vec![email]),
         }
     }
+    let trash = mailboxes.role_id("trash");
     let trashed = |email: &Email| trash.is_some_and(|trash| email.is_in(trash));
     for group in &mut groups {
-        if let Some(at) = group.iter().position(|e| !trashed(e)) {
-            let first = group.remove(at);
-            group.insert(0, first);
-        }
+        group.sort_by_key(|email| (!mailboxes.own_copy(email), trashed(email)));
     }
     groups
 }
