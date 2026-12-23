@@ -109,6 +109,9 @@ pub struct Settings {
     /// Space, at the bottom of a message, opens the next unread conversation (desktop app).
     /// Off unless turned on.
     pub space_next_unread: bool,
+    /// A message's attachments show between its sender and its text, rather than under its
+    /// text (desktop app). Off unless turned on.
+    pub attachments_above: bool,
     /// How often to check Gmail for new mail, in seconds.
     pub check_every: u32,
     /// How long a sent message can still be taken back, in seconds (0: sent at once).
@@ -1276,6 +1279,7 @@ impl Default for Settings {
             recent_searches: Vec::new(),
             mark_read: MarkRead::Open,
             space_next_unread: false,
+            attachments_above: false,
             check_every: 30,
             undo_send: 6,
             quote_replies: true,
@@ -3328,6 +3332,8 @@ mod tests {
         assert!(settings.reader_images);
         // Space moves on to the next unread conversation only when asked to.
         assert!(!settings.space_next_unread);
+        // Attachments show under a message's text until asked to show above it.
+        assert!(!settings.attachments_above);
         // The composer opens in the main window until asked to open in its own.
         assert!(!settings.compose_in_window);
         // The sidebar starts docked until it has been put in auto-hide.

@@ -14,9 +14,10 @@ use crate::error::{NimbraError, Result};
 
 /// The preferences a backup made here leaves out: the Mac's own (its theme, interface
 /// size, language, sidebar, how long it keeps mail, updates, usage counts, its
-/// keyboard's Space moving on to the next unread and composing in a window of its own),
-/// which this app neither shows nor changes. A Mac that imports the file keeps its own for
-/// them (a preference missing from a file leaves the setting as it is).
+/// keyboard's Space moving on to the next unread, where a message's attachments show and
+/// composing in a window of its own), which this app neither shows nor changes. A Mac that
+/// imports the file keeps its own for them (a preference missing from a file leaves the
+/// setting as it is).
 const MAC_ONLY: &[&str] = &[
     "theme",
     "theme_colors",
@@ -32,6 +33,7 @@ const MAC_ONLY: &[&str] = &[
     "auto_update",
     "notification_pictures",
     "space_next_unread",
+    "attachments_above",
     "compose_in_window",
 ];
 

@@ -473,6 +473,7 @@ preferences! {
     sidebar_auto_hide: bool,
     mark_read: MarkRead,
     space_next_unread: bool,
+    attachments_above: bool,
     check_every: u32,
     undo_send: u32,
     quote_replies: bool,
@@ -1409,6 +1410,7 @@ mod tests {
                 "theme": "sepia",
                 "mark_read": "never",
                 "space_next_unread": true,
+                "attachments_above": true,
                 "compose_in_window": true,
                 "collapsed": ["labels", "", "labels", "a\u{7}b"],
                 "sidebar_order": { "labels:a": ["x"], "split": ["one"] },
@@ -1433,6 +1435,7 @@ mod tests {
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
         assert!(into.space_next_unread);
+        assert!(into.attachments_above);
         assert!(into.compose_in_window);
         assert_eq!(into.collapsed, ["labels"]);
         // Only the shared sections' order comes from the preferences.
