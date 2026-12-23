@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.119] - 2026-12-23
+
 ### Breaking
 - **`Mailbox.Priority` and `Mailbox.Other`**, two new cases for an inbox divided into Important and Other. A Swift `switch` over `Mailbox` that lists every case needs them, and so does a Kotlin `when` without an `else`. Neither is ever listed until the app sets `EngineConfig.inbox_categories`. See Added.
 - `Settings` has a new public field, `sort_on_gmail`, so code that builds one with a struct literal must add it (or use `..Default::default()`).
