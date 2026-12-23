@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.116] - 2026-12-23
+
 ### Breaking
 - `MailStore::page`, `page_of`, `mailstore::page`, `messages_page` and `initial_page` list every row without its messages: `Row::loaded` is false and `body`, `earlier`, `header` and `html` are empty, also when the messages are kept. An app reads them when a row is opened, with `MailStore::thread_listed`. Each page read, decrypted and parsed the whole text of every conversation on it, at every check: a page of 500 took 22 ms and takes 0.6 ms. `listing::Row` has a new field, `decrypted_preview`. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
