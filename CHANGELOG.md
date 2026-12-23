@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.118] - 2026-12-23
+
 ### Breaking
 - **`NimbraError.Protection` and `NimbraError.KeyImport`**, two new cases (Kotlin: `NimbraException.Protection`, `KeyImport`). A Swift `switch` over `NimbraError` that lists every case needs them (iOS: `MailError.init`); Kotlin's `when` with an `else` needs nothing. See Added.
 - `Settings` has a new public field, `attachments_above`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
