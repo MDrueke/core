@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.115] - 2026-12-23
+
 ### Breaking
 - `jmap::Discovered` has a new field, `foreign`: code that builds one field by field adds it (`None` for a server of the address's own organisation). Its `session_url` is now where the redirects of the place that answered ended, not the `.well-known/jmap` URL asked. The Swift API's `JmapDiscovery` gains `foreignHost` with a default of `nil`, so code that builds one still compiles.
 
