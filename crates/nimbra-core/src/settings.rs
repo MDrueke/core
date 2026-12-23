@@ -606,6 +606,12 @@ pub struct AccountRef {
     /// server marks (`Mailboxes`). Set with `Mailboxes::set`.
     #[serde(default, skip_serializing_if = "Mailboxes::is_empty")]
     pub mailboxes: Mailboxes,
+    /// The address new mail starts from, as chosen in Settings: the account's own address
+    /// or one of its aliases. Empty follows the provider (Gmail's default "Send mail as",
+    /// else the own address), and so does a choice that is no longer one of its addresses.
+    /// Read it with `default_from`, set it with `set_default_from`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_from: String,
 }
 
 /// A named group of accounts (`Settings::spaces`). A scope, not a partition: each account
@@ -1042,16 +1048,44 @@ impl AccountRef {
             .find(|a| a.address.eq_ignore_ascii_case(address))
     }
 
-    /// Who a new message starts from: the alias Gmail starts new mail from, as From says
-    /// it (with its name). `None`: the account's own address.
+    /// Who a new message starts from, as From says it (with its name): the address chosen
+    /// in Settings (`set_default_from`), else the alias Gmail starts new mail from. `None`:
+    /// the account's own address.
     pub fn default_from(&self) -> Option<crate::mail::Person> {
-        self.aliases
-            .iter()
-            .find(|a| a.gmail_default)
+        let chosen = self.default_from.trim();
+        let alias = if chosen.is_empty() {
+            None
+        } else if chosen.eq_ignore_ascii_case(self.email.trim()) {
+            return None;
+        } else {
+            self.alias(chosen)
+        };
+        alias
+            .or_else(|| self.aliases.iter().find(|a| a.gmail_default))
             .map(|a| crate::mail::Person {
                 name: a.name.clone(),
                 address: a.address.clone(),
             })
+    }
+
+    /// Chooses the address new mail starts from (`default_from`): the account's own
+    /// address or one of its aliases, in any case. `None` goes back to the provider's
+    /// (Gmail's default, else the own address). Whether it was taken: an address that is
+    /// neither is refused.
+    pub fn set_default_from(&mut self, address: Option<&str>) -> bool {
+        let Some(address) = address.map(str::trim) else {
+            self.default_from.clear();
+            return true;
+        };
+        let address = if address.eq_ignore_ascii_case(self.email.trim()) {
+            self.email.trim().to_string()
+        } else if let Some(alias) = self.alias(address) {
+            alias.address.clone()
+        } else {
+            return false;
+        };
+        self.default_from = address;
+        true
     }
 
     /// Where replies to mail sent from `from` (an alias, or `None` for the account's own
@@ -1110,12 +1144,16 @@ impl AccountRef {
     }
 
     /// Takes an alias away (any case), whichever its source: a Gmail one comes back at the
-    /// next refresh while Gmail still lists it. Whether there was one.
+    /// next refresh while Gmail still lists it. New mail no longer starts from it when it
+    /// was chosen to (`set_default_from`). Whether there was one.
     pub fn remove_alias(&mut self, address: &str) -> bool {
         let address = address.trim();
         let before = self.aliases.len();
         self.aliases
             .retain(|a| !a.address.eq_ignore_ascii_case(address));
+        if self.default_from.trim().eq_ignore_ascii_case(address) {
+            self.default_from.clear();
+        }
         self.aliases.len() != before
     }
 
@@ -2538,6 +2576,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -3476,6 +3515,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     nickname: String::new(),
                     color: None,
                     id: String::new(),
@@ -3491,6 +3531,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     nickname: String::new(),
                     color: None,
                     id: "bbbbbbbbbbbb".into(),
@@ -3685,6 +3726,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: "g".into(),
@@ -3895,6 +3937,78 @@ mod tests {
             .unwrap();
         assert_eq!(settings.default_signature("g").map(|s| &s.id), Some(&id));
         assert_eq!(settings.alias_signature_choice("g", "luan@gmail.com"), None);
+    }
+
+    #[test]
+    fn a_new_message_starts_from_the_address_chosen_for_it() {
+        let mut account = microsoft_account();
+        account.add_alias("Me@Example.com", "Me").unwrap();
+        account.add_alias("other@example.com", "").unwrap();
+        assert_eq!(account.default_from(), None);
+
+        // An alias, in any case: it keeps the alias's own spelling and name.
+        assert!(account.set_default_from(Some(" me@EXAMPLE.com ")));
+        assert_eq!(account.default_from, "Me@Example.com");
+        let from = account.default_from().unwrap();
+        assert_eq!(
+            (from.name.as_str(), from.address.as_str()),
+            ("Me", "Me@Example.com")
+        );
+
+        // Neither the own address nor an alias: refused, the choice stays.
+        assert!(!account.set_default_from(Some("stranger@example.com")));
+        assert_eq!(account.default_from().unwrap().address, "Me@Example.com");
+
+        // Kept in the settings file, and read back.
+        let json = serde_json::to_string(&account).unwrap();
+        let back: AccountRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.default_from().unwrap().address, "Me@Example.com");
+
+        // Removing the alias drops the choice: added again, it is not the default.
+        assert!(account.remove_alias("me@example.com"));
+        assert_eq!(account.default_from, "");
+        account.add_alias("me@example.com", "").unwrap();
+        assert_eq!(account.default_from(), None);
+
+        // The own address, and back to the provider's.
+        assert!(account.set_default_from(Some("other@example.com")));
+        assert!(account.set_default_from(Some("ME@contoso.com")));
+        assert_eq!(account.default_from(), None);
+        assert!(account.set_default_from(None));
+        assert_eq!(account.default_from, "");
+        // Nothing is written for no choice, as an older file has it.
+        let json = serde_json::to_value(&account).unwrap();
+        assert!(json.get("default_from").is_none());
+    }
+
+    #[test]
+    fn a_choice_wins_over_gmails_default_and_one_gone_falls_back_to_it() {
+        let mut account = gmail_account();
+        account.set_gmail_aliases(&[
+            alias("a@example.com", "", AliasSource::Gmail),
+            Alias {
+                gmail_default: true,
+                ..alias("b@example.com", "", AliasSource::Gmail)
+            },
+        ]);
+        assert!(account.set_default_from(Some("a@example.com")));
+        assert_eq!(account.default_from().unwrap().address, "a@example.com");
+        // The own address over Gmail's default alias.
+        assert!(account.set_default_from(Some("luan@gmail.com")));
+        assert_eq!(account.default_from(), None);
+        // A chosen alias Gmail no longer lists: Gmail's default again, and the choice is
+        // kept for when it is listed again.
+        assert!(account.set_default_from(Some("a@example.com")));
+        account.set_gmail_aliases(&[Alias {
+            gmail_default: true,
+            ..alias("b@example.com", "", AliasSource::Gmail)
+        }]);
+        assert_eq!(account.default_from().unwrap().address, "b@example.com");
+        account.set_gmail_aliases(&[
+            alias("a@example.com", "", AliasSource::Gmail),
+            alias("b@example.com", "", AliasSource::Gmail),
+        ]);
+        assert_eq!(account.default_from().unwrap().address, "a@example.com");
     }
 
     #[test]
@@ -4204,6 +4318,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),
