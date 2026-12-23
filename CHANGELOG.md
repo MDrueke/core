@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.121] - 2026-12-23
+
 ### Fixed
 - A row read from the store no longer takes another message's Message-ID for its latest message's (`Row::latest_message_id`) when the server's list gave none. Since 0.1.120 it could be any message of the conversation, and the row looked changed once its messages were read.
 
