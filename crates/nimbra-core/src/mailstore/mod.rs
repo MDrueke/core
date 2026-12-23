@@ -2356,6 +2356,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
             has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),
+            shapes: Vec::new(),
         },
         recipient,
     })

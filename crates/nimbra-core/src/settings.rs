@@ -37,6 +37,14 @@ pub struct Settings {
     /// them all on.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub off_accounts: std::collections::BTreeSet<String>,
+    /// By local account id, the inbox categories an account was set to show
+    /// (`categories`). One not in it has its default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inbox_categories: std::collections::BTreeMap<String, CategoryStyle>,
+    /// Local account ids whose inbox notifies only for its important categories
+    /// (`notifies_only`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub important_only: std::collections::BTreeSet<String>,
     /// Which new mail notifies: the inboxes', or the user's own folders' and labels' too.
     pub notify_about: NotifyAbout,
     /// Open mail in its original formatting (the web view) rather than the reader.
@@ -353,6 +361,19 @@ impl PictureSize {
             Self::Large => 96,
         }
     }
+}
+
+/// How an account's inbox is divided (`listing::split_mailboxes`). Gmail's are its own
+/// categories; another account's are sorted on this device (`sorting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CategoryStyle {
+    /// The inbox alone.
+    Off,
+    /// People, Notifications and Newsletters.
+    Categories,
+    /// Important and Other. Saved as "importantother".
+    ImportantOther,
 }
 
 /// Which new mail notifies.
@@ -1252,6 +1273,8 @@ impl Default for Settings {
             notifications: true,
             muted_accounts: Default::default(),
             off_accounts: Default::default(),
+            inbox_categories: Default::default(),
+            important_only: Default::default(),
             original_view: true,
             load_images: true,
             reader_images: true,
@@ -1457,6 +1480,33 @@ impl Settings {
     /// check, list, count, notify about and send from.
     pub fn on_accounts(&self) -> impl Iterator<Item = &AccountRef> {
         self.accounts.iter().filter(|a| !self.is_off(&a.id))
+    }
+
+    /// The account's inbox categories (`inbox_categories`): by default Gmail's own, and
+    /// none for an account that would have them sorted on this device.
+    pub fn categories(&self, account: &AccountRef) -> CategoryStyle {
+        self.inbox_categories
+            .get(&account.id)
+            .copied()
+            .unwrap_or(match account.kind() {
+                crate::accounts::Kind::Gmail => CategoryStyle::Categories,
+                _ => CategoryStyle::Off,
+            })
+    }
+
+    /// Which of the account's inbox mail notifies (`notifying::important`): with
+    /// `important_only`, its categories' important ones; otherwise all of it (`Off`).
+    pub fn notifies_only(&self, account: &AccountRef) -> CategoryStyle {
+        if self.important_only.contains(&account.id) {
+            self.categories(account)
+        } else {
+            CategoryStyle::Off
+        }
+    }
+
+    /// Whether the account's inbox is divided into categories (`categories`).
+    pub fn has_split(&self, account: &AccountRef) -> bool {
+        self.categories(account) != CategoryStyle::Off
     }
 
     /// Whether the account was turned off (`accounts::turn_off`).
@@ -2488,6 +2538,30 @@ mod tests {
             accounts: vec![account("a"), account("b"), account("c")],
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn important_only_follows_each_accounts_categories() {
+        let mut settings = three();
+        settings.important_only.insert("a".into());
+        settings.important_only.insert("b".into());
+        settings
+            .inbox_categories
+            .insert("b".into(), CategoryStyle::Off);
+        let only: Vec<CategoryStyle> = settings
+            .accounts
+            .iter()
+            .map(|a| settings.notifies_only(a))
+            .collect();
+        assert_eq!(
+            only,
+            [
+                CategoryStyle::Categories,
+                CategoryStyle::Off,
+                CategoryStyle::Off
+            ],
+            "categories off, or the switch off: the whole inbox"
+        );
     }
 
     fn ids<'a>(accounts: impl Iterator<Item = &'a AccountRef>) -> Vec<&'a str> {

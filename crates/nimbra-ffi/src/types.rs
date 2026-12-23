@@ -1471,11 +1471,14 @@ impl Mailbox {
             mail::View::AllMail => Mailbox::AllMail,
             mail::View::Spam => Mailbox::Spam,
             mail::View::Trash => Mailbox::Trash,
-            // Sent later from the Mac only: iOS has no Scheduled.
+            // Sent later from the Mac only: iOS has no Scheduled, nor the Split Inbox's
+            // Important & Other style.
             mail::View::Every(_)
             | mail::View::Search
             | mail::View::Label(_)
-            | mail::View::Scheduled => return None,
+            | mail::View::Scheduled
+            | mail::View::Priority
+            | mail::View::Other => return None,
         })
     }
 

@@ -794,6 +794,7 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         "CATEGORY_UPDATES",
         "CATEGORY_PROMOTIONS",
         "CATEGORY_SOCIAL",
+        "CATEGORY_FORUMS",
     ]
     .into_iter()
     .chain(labels)
@@ -1251,7 +1252,13 @@ pub fn kept_thread(store: &crate::store::Store, thread_id: &str) -> Option<Row> 
 pub fn inbox_like(view: View) -> bool {
     matches!(
         view.base(),
-        View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social
+        View::Inbox
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority
     )
 }
 
@@ -1358,26 +1365,25 @@ pub fn labels_by_name<'a>(
     named
 }
 
-/// The Split Inbox, in its default order: the inbox and Gmail's four categories. An account
-/// with its own servers (IMAP) has none: its server has no categories.
-pub fn split_mailboxes(own_servers: bool) -> Vec<View> {
-    if own_servers {
-        return Vec::new();
+/// The inbox and its categories, in their default order, in an account's `style`
+/// (`Settings::categories`): none when it has none.
+pub fn split_mailboxes(style: crate::settings::CategoryStyle) -> Vec<View> {
+    match style {
+        crate::settings::CategoryStyle::Off => Vec::new(),
+        crate::settings::CategoryStyle::Categories => {
+            vec![View::Inbox, View::Primary, View::Updates, View::Promotions]
+        }
+        crate::settings::CategoryStyle::ImportantOther => {
+            vec![View::Inbox, View::Priority, View::Other]
+        }
     }
-    vec![
-        View::Inbox,
-        View::Primary,
-        View::Updates,
-        View::Promotions,
-        View::Social,
-    ]
 }
 
-/// The other mailboxes, in their default order. An account with its own servers lists its
-/// inbox here (it has no split), and has no Important.
-pub fn mailboxes(own_servers: bool) -> Vec<View> {
+/// The other mailboxes, in their default order. An account without a Split Inbox lists its
+/// inbox here; one with its own servers has no Important.
+pub fn mailboxes(own_servers: bool, split: bool) -> Vec<View> {
     let mut views = Vec::new();
-    if own_servers {
+    if !split {
         views.push(View::Inbox);
     }
     views.push(View::Starred);
@@ -1418,19 +1424,28 @@ pub fn all_inboxes_count(listed: usize) -> usize {
 }
 
 /// Whether an account takes part in every account's `view`: Gmail's own mailboxes leave
-/// out the accounts with their own servers (IMAP).
-pub fn takes_part(view: View, own_servers: bool) -> bool {
-    !(own_servers && view.gmail_only())
+/// out the accounts with their own servers (IMAP), but for the Split Inbox's in an account
+/// that has one (`split`).
+pub fn takes_part(view: View, own_servers: bool, split: bool) -> bool {
+    match view.base() {
+        View::Primary
+        | View::Updates
+        | View::Promotions
+        | View::Social
+        | View::Other
+        | View::Priority => split,
+        _ => !(own_servers && view.gmail_only()),
+    }
 }
 
 /// The label a mailbox's sidebar count is read from, and whether it counts every thread
-/// (Drafts) rather than the unread ones. `None` for those without a count.
+/// (Drafts) rather than the unread ones. `None` for those without a count, and for the
+/// inbox categories that are several labels' (Notifications, Important, Other).
 pub fn count_of(view: View, label_id: Option<&str>) -> Option<(String, bool)> {
     let unread = |id: &str| Some((id.to_string(), false));
     match view.base() {
         View::Inbox => unread("INBOX"),
         View::Primary => unread("CATEGORY_PERSONAL"),
-        View::Updates => unread("CATEGORY_UPDATES"),
         View::Promotions => unread("CATEGORY_PROMOTIONS"),
         View::Social => unread("CATEGORY_SOCIAL"),
         View::Label(_) => label_id.and_then(unread),
@@ -2182,6 +2197,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -2233,6 +2249,7 @@ mod tests {
             View::Updates,
             View::Promotions,
             View::Social,
+            View::Other,
             View::Starred,
             View::Snoozed,
             View::Reminders,
@@ -2257,11 +2274,60 @@ mod tests {
     }
 
     #[test]
+    fn the_inbox_has_three_categories_or_important_and_other() {
+        use crate::settings::CategoryStyle;
+        let labels = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert!(split_mailboxes(CategoryStyle::Off).is_empty());
+        assert_eq!(
+            split_mailboxes(CategoryStyle::Categories),
+            [View::Inbox, View::Primary, View::Updates, View::Promotions]
+        );
+        assert_eq!(
+            split_mailboxes(CategoryStyle::ImportantOther),
+            [View::Inbox, View::Priority, View::Other]
+        );
+        // Notifications: Gmail's Updates, Forums and Social.
+        for category in ["CATEGORY_UPDATES", "CATEGORY_FORUMS", "CATEGORY_SOCIAL"] {
+            assert_eq!(
+                View::Updates.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+        }
+        for category in ["CATEGORY_PERSONAL", "CATEGORY_UPDATES"] {
+            assert_eq!(
+                View::Priority.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+            assert_eq!(
+                View::Other.holds(&labels(&["INBOX", category]), None),
+                Some(false)
+            );
+        }
+        for category in ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"] {
+            assert_eq!(
+                View::Other.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+        }
+        // Not sorted yet, or archived: in neither part.
+        assert_eq!(View::Other.holds(&labels(&["INBOX"]), None), Some(false));
+        assert_eq!(
+            View::Other.holds(&labels(&["CATEGORY_UPDATES"]), None),
+            Some(false)
+        );
+        assert!(takes_part(View::every(View::Other), true, true));
+        assert!(!takes_part(View::every(View::Other), true, false));
+    }
+
+    #[test]
     fn gmails_own_mailboxes_leave_out_accounts_with_their_own_servers() {
         for view in [View::Primary, View::Social, View::Important] {
-            assert!(takes_part(View::every(view), false));
-            assert!(!takes_part(View::every(view), true));
+            assert!(takes_part(View::every(view), false, true));
+            assert!(!takes_part(View::every(view), true, false));
         }
+        // A Split Inbox sorted on this device takes part in its mailboxes, not Important.
+        assert!(takes_part(View::every(View::Social), true, true));
+        assert!(!takes_part(View::every(View::Important), true, true));
         for view in [
             View::Inbox,
             View::Trash,
@@ -2269,7 +2335,7 @@ mod tests {
             View::Drafts,
             View::Snoozed,
         ] {
-            assert!(takes_part(View::every(view), true));
+            assert!(takes_part(View::every(view), true, false));
         }
     }
 

@@ -107,6 +107,8 @@ impl View {
             View::Updates => 2,
             View::Promotions => 3,
             View::Social => 4,
+            View::Other => 17,
+            View::Priority => 18,
             View::Starred => 5,
             View::Snoozed => 6,
             View::Reminders => 15,
@@ -142,6 +144,8 @@ impl View {
             14 => View::Trash,
             15 => View::Reminders,
             16 => View::Scheduled,
+            17 => View::Other,
+            18 => View::Priority,
             100..10_000 => View::Label(number - 100),
             _ => View::Inbox,
         }
@@ -152,7 +156,13 @@ impl View {
     pub fn gmail_only(self) -> bool {
         matches!(
             self.base(),
-            View::Primary | View::Updates | View::Promotions | View::Social | View::Important
+            View::Primary
+                | View::Updates
+                | View::Promotions
+                | View::Social
+                | View::Other
+                | View::Priority
+                | View::Important
         )
     }
 
@@ -167,9 +177,19 @@ impl View {
             View::Every(_) => return None,
             View::Inbox => has("INBOX"),
             View::Primary => has("INBOX") && has("CATEGORY_PERSONAL"),
-            View::Updates => has("INBOX") && has("CATEGORY_UPDATES"),
+            View::Updates => {
+                has("INBOX")
+                    && (has("CATEGORY_UPDATES") || has("CATEGORY_FORUMS") || has("CATEGORY_SOCIAL"))
+            }
             View::Promotions => has("INBOX") && has("CATEGORY_PROMOTIONS"),
             View::Social => has("INBOX") && has("CATEGORY_SOCIAL"),
+            View::Priority => has("INBOX") && (has("CATEGORY_PERSONAL") || has("CATEGORY_UPDATES")),
+            View::Other => {
+                has("INBOX")
+                    && !has("CATEGORY_PERSONAL")
+                    && !has("CATEGORY_UPDATES")
+                    && labels.iter().any(|l| l.starts_with("CATEGORY_"))
+            }
             View::Starred => has("STARRED"),
             View::Drafts => has("DRAFT"),
             View::Sent => has("SENT"),
@@ -224,9 +244,13 @@ impl View {
     /// mailboxes that are searches).
     fn own_label<'a>(&self, label_id: Option<&'a str>) -> Option<&'a str> {
         match self {
-            View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social => {
-                Some("INBOX")
-            }
+            View::Inbox
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority => Some("INBOX"),
             View::Starred => Some("STARRED"),
             View::Drafts => Some("DRAFT"),
             View::Sent => Some("SENT"),
@@ -1946,11 +1970,17 @@ pub enum View {
     /// `View::ALL_INBOXES`, every account's Inbox.
     Every(usize),
     Inbox,
-    /// Gmail's inbox categories.
+    /// The inbox categories (`CategoryStyle::Categories`): People (Gmail's Primary),
+    /// Notifications (Gmail's Updates, Forums and Social together), Newsletters (Gmail's
+    /// Promotions). Social is Gmail's alone, in no list of mailboxes.
     Primary,
     Updates,
     Promotions,
     Social,
+    /// In the Important & Other style (`CategoryStyle::ImportantOther`): Important, the
+    /// inbox's People and its one-off system mail (Gmail's Updates); Other, the rest.
+    Priority,
+    Other,
     /// One of the user's own labels, by position in the fetched label list.
     Label(usize),
     /// Results of a search; the query travels alongside.
@@ -2262,6 +2292,11 @@ pub struct Summary {
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
     pub people: Vec<Met>,
+    /// What each message's headers say it is (`sorting::shape`), for the Split Inbox of an
+    /// account whose server has no categories (`sorting::sort`). Not kept with the row: its
+    /// category is. `None` for one whose headers are not read yet.
+    #[serde(skip)]
+    pub shapes: Vec<Option<crate::sorting::Shape>>,
 }
 
 /// The people of one message, for address suggestions (`contacts.rs`).
@@ -2658,6 +2693,23 @@ pub trait Provider: Send + Sync {
     }
     /// Forgets the list rows kept in memory.
     fn forget_rows(&self);
+    /// Sorts the inbox into the Split Inbox with what the account knows of people
+    /// (`sorting::sort`), where the server has no categories of its own (IMAP, JMAP). The
+    /// default does nothing.
+    fn sort_with(&self, _contacts: &std::sync::Arc<crate::contacts::Contacts>) {}
+    /// Whether the account's Split Inbox is on (`Settings::has_split`): off until told, and
+    /// only then does a provider do what costs requests or changes mail for it. JMAP reads
+    /// and sorts inbox pages, IMAP reads the headers of an inbox indexed before again, and
+    /// Gmail moves automated mail out of its Primary. The default does nothing.
+    fn sort_inbox(&self, _on: bool) {}
+    /// The Split Inbox category the user put a sender in (bare address), if any.
+    fn chosen_category(&self, _address: &str) -> Option<crate::sorting::Category> {
+        None
+    }
+    /// Puts a sender in a Split Inbox category, or back to the one their mail says
+    /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
+    /// again (the change feed tells of them).
+    fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since

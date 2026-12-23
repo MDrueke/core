@@ -35,7 +35,8 @@
 //! - `contacts`, `blocking`, `signature`, `signature_images`, `signature_pictures`,
 //!   `settings`, `mailto`,
 //!   `signin_page`: address suggestions, blocked senders, signatures, preferences, email
-//!   links and the page a desktop sign-in ends on.
+//!   links and the page a desktop sign-in ends on. `sorting`: the Split Inbox for an
+//!   account whose server has no categories (IMAP), sorted on this device.
 //! - `links`: links to an email by its Message-ID (`nimbra://message/…`, as Apple Mail's
 //!   `message://`), found again through the store's index and each provider
 //!   (`docs/links.md`).
@@ -100,6 +101,7 @@ pub mod smime;
 pub mod smtp;
 pub mod snooze;
 pub mod snooze_text;
+pub mod sorting;
 pub mod store;
 pub mod svg;
 pub mod system_contacts;

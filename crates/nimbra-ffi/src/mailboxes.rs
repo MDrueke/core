@@ -44,11 +44,17 @@ impl Engine {
                 color: None,
             })
         };
-        let mut entries: Vec<MailboxEntry> = listing::split_mailboxes(own_servers)
+        // The app has no inbox categories sorted on the device yet (`sorting`): Gmail's alone.
+        let style = if own_servers {
+            nimbra_core::settings::CategoryStyle::Off
+        } else {
+            nimbra_core::settings::CategoryStyle::Categories
+        };
+        let mut entries: Vec<MailboxEntry> = listing::split_mailboxes(style)
             .into_iter()
             .filter_map(|view| entry(view, MailboxSection::Split))
             .chain(
-                listing::mailboxes(own_servers)
+                listing::mailboxes(own_servers, !own_servers)
                     .into_iter()
                     .filter_map(|view| entry(view, MailboxSection::Mailboxes)),
             )
@@ -230,7 +236,11 @@ impl Engine {
         let view = every_view(&mailbox)?;
         let mut all: Vec<Row> = Vec::new();
         for account in self.listed_accounts() {
-            if !listing::takes_part(view, account.kind != AccountKind::Gmail) {
+            if !listing::takes_part(
+                view,
+                account.kind != AccountKind::Gmail,
+                account.kind == AccountKind::Gmail,
+            ) {
                 continue;
             }
             // One that cannot be opened (signed out, or removed meanwhile) is left out.
@@ -269,7 +279,11 @@ impl Engine {
         let count = listing::all_inboxes_count(per_account as usize);
         let mut opened = Vec::new();
         for account in self.listed_accounts() {
-            if listing::takes_part(view, account.kind != AccountKind::Gmail) {
+            if listing::takes_part(
+                view,
+                account.kind != AccountKind::Gmail,
+                account.kind == AccountKind::Gmail,
+            ) {
                 opened.push((account.id.clone(), self.connect(&account.id)));
             }
         }

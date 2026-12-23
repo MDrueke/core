@@ -18,7 +18,10 @@ use super::mapping::Mailboxes;
 use super::{
     Batch, Client, Email, ROW, back, checked_thread, email_get, emails_in, ids_in, refused_for,
 };
+use crate::contacts::Contacts;
 use crate::mail::{Met, Person, SearchCount, Summary, View};
+use crate::sorting::Knows;
+use std::sync::Arc;
 
 /// Messages of a page of people (`people_page`).
 const PEOPLE_PAGE: usize = 200;
@@ -155,7 +158,7 @@ impl Client {
         limit: usize,
         page: Option<&str>,
     ) -> Result<(Vec<Summary>, Option<String>)> {
-        let (offset, anchor) = query::cursor(page)?;
+        query::cursor(page)?;
         let mailboxes = self.mailboxes()?;
         let Some(filter) = mailboxes.filter(view, label_id)? else {
             return Ok((Vec::new(), None));
@@ -166,12 +169,32 @@ impl Client {
         {
             return Ok(found);
         }
+        let (rows, _, next) = self.read_page(view, label_id, limit, page, page.is_none())?;
+        Ok((rows, next))
+    }
+
+    /// A page as `page` reads it, never from the kept first page, with the token for the
+    /// page after each of its rows; the first page is kept when `keep`. Blocking (network:
+    /// as `page`).
+    fn read_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        limit: usize,
+        page: Option<&str>,
+        keep: bool,
+    ) -> Result<(Vec<Summary>, Vec<String>, Option<String>)> {
+        let (offset, anchor) = query::cursor(page)?;
+        let mailboxes = self.mailboxes()?;
+        let Some(filter) = mailboxes.filter(view, label_id)? else {
+            return Ok((Vec::new(), Vec::new(), None));
+        };
         let account = self.account_id()?;
         let mut batch = Batch::new();
         // The page and the one past it, which says whether there is more, are read at once.
         let mut args = json!({ "accountId": account, "filter": filter, "sort": newest_first(),
             "collapseThreads": true, "position": offset, "limit": limit + 1 });
-        if page.is_none() {
+        if keep {
             // Only a first page is kept (`remember_query`), and keeping it needs the total.
             args["calculateTotal"] = json!(true);
         }
@@ -203,7 +226,7 @@ impl Client {
         let answer = match answers.of(&query, "Email/query") {
             Err(error) if anchor.is_some() && refused_for(&error, "anchorNotFound") => {
                 // Read again from the position, once: that page is not anchored.
-                return self.page(view, label_id, limit, Some(&offset.to_string()));
+                return self.read_page(view, label_id, limit, Some(&offset.to_string()), keep);
             }
             answer => answer?,
         };
@@ -217,12 +240,13 @@ impl Client {
             .into_iter()
             .map(|email| (email.id, email.thread_id))
             .collect();
-        let mut order: Vec<String> = Vec::new();
-        for id in matched.iter().take(limit) {
+        // Each thread, and the token for what follows it.
+        let mut order: Vec<(String, String)> = Vec::new();
+        for (at, id) in matched.iter().take(limit).enumerate() {
             if let Some(thread) = thread_of.get(id)
-                && !order.contains(thread)
+                && !order.iter().any(|(t, _)| t == thread)
             {
-                order.push(thread.clone());
+                order.push((thread.clone(), query::token(id, position + at + 1)));
             }
         }
         let emails = match answers.of(&emails, "Email/get") {
@@ -243,14 +267,17 @@ impl Client {
         }
         let recipient = matches!(view.base(), View::Sent | View::Drafts);
         let receiver = self.receiver();
-        let rows: Vec<Summary> = order
+        let (rows, tokens): (Vec<Summary>, Vec<String>) = order
             .iter()
-            .filter_map(|id| {
+            .filter_map(|(id, token)| {
                 let emails = by_thread.get(id.as_str())?;
-                Some(row(id, emails, recipient, &mailboxes, &receiver))
+                Some((
+                    row(id, emails, recipient, &mailboxes, &receiver),
+                    token.clone(),
+                ))
             })
-            .collect();
-        if page.is_none() {
+            .unzip();
+        if keep {
             // The rows are as new as the state of the first `Email/get`, read before them.
             for email in &emails {
                 thread_of.insert(email.id.clone(), email.thread_id.clone());
@@ -267,7 +294,7 @@ impl Client {
         } else {
             None
         };
-        Ok((rows, next))
+        Ok((rows, tokens, next))
     }
 
     /// A page of a mailbox's messages, one row each (`Provider::messages_page`): one
@@ -483,6 +510,150 @@ impl Client {
             .collect();
         let next = (found == PEOPLE_PAGE).then(|| (offset + PEOPLE_PAGE).to_string());
         Ok((people, next))
+    }
+}
+
+/// Inbox pages read at most for one page of a Split Inbox mailbox (`Client::category_page`).
+const CATEGORY_READS: usize = 10;
+
+/// The most senders `Client::senders` remembers before it starts again.
+const SENDERS_KEPT: usize = 5_000;
+/// Unread inbox threads read at most to count the Split Inbox (`Client::category_counts`).
+const CATEGORY_COUNTED: usize = 200;
+
+// The Split Inbox (`sorting`): JMAP servers have no categories, so the inbox's threads are
+// put in theirs here, and a category is the inbox's threads in it.
+impl Client {
+    /// The contacts that sort the inbox, when `view` is a Split Inbox mailbox and the
+    /// account's is on (`Provider::sort_inbox`). A shared account's mail is never in one.
+    pub(super) fn sorts(&self, view: View) -> Option<&Arc<Contacts>> {
+        let category = matches!(
+            view.base(),
+            View::Primary
+                | View::Updates
+                | View::Promotions
+                | View::Social
+                | View::Other
+                | View::Priority
+        );
+        let on = self.split.load(std::sync::atomic::Ordering::Relaxed);
+        self.contacts
+            .get()
+            .filter(|_| category && on && self.scope.is_none())
+    }
+
+    /// The rows, each inbox one in its category (`sorting::sort`) once the account sorts.
+    pub(super) fn sorted(&self, mut rows: Vec<Summary>) -> Vec<Summary> {
+        if let Some(contacts) = self.contacts.get() {
+            for row in &mut rows {
+                crate::sorting::sort(row, contacts.as_ref());
+            }
+            self.note_senders(&rows);
+        }
+        rows
+    }
+
+    /// Remembers whose mail each inbox row holds (`Client::senders`), up to `SENDERS_KEPT`.
+    pub(super) fn note_senders(&self, rows: &[Summary]) {
+        let mut senders = self.senders.lock().unwrap();
+        if senders.len() > SENDERS_KEPT {
+            senders.clear();
+        }
+        for row in rows
+            .iter()
+            .filter(|row| row.labels.iter().any(|l| l == "INBOX"))
+        {
+            for sender in &row.senders {
+                let sender = sender.trim().to_lowercase();
+                senders.entry(sender).or_default().insert(row.id.clone());
+            }
+        }
+    }
+
+    /// Whether a kept index was sorted by another `sorting::VERSION`: it is marked as sorted
+    /// now, and where the inbox is sorted the app lists every mailbox afresh once, so the
+    /// rows it keeps take this version's categories.
+    pub(super) fn sorted_anew(&self) -> bool {
+        if self.contacts.get().is_none() {
+            return false;
+        }
+        let anew = {
+            let mut index = self.index.lock().unwrap();
+            if index.sorted == crate::sorting::VERSION {
+                return false;
+            }
+            index.sorted = crate::sorting::VERSION;
+            self.split.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        self.save_index();
+        anew
+    }
+
+    /// A page of a Split Inbox mailbox: inbox pages read until `limit` of their threads are
+    /// in `view`, at most `CATEGORY_READS` at a time. The token goes on after the last row
+    /// listed, or after the last page read. Blocking (network: a request per inbox page).
+    pub(super) fn category_page(
+        &self,
+        view: View,
+        limit: usize,
+        page: Option<&str>,
+        knows: &impl Knows,
+    ) -> Result<(Vec<Summary>, Option<String>)> {
+        let limit = self.page_limit(limit)?;
+        let mut rows = Vec::new();
+        let mut cursor = page.map(str::to_string);
+        for _ in 0..CATEGORY_READS {
+            let (read, tokens, next) =
+                self.read_page(View::Inbox, None, limit, cursor.as_deref(), false)?;
+            self.note_senders(&read);
+            for (mut row, token) in read.into_iter().zip(tokens) {
+                crate::sorting::sort(&mut row, knows);
+                if view.holds(&row.labels, None) == Some(true) {
+                    rows.push(row);
+                    if rows.len() == limit {
+                        return Ok((rows, Some(token)));
+                    }
+                }
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok((rows, cursor))
+    }
+
+    /// Where the page of `view` after its first `count` threads starts (`category_page`).
+    pub(super) fn category_after(
+        &self,
+        view: View,
+        count: usize,
+        knows: &impl Knows,
+    ) -> Result<Option<String>> {
+        if count == 0 {
+            return Ok(Some("0".to_string()));
+        }
+        Ok(self.category_page(view, count, None, knows)?.1)
+    }
+
+    /// The unread threads of each Split Inbox mailbox among `label_ids`, from the inbox's
+    /// newest `CATEGORY_COUNTED` unread threads: empty when none is asked for or the
+    /// account does not sort. Blocking (network: one request).
+    pub(super) fn category_counts(
+        &self,
+        label_ids: &[String],
+    ) -> Result<HashMap<String, (u32, u32)>> {
+        if self.sorts(View::Primary).is_none() || crate::sorting::counts([], label_ids).is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (rows, _, _) = self.read_page(
+            View::Search,
+            Some("in:inbox is:unread"),
+            CATEGORY_COUNTED,
+            None,
+            false,
+        )?;
+        Ok(crate::sorting::counts(&self.sorted(rows), label_ids))
     }
 }
 
@@ -713,5 +884,6 @@ pub(crate) fn row(
         has_attachments,
         has_invite,
         people,
+        shapes: messages.iter().map(|m| Some(m.shape)).collect(),
     }
 }

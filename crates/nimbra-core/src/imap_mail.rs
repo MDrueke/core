@@ -378,6 +378,10 @@ struct Entry {
     /// are read again once: `Indexed::keywords_read`.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keywords: Vec<String>,
+    /// What its headers say it is (`sorting::shape`), for the Split Inbox. `None` for one
+    /// indexed before it was read, until `reshape` reads it (in the inbox alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<crate::sorting::Shape>,
 }
 
 /// What `fill_previews` needs of a row it asks the server's preview of.
@@ -677,6 +681,10 @@ struct State {
     /// in one folder (`Client::folders_only`).
     #[serde(default)]
     one_folder: bool,
+    /// The `sorting::VERSION` its inbox threads were last told of as changed by, for kept
+    /// lists to take the categories that version gives (`Client::resort`).
+    #[serde(default)]
+    sorted: u32,
     /// What the server said it can do, before and after signing in (`Known`), for the
     /// next launch's connections not to ask again.
     #[serde(default)]
@@ -760,6 +768,7 @@ impl Default for State {
             origins: HashMap::new(),
             kept_from: HashMap::new(),
             one_folder: false,
+            sorted: crate::sorting::VERSION,
             known: None,
             namespaces: None,
             tags: BTreeMap::new(),
@@ -906,6 +915,73 @@ impl State {
         }
     }
 
+    /// Takes these UIDs out of each folder's index: messages the server took out.
+    fn forget_uids(&mut self, leaving: &[(String, Vec<u32>)]) {
+        for (folder, uids) in leaving {
+            if let Some(known) = self.folders.get_mut(folder) {
+                for uid in uids {
+                    known.messages.remove(uid);
+                }
+            }
+        }
+    }
+
+    /// Marks the threads (or message rows) these relabels read or unread in the index at
+    /// once, before the server is asked: counts taken from the index (the inbox
+    /// categories') then agree with the sidebar, which moved its own at once. What each
+    /// changed copy was, for `seen_back` should the server refuse.
+    fn seen_now(&mut self, items: &[Relabel]) -> Vec<(String, u32, bool)> {
+        let mut wanted: HashMap<&str, Vec<(Option<&str>, bool)>> = HashMap::new();
+        for item in items {
+            let has = |labels: &[String]| labels.iter().any(|l| l == "UNREAD");
+            let seen = match (has(&item.remove), has(&item.add)) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => continue,
+            };
+            wanted
+                .entry(&item.thread)
+                .or_default()
+                .push((item.message.as_deref(), seen));
+        }
+        let mut was = Vec::new();
+        if wanted.is_empty() {
+            return was;
+        }
+        for (folder, known) in &mut self.folders {
+            for (uid, entry) in &mut known.messages {
+                let Some(asked) = wanted.get(entry.thread.as_str()) else {
+                    continue;
+                };
+                let seen = asked.iter().find_map(|(message, seen)| {
+                    message
+                        .is_none_or(|m| message_hash(&entry.message_id) == m)
+                        .then_some(*seen)
+                });
+                if let Some(seen) = seen
+                    && entry.seen != seen
+                {
+                    was.push((folder.clone(), *uid, entry.seen));
+                    entry.seen = seen;
+                }
+            }
+        }
+        was
+    }
+
+    /// Puts back what `seen_now` changed.
+    fn seen_back(&mut self, was: &[(String, u32, bool)]) {
+        for (folder, uid, seen) in was {
+            if let Some(entry) = self
+                .folders
+                .get_mut(folder)
+                .and_then(|known| known.messages.get_mut(uid))
+            {
+                entry.seen = *seen;
+            }
+        }
+    }
+
     fn note(&mut self, thread: &str, arrival: Arrival) {
         self.seq += 1;
         self.log.push_back((self.seq, thread.to_string(), arrival));
@@ -1042,6 +1118,58 @@ fn recheck_attachments(
         if let Some(entry) = known.messages.get_mut(&uid) {
             entry.has_attachments.get_or_insert(false);
             entry.invite.get_or_insert(false);
+        }
+    }
+    Ok(())
+}
+
+/// The headers the inbox categories read of a message (`sorting::shape`): the whole
+/// header, as a fresh look reads it (`fetch_rows`). A field list is not answered alike
+/// by every server, and a message whose fields came back empty would be taken as
+/// written by someone (People).
+const SHAPE_FETCH: &str = "(UID BODY.PEEK[HEADER])";
+
+/// Reads what the headers of messages indexed before they were read say they are
+/// (`Entry::shape`), the newest `RECOUNT` at a look, so an inbox kept from before is sorted
+/// too (`sorting`). One that cannot be read is taken as written by someone.
+fn reshape(
+    client: &Client,
+    connection: &mut Connection,
+    folder: &str,
+    known: &mut Indexed,
+    touched: &mut Vec<(String, bool)>,
+) -> Result<()> {
+    let uids: Vec<u32> = known
+        .messages
+        .iter()
+        .rev()
+        .filter(|(_, entry)| entry.shape.is_none())
+        .map(|(uid, _)| *uid)
+        .take(RECOUNT)
+        .collect();
+    client.fetch_readable(
+        connection,
+        folder,
+        &uids,
+        SHAPE_FETCH,
+        None,
+        &[],
+        &mut |_, fetched| {
+            for fetch in fetched.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let Some(headers) = fetch.header().and_then(crate::mime::headers) else {
+                    continue;
+                };
+                if let Some(entry) = known.messages.get_mut(&uid) {
+                    entry.shape = Some(headers.shape);
+                    touched.push((entry.thread.clone(), false));
+                }
+            }
+        },
+    )?;
+    for uid in uids {
+        if let Some(entry) = known.messages.get_mut(&uid) {
+            entry.shape.get_or_insert_default();
         }
     }
     Ok(())
@@ -1267,6 +1395,12 @@ fn unchanged(known: &Indexed, now: Seen) -> bool {
         && known.mod_seq == now.mod_seq
         && known.uid_next == now.next
         && known.exists == Some(now.exists)
+}
+
+/// An inbox indexed before its messages' shapes were read (`reshape`): looked at though
+/// nothing moved.
+fn unshaped(folder: &Folder, known: &Indexed) -> bool {
+    folder.role == Role::Inbox && known.messages.values().any(|e| e.shape.is_none())
 }
 
 /// Whether a look at a folder can stop at what SELECT (or STATUS) said: numbered as indexed,
@@ -2050,7 +2184,20 @@ pub struct Client {
     /// The Message-IDs of the drafts last saved, by the id each was saved under: the server
     /// may give one a new UID by itself before the index has it (`remove_draft`).
     saved_drafts: Mutex<VecDeque<(String, String)>>,
+    /// What the account knows of people, to sort the inbox into the Split Inbox
+    /// (`Provider::sort_with`).
+    contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
+    /// Whether its inbox categories are on (`Provider::sort_inbox`): only then are the
+    /// headers of an inbox indexed before read again (`reshape`, `resort`).
+    split: std::sync::atomic::AtomicBool,
+    /// Each unread inbox thread's category labels and its inbox copies' `fingerprint`, as
+    /// sorted at the contacts' `Contacts::generation` (`category_counts`).
+    categorised: Mutex<Categorised>,
 }
+
+/// `Client::categorised`: the contacts' generation, and by thread its fingerprint and
+/// category labels.
+type Categorised = (u64, HashMap<String, (u64, Vec<String>)>);
 
 /// How many saved drafts' Message-IDs are kept (`Client::saved_drafts`).
 const SAVED_DRAFTS_KEPT: usize = 256;
@@ -2294,6 +2441,9 @@ impl Client {
             mailboxes: crate::settings::Mailboxes::default(),
             done_labelled: Mutex::default(),
             saved_drafts: Mutex::default(),
+            contacts: std::sync::OnceLock::new(),
+            split: std::sync::atomic::AtomicBool::new(false),
+            categorised: Mutex::default(),
         }
     }
 
@@ -2302,6 +2452,49 @@ impl Client {
     pub fn with_mailboxes(mut self, mailboxes: crate::settings::Mailboxes) -> Self {
         self.mailboxes = mailboxes;
         self
+    }
+
+    /// Once a kept index is read and the inbox sorts (`sort_with`, `sort_inbox`), when another
+    /// `sorting::VERSION` sorted it: its messages' shapes are read again (`reshape`), and
+    /// its threads told of as changed, so lists kept from before (`mailstore`) take their
+    /// categories afresh.
+    fn resort(&self) {
+        if self.contacts.get().is_none() || !self.split.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.folders.is_empty() || state.sorted == crate::sorting::VERSION {
+            return;
+        }
+        state.sorted = crate::sorting::VERSION;
+        let mut threads: HashSet<String> = HashSet::new();
+        for entry in state
+            .folders
+            .iter_mut()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("INBOX"))
+            .flat_map(|(_, known)| known.messages.values_mut())
+        {
+            entry.shape = None;
+            threads.insert(entry.thread.clone());
+        }
+        for thread in threads {
+            state.note(&thread, Arrival::No);
+        }
+    }
+
+    /// Whether the folder is an inbox to read the shapes of (`unshaped`), its categories on.
+    fn to_shape(&self, folder: &Folder, known: &Indexed) -> bool {
+        self.split.load(Ordering::Relaxed) && unshaped(folder, known)
+    }
+
+    /// A row as the account shows it (`tagged`), put in its Split Inbox category
+    /// (`sorting::sort`) once the account's contacts are known (`sort_with`).
+    fn shown(&self, row: Summary, tags: bool) -> Summary {
+        let mut row = tagged(row, tags);
+        if let Some(contacts) = self.contacts.get() {
+            crate::sorting::sort(&mut row, &**contacts);
+        }
+        row
     }
 
     /// On Gmail's servers, the label chosen for Done to add as it archives: there a folder
@@ -2729,6 +2922,88 @@ impl Client {
         counts
     }
 
+    /// The Split Inbox's counts (`sorting`), from the inbox's index: the unread threads of
+    /// each category asked for. None until the account sorts its inbox (`sort_with`). Each
+    /// thread's category is kept (`categorised`) and worked out again only when its inbox
+    /// copies (`fingerprint`) or the contacts (`Contacts::generation`) changed.
+    fn category_counts(
+        &self,
+        folders: &[Folder],
+        label_ids: &[String],
+    ) -> HashMap<String, (u32, u32)> {
+        let Some(contacts) = self.contacts.get() else {
+            return HashMap::new();
+        };
+        let mut counts = crate::sorting::counts([], label_ids);
+        if counts.is_empty() {
+            return counts;
+        }
+        // Before the threads are read: a change meanwhile is then seen at the next count.
+        let generation = contacts.generation();
+        let tags = self.keeps_tags();
+        let state = self.state.lock().unwrap();
+        let inboxes: Vec<(&Folder, &Indexed)> = folders
+            .iter()
+            .filter(|f| f.role == Role::Inbox)
+            .filter_map(|f| Some((f, state.folders.get(&f.name)?)))
+            .collect();
+        // Each inbox thread: whether it is unread, and its copies' fingerprint.
+        let mut threads: HashMap<&str, (bool, u64)> = HashMap::new();
+        for (inbox, (_, known)) in inboxes.iter().enumerate() {
+            for (uid, entry) in &known.messages {
+                let (unread, print) = threads.entry(&entry.thread).or_default();
+                *unread |= !entry.seen;
+                *print = fingerprint(*print, inbox, known.uid_validity, *uid, entry);
+            }
+        }
+        threads.retain(|_, (unread, _)| *unread);
+        let mut kept = self.categorised.lock().unwrap();
+        if kept.0 != generation {
+            *kept = (generation, HashMap::new());
+        }
+        kept.1.retain(|id, (print, _)| {
+            threads
+                .get(id.as_str())
+                .is_some_and(|(_, now)| now == print)
+        });
+        // Threads not kept, or changed: sorted again from their copies.
+        let missing: HashSet<&str> = threads
+            .keys()
+            .filter(|id| !kept.1.contains_key(**id))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            let mut copies: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
+            for (folder, known) in &inboxes {
+                for entry in known.messages.values() {
+                    if missing.contains(entry.thread.as_str()) {
+                        copies
+                            .entry(&entry.thread)
+                            .or_default()
+                            .push((folder, entry));
+                    }
+                }
+            }
+            for (id, copies) in copies {
+                let row = self.shown(summary(id, &copies, false), tags);
+                let labels = row
+                    .labels
+                    .into_iter()
+                    .filter(|l| row.unread && l.starts_with("CATEGORY_"))
+                    .collect();
+                kept.1.insert(id.to_string(), (threads[id].1, labels));
+            }
+        }
+        for (_, labels) in kept.1.values() {
+            for label in labels {
+                if let Some(count) = counts.get_mut(label) {
+                    count.0 += 1;
+                }
+            }
+        }
+        counts
+    }
+
     /// Renames the tag `key` to `name`: every message with it gets the new keyword and
     /// loses the old (`retag`). A new name with the same keyword in another case is only
     /// spelt so here: servers compare keywords in any case.
@@ -3100,7 +3375,7 @@ impl Client {
             .unwrap()
             .folders
             .get(&folder.name)
-            .is_some_and(|known| stands(known, validity, now));
+            .is_some_and(|known| stands(known, validity, now) && !self.to_shape(folder, known));
         if still {
             self.looked_at(&folder.name);
         }
@@ -3155,7 +3430,8 @@ impl Client {
                 .filter(|_| connection.abilities.condstore),
         };
         let sweep = sweep && now.mod_seq.is_some();
-        if !sweep && stands(&known, validity, now) {
+        let unshaped = self.to_shape(folder, &known);
+        if !sweep && !unshaped && stands(&known, validity, now) {
             self.looked_at(&folder.name);
             return Ok(Some(false));
         }
@@ -3305,6 +3581,9 @@ impl Client {
             }
             if uncounted {
                 recheck_attachments(self, connection, &folder.name, &mut known, &mut touched)?;
+            }
+            if unshaped {
+                reshape(self, connection, &folder.name, &mut known, &mut touched)?;
             }
             if connection.validity != validity {
                 return Ok(None);
@@ -3702,6 +3981,7 @@ impl Client {
                         } else {
                             Vec::new()
                         },
+                        shape: Some(headers.shape),
                     },
                 ));
             }
@@ -3890,7 +4170,15 @@ impl Client {
         // Every account's mailbox is listed here as this account's own.
         Ok(match view.base() {
             // (A base is never every account's.)
-            View::Inbox | View::Every(_) | View::Primary => of(Role::Inbox),
+            // The Split Inbox's mailboxes are the inbox's rows in their category (`sorting`).
+            View::Inbox
+            | View::Every(_)
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority => of(Role::Inbox),
             View::Sent => of(Role::Sent),
             View::Drafts => of(Role::Drafts),
             View::Trash => of(Role::Trash),
@@ -3921,13 +4209,7 @@ impl Client {
                     .collect::<Vec<_>>(),
             ),
             // Gmail's own, and the ones kept on this Mac: nothing here.
-            View::Updates
-            | View::Promotions
-            | View::Social
-            | View::Important
-            | View::Snoozed
-            | View::Reminders
-            | View::Scheduled => Vec::new(),
+            View::Important | View::Snoozed | View::Reminders | View::Scheduled => Vec::new(),
         })
     }
 
@@ -4007,7 +4289,7 @@ impl Client {
             }
             let mut made: Vec<Summary> = same_time
                 .iter()
-                .map(|row| tagged(row.summary(recipient), tags))
+                .map(|row| self.shown(row.summary(recipient), tags))
                 .filter(|row| takes.takes(row) && after.is_none_or(|after| row_key(row) < after))
                 .collect();
             made.sort_by(|a, b| row_key(b).cmp(&row_key(a)));
@@ -5194,6 +5476,8 @@ impl Client {
         }
         let mut touched = HashSet::new();
         let mut planned: Vec<Result<()>> = Vec::new();
+        let mut leaving = Vec::new();
+        let seen = self.state.lock().unwrap().seen_now(items);
         let sent = self.with(false, |connection| {
             let folders = self.folders(connection)?;
             let mut copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
@@ -5229,9 +5513,18 @@ impl Client {
             for folder in unknown {
                 self.sync_folder(connection, folder)?;
             }
+            leaving = held.leaving();
             held.send(connection)
         });
         self.writes.fetch_add(1, Ordering::Relaxed);
+        // What the server took out leaves the index now, not at the next look: a server
+        // that answers a SELECT from a replica behind the move (Zoho) shows the folder as
+        // it was, and the thread would keep the folder it left (Trash) until then.
+        // Read or unread was taken into the index at once (`seen_now`): put back if refused.
+        match &sent {
+            Ok(()) => self.state.lock().unwrap().forget_uids(&leaving),
+            Err(_) => self.state.lock().unwrap().seen_back(&seen),
+        }
         let mut results = match sent {
             Ok(()) => planned,
             Err(error) => {
@@ -5990,6 +6283,7 @@ impl Client {
                 labels: None,
                 preview_due: None,
                 keywords: Vec::new(),
+                shape: None,
             };
             self.delete_copy(
                 connection,
@@ -6596,6 +6890,38 @@ impl Provider for Client {
         self.raw.lock().unwrap().clear();
     }
 
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        let _ = self.contacts.set(contacts.clone());
+        self.resort();
+    }
+
+    fn sort_inbox(&self, on: bool) {
+        self.split.store(on, Ordering::Relaxed);
+        self.resort();
+    }
+
+    /// The sender's inbox threads are told of as changed, so the lists sort them again
+    /// (`sorting`): the choice itself is kept with the contacts (`contacts::Learning`).
+    fn choose_category(&self, address: &str, _category: Option<crate::sorting::Category>) {
+        let mut state = self.state.lock().unwrap();
+        let threads: HashSet<String> = state
+            .folders
+            .values()
+            .flat_map(|known| known.messages.values())
+            .filter(|entry| {
+                entry
+                    .from
+                    .address
+                    .trim()
+                    .eq_ignore_ascii_case(address.trim())
+            })
+            .map(|entry| entry.thread.clone())
+            .collect();
+        for thread in threads {
+            state.note(&thread, Arrival::No);
+        }
+    }
+
     fn keep_rows_in(&self, store: &Arc<Store>) {
         if let Some(mut saved) = store.load::<State>(INDEX) {
             // Gmail's servers, indexed before messages said their labels (X-GM-LABELS):
@@ -6624,6 +6950,8 @@ impl Provider for Client {
         let mut state = self.state.lock().unwrap();
         *self.store.lock().unwrap() = Some(store.clone());
         state.reshaped += 1;
+        drop(state);
+        self.resort();
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
@@ -6931,7 +7259,7 @@ impl Provider for Client {
             ));
         }
         let copies: Vec<(&Folder, &Entry)> = copies.iter().map(|(f, _, e)| (f, e)).collect();
-        Ok(tagged(summary(id, &copies, recipient), self.keeps_tags()))
+        Ok(self.shown(summary(id, &copies, recipient), self.keeps_tags()))
     }
 
     /// From the index in one pass over it, rather than one pass a thread: the change feed
@@ -6959,7 +7287,7 @@ impl Provider for Client {
             .map(|id| {
                 copies
                     .get(id.as_str())
-                    .map(|copies| tagged(summary(id, copies, recipient), tags))
+                    .map(|copies| self.shown(summary(id, copies, recipient), tags))
             })
             .collect())
     }
@@ -7692,6 +8020,7 @@ impl Provider for Client {
             return HashMap::new();
         };
         let mut counts = self.tag_counts(&folders, label_ids);
+        counts.extend(self.category_counts(&folders, label_ids));
         let asked: Vec<(&String, &Folder)> = label_ids
             .iter()
             .filter_map(|id| Some((id, folders.iter().find(|f| &f.label() == id)?)))
@@ -9370,6 +9699,18 @@ impl Held {
         add_uids(&mut self.deletes, copy.0.name.clone(), &[copy.1]);
     }
 
+    /// Each folder's UIDs that the moves and deletes held take out of it.
+    fn leaving(&self) -> Vec<(String, Vec<u32>)> {
+        let mut leaving = Vec::new();
+        for ((from, _), uids) in &self.moves {
+            add_uids(&mut leaving, from.clone(), uids);
+        }
+        for (folder, uids) in &self.deletes {
+            add_uids(&mut leaving, folder.clone(), uids);
+        }
+        leaving
+    }
+
     /// The stores held, sent now: before a copy, which takes the message's flags with it.
     fn send_stores(&mut self, connection: &mut Connection) -> Result<()> {
         for ((folder, what), uids) in std::mem::take(&mut self.stores) {
@@ -9538,6 +9879,18 @@ fn shown_copies<'a>(copies: &[(&'a Folder, &'a Entry)]) -> Vec<&'a Entry> {
     chosen.into_iter().map(|(_, entry)| entry).collect()
 }
 
+/// A thread's fingerprint (`category_counts`) with one more inbox copy, from what its
+/// category is worked out from: which message it is (its folder's place among the inboxes,
+/// UIDVALIDITY and UID) and what was read of it (headers, invite, Gmail's labels). Read or
+/// unread is left out: it does not sort.
+fn fingerprint(print: u64, inbox: usize, validity: u32, uid: u32, entry: &Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (print, inbox, validity, uid).hash(&mut hasher);
+    (entry.shape, entry.invite, &entry.labels).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A list row from a thread's copies: each message's text, sender and time from the copy
 /// its thread shows (`shown_copies`).
 fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
@@ -9676,6 +10029,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         has_attachments,
         has_invite,
         people,
+        shapes: messages.iter().map(|m| m.shape).collect(),
     }
 }
 
@@ -11507,6 +11861,7 @@ mod keyword_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sorting::{Category, Shape};
 
     #[test]
     fn an_email_is_looked_for_where_it_most_likely_is() {
@@ -12715,6 +13070,7 @@ mod tests {
             labels: None,
             preview_due: None,
             keywords: Vec::new(),
+            shape: None,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
@@ -12823,6 +13179,7 @@ mod tests {
             labels: None,
             preview_due: None,
             keywords: Vec::new(),
+            shape: None,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
@@ -15260,6 +15617,7 @@ mod tests {
             labels: None,
             preview_due: None,
             keywords: Vec::new(),
+            shape: None,
         }
     }
 
@@ -15302,6 +15660,194 @@ mod tests {
         drop(state);
         *client.folders.lock().unwrap() = Some(folders.clone());
         (folders, thread)
+    }
+
+    #[test]
+    fn read_is_taken_into_the_index_before_the_server_is_asked() {
+        let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
+        let indexed = |messages: Vec<(u32, Entry)>| Indexed {
+            messages: messages.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        state.folders.insert(
+            "INBOX".into(),
+            indexed(vec![
+                (1, entry("<a@x>", &a, 1_000, false)),
+                (2, entry("<b@x>", &b, 2_000, false)),
+            ]),
+        );
+        state.folders.insert(
+            "Work".into(),
+            indexed(vec![(3, entry("<a@x>", &a, 1_000, false))]),
+        );
+        let seen =
+            |state: &State, folder: &str, uid: u32| state.folders[folder].messages[&uid].seen;
+        let was = state.seen_now(&[
+            Relabel::of(&a, &[], &["UNREAD"]),
+            Relabel::of(&b, &["STARRED"], &[]),
+        ]);
+        assert!(
+            seen(&state, "INBOX", 1) && seen(&state, "Work", 3),
+            "every copy"
+        );
+        assert!(
+            !seen(&state, "INBOX", 2),
+            "a change without UNREAD leaves it"
+        );
+        state.seen_back(&was);
+        assert!(
+            !seen(&state, "INBOX", 1) && !seen(&state, "Work", 3),
+            "refused: as it was"
+        );
+    }
+
+    #[test]
+    fn the_inbox_is_sorted_into_the_split_inbox_once_the_account_sorts_it() {
+        let client = offline_client();
+        let inbox = vec![Folder::own("INBOX", Role::Inbox)];
+        let message = |id: &str, from: &str, shape| Entry {
+            from: Person {
+                name: String::new(),
+                address: from.into(),
+            },
+            shape,
+            ..entry(id, &thread_id(id), 1_000, false)
+        };
+        client.state.lock().unwrap().folders.insert(
+            "INBOX".into(),
+            Indexed {
+                uid_validity: 7,
+                uid_next: 4,
+                oldest: 1,
+                complete: true,
+                messages: BTreeMap::from([
+                    (
+                        1,
+                        message("<news@x>", "news@paper.example", Some(Shape::Bulk)),
+                    ),
+                    (2, message("<ana@x>", "ana@example.com", Some(Shape::Plain))),
+                    // Indexed before shapes were read: in no category until `reshape`.
+                    (3, message("<old@x>", "old@example.com", None)),
+                ]),
+                ..Default::default()
+            },
+        );
+        let listed = |view| {
+            let takes = Shown::new(view, None, &inbox);
+            let rows = client.rows(&inbox, false, false, &takes, None, 50).unwrap();
+            let mut senders: Vec<String> = rows.into_iter().map(|r| r.sender_address).collect();
+            senders.sort();
+            senders
+        };
+        let ids: Vec<String> = Category::ALL
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
+        assert!(listed(View::Promotions).is_empty());
+        assert!(client.category_counts(&inbox, &ids).is_empty());
+        let contacts = Arc::new(crate::contacts::Contacts::new("me@example.com"));
+        client.sort_with(&contacts);
+        assert_eq!(listed(View::Promotions), ["news@paper.example"]);
+        assert_eq!(listed(View::Primary), ["ana@example.com"]);
+        assert_eq!(listed(View::Inbox).len(), 3);
+        let counts = client.category_counts(&inbox, &ids);
+        assert_eq!(counts["CATEGORY_PERSONAL"], (1, 0));
+        assert_eq!(counts["CATEGORY_PROMOTIONS"], (1, 0));
+        assert_eq!(counts["CATEGORY_UPDATES"], (0, 0));
+        // A sender put in a category moves there, and the feed tells of their thread.
+        let told = client.state.lock().unwrap().seq;
+        contacts.choose("news@paper.example", Some(Category::Updates));
+        client.choose_category("news@paper.example", Some(Category::Updates));
+        assert!(listed(View::Promotions).is_empty());
+        assert_eq!(listed(View::Updates), ["news@paper.example"]);
+        assert_eq!(client.state.lock().unwrap().seq, told + 1);
+        // An index another `sorting::VERSION` sorted: its shapes are read again, in no
+        // category till then, and kept lists are told of every inbox thread, once.
+        client.state.lock().unwrap().sorted = 0;
+        client.resort();
+        assert_eq!(client.state.lock().unwrap().seq, told + 1, "categories off");
+        client.sort_inbox(true);
+        assert_eq!(client.state.lock().unwrap().seq, told + 4);
+        assert!(listed(View::Updates).is_empty());
+        client.resort();
+        assert_eq!(client.state.lock().unwrap().seq, told + 4);
+    }
+
+    /// The Split Inbox's counts follow every change their kept categories hang on: a
+    /// sender written to, a sender's chosen category, headers read again, mail read.
+    #[test]
+    fn kept_categories_are_worked_out_again_when_what_they_hang_on_changes() {
+        let client = offline_client();
+        let inbox = vec![Folder::own("INBOX", Role::Inbox)];
+        let message = |id: &str, from: &str, shape| Entry {
+            from: Person {
+                name: String::new(),
+                address: from.into(),
+            },
+            shape: Some(shape),
+            ..entry(id, &thread_id(id), 1_000, false)
+        };
+        client.state.lock().unwrap().folders.insert(
+            "INBOX".into(),
+            Indexed {
+                messages: BTreeMap::from([
+                    (1, message("<news@x>", "news@paper.example", Shape::Bulk)),
+                    (2, message("<ana@x>", "ana@example.com", Shape::Plain)),
+                    (
+                        3,
+                        message("<bank@x>", "alerts@bank.example", Shape::Automated),
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        let contacts = Arc::new(crate::contacts::Contacts::new("me@example.com"));
+        client.sort_with(&contacts);
+        let ids: Vec<String> = Category::ALL
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
+        let counts = || {
+            let counts = client.category_counts(&inbox, &ids);
+            Category::ALL.map(|c| counts[c.label()].0)
+        };
+        // People, Updates, Forums, Promotions.
+        assert_eq!(counts(), [1, 1, 0, 1]);
+        assert_eq!(counts(), [1, 1, 0, 1], "kept, the same");
+        // Written to: the bank's alerts are a correspondent's now.
+        contacts.learn(&[crate::mail::Met {
+            from: Person::default(),
+            to: vec![Person {
+                name: String::new(),
+                address: "alerts@bank.example".into(),
+            }],
+            cc: Vec::new(),
+            timestamp_ms: 2_000,
+            sent: true,
+        }]);
+        assert_eq!(counts(), [2, 0, 0, 1]);
+        contacts.choose("news@paper.example", Some(Category::Forums));
+        assert_eq!(counts(), [2, 0, 1, 0]);
+        // Headers read again (`reshape`) say otherwise.
+        let set = |uid: u32, change: &dyn Fn(&mut Entry)| {
+            let mut state = client.state.lock().unwrap();
+            change(
+                state
+                    .folders
+                    .get_mut("INBOX")
+                    .unwrap()
+                    .messages
+                    .get_mut(&uid)
+                    .unwrap(),
+            );
+        };
+        set(2, &|e| e.shape = Some(Shape::Bulk));
+        assert_eq!(counts(), [1, 0, 1, 1]);
+        // Read: out of the counts, and no longer kept.
+        set(1, &|e| e.seen = true);
+        assert_eq!(counts(), [1, 0, 0, 1]);
+        assert_eq!(client.categorised.lock().unwrap().1.len(), 2);
     }
 
     /// Every row of these folders' index (All Mail's).
@@ -19781,6 +20327,100 @@ mod live {
                 "the note did not come back whole"
             );
         }
+    }
+
+    /// A message deleted elsewhere (no record of where it was), moved to the inbox from
+    /// Trash: the index has it in the inbox alone, sorted, and Mark unread reaches it.
+    #[test]
+    #[ignore]
+    fn live_trash_to_inbox_leaves_trash() {
+        for one_folder in [false, true] {
+            let user = format!("tti{}{}", std::process::id(), u8::from(one_folder));
+            let c = client(&user);
+            put(
+                &c,
+                "Trash",
+                &mail("<s@x>", "Your statement is ready", "", "Hi"),
+                true,
+            );
+            c.sync_watched(true).unwrap();
+            if one_folder {
+                c.state.lock().unwrap().one_folder = true;
+            }
+            let (bin, _) = c.threads_page(View::Trash, None, 30, None).unwrap();
+            let id = bin[0].id.clone();
+            c.change(&id, crate::listing::to_inbox(View::Trash))
+                .unwrap();
+            // Out of Trash's index at once, whatever a SELECT behind the move says.
+            let left = c.state.lock().unwrap().folders["Trash"].messages.len();
+            assert_eq!(left, 0, "Trash's index keeps it (one folder: {one_folder})");
+            let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            let row = inbox
+                .iter()
+                .find(|r| r.subject == "Your statement is ready");
+            let row = row.unwrap_or_else(|| panic!("not in the inbox (one folder: {one_folder})"));
+            assert!(
+                !row.labels.iter().any(|l| l == "TRASH"),
+                "still in Trash: {:?} (one folder: {one_folder})",
+                row.labels
+            );
+            let (bin, _) = c.threads_page(View::Trash, None, 30, None).unwrap();
+            assert!(
+                bin.is_empty(),
+                "Trash still lists it (one folder: {one_folder})"
+            );
+            c.change(&row.id, Change::MarkUnread).unwrap();
+            let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            assert!(
+                inbox.iter().any(|r| r.unread),
+                "Mark unread (one folder: {one_folder})"
+            );
+        }
+    }
+
+    /// An inbox indexed before a `sorting::VERSION`: its shapes are read again from the
+    /// header fields alone (`reshape`), as a fresh look reads them from the whole header.
+    #[test]
+    #[ignore]
+    fn live_shapes_are_read_again_from_header_fields() {
+        let user = format!("rs{}", std::process::id());
+        let c = client(&user);
+        let list = "List-Id: <desktop.example>\r\nList-Unsubscribe: <https://x.example/u>\r\n";
+        let alert = "List-Unsubscribe: <https://x.example/u>\r\n";
+        put(&c, "INBOX", &mail("<l@x>", "New issue", list, "Hi"), false);
+        put(
+            &c,
+            "INBOX",
+            &mail("<a@x>", "Your shipment", alert, "Hi"),
+            false,
+        );
+        c.sync_watched(true).unwrap();
+        let shapes = |c: &Client| {
+            let state = c.state.lock().unwrap();
+            let mut shapes: Vec<_> = state.folders["INBOX"]
+                .messages
+                .values()
+                .map(|e| e.shape)
+                .collect();
+            shapes.sort_by_key(|s| format!("{s:?}"));
+            shapes
+        };
+        let fresh = shapes(&c);
+        assert_eq!(
+            fresh,
+            [
+                Some(crate::sorting::Shape::Automated),
+                Some(crate::sorting::Shape::Listed)
+            ]
+        );
+        c.state.lock().unwrap().sorted = 0;
+        let contacts = Arc::new(crate::contacts::Contacts::new("me@example.org"));
+        c.sort_with(&contacts);
+        assert_eq!(shapes(&c), fresh, "categories off");
+        c.sort_inbox(true);
+        assert_eq!(shapes(&c), [None, None]);
+        c.sync_watched(true).unwrap();
+        assert_eq!(shapes(&c), fresh);
     }
 
     #[test]
