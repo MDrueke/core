@@ -133,6 +133,8 @@ impl Engine {
             plan = backup.apply(settings);
             Ok(())
         })?;
+        // It may have changed how the accounts' inboxes are divided.
+        self.tell_all_sorting();
         Ok(BackupReview::of(plan, &backup))
     }
 }
@@ -153,6 +155,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     id: "m1".into(),
                     email: email.into(),
                     name: "Mac Name".into(),
@@ -172,6 +175,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     id: "m2".into(),
                     email: without.into(),
                     name: String::new(),
@@ -219,6 +223,7 @@ mod tests {
         let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let preferences = file["preferences"].as_object().unwrap();
         assert!(preferences.contains_key("undo_send"));
+        assert!(preferences.contains_key("attachments_above"));
         for key in MAC_ONLY {
             assert!(!preferences.contains_key(*key), "{key}");
         }

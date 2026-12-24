@@ -436,6 +436,9 @@ pub fn remove(settings: &mut Settings, id: &str) {
     settings.off_accounts.remove(id);
     settings.keep_one_on();
     settings.muted_accounts.remove(id);
+    settings.inbox_categories.remove(id);
+    settings.important_only.remove(id);
+    settings.sort_on_gmail.remove(id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
     settings.keep_mail_for.remove(id);
@@ -489,6 +492,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -839,6 +843,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: "a".into(),

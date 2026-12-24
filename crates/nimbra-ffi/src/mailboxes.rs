@@ -16,10 +16,48 @@ fn rows(rows: &[Row]) -> Vec<ThreadRow> {
     rows.iter().map(ThreadRow::from).collect()
 }
 
+impl Engine {
+    /// `rows` of `view` as a list shows them (`Engine::shown_rows`).
+    fn rows_in(&self, account: Option<&str>, view: View, list: &[Row]) -> Vec<ThreadRow> {
+        self.shown_rows(account, view, rows(list))
+    }
+
+    /// Which rows of a list have files and invitations (`Provider::attachment_flags`).
+    fn facts(
+        &self,
+        account_id: &str,
+        view: View,
+        label: Option<&str>,
+        ids: &[String],
+        newest_ms: i64,
+    ) -> Result<Vec<AttachmentFacts>> {
+        let open = self.connect(account_id)?;
+        Ok(open
+            .client
+            .attachment_flags(view, label, ids, newest_ms)?
+            .into_iter()
+            .map(|found| AttachmentFacts {
+                files: found.files,
+                invite: found.invite,
+            })
+            .collect())
+    }
+
+    /// Whether an account takes part in every account's `view` (`listing::takes_part`).
+    fn lists_in_every(&self, view: View, account: &Account) -> bool {
+        listing::takes_part(
+            view,
+            account.kind != AccountKind::Gmail,
+            self.has_split(&account.id).unwrap_or(false),
+        )
+    }
+}
+
 #[uniffi::export]
 impl Engine {
-    /// The mailboxes an account lists, in order: the Split Inbox (Gmail's inbox and its
-    /// four categories; none for an account with its own servers), the other mailboxes,
+    /// The mailboxes an account lists, in order: the Split Inbox (the inbox and its
+    /// categories, in the account's style: `inbox_categories`; none until they
+    /// are chosen), the other mailboxes (with the inbox first when it has no categories),
     /// then its labels or folders as last fetched (`refresh_mailbox` and `labels` fetch
     /// them), without a shared mailbox's (`Label::shared`). Disk.
     pub fn mailboxes(&self, account_id: String) -> Result<Vec<MailboxEntry>> {
@@ -37,11 +75,13 @@ impl Engine {
                 color: None,
             })
         };
-        let mut entries: Vec<MailboxEntry> = listing::split_mailboxes(own_servers)
+        let style = self.category_style(&account);
+        let split = style != nimbra_core::settings::CategoryStyle::Off;
+        let mut entries: Vec<MailboxEntry> = listing::split_mailboxes(style)
             .into_iter()
             .filter_map(|view| entry(view, MailboxSection::Split))
             .chain(
-                listing::mailboxes(own_servers)
+                listing::mailboxes(own_servers, split)
                     .into_iter()
                     .filter_map(|view| entry(view, MailboxSection::Mailboxes)),
             )
@@ -93,7 +133,11 @@ impl Engine {
     pub fn cached_threads(&self, account_id: String, mailbox: Mailbox) -> Result<Vec<ThreadRow>> {
         let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
-        Ok(rows(&listing::stored(&open.store, view, label)))
+        Ok(self.rows_in(
+            Some(&account_id),
+            view,
+            &listing::stored(&open.store, view, label),
+        ))
     }
 
     /// Brings a mailbox up to date and keeps it: from the change feed when the device
@@ -136,7 +180,7 @@ impl Engine {
             }
         }
         Ok(ThreadPage {
-            threads: rows(&list),
+            threads: self.rows_in(Some(&account_id), view, &list),
             next_page: refreshed.next_page,
         })
     }
@@ -155,7 +199,7 @@ impl Engine {
         let (view, label) = mailbox.view();
         let (fresh, next_page) = listing::more(&*open.client, &open.store, view, label, &page)?;
         Ok(ThreadPage {
-            threads: rows(&fresh),
+            threads: self.rows_in(Some(&account_id), view, &fresh),
             next_page,
         })
     }
@@ -184,7 +228,10 @@ impl Engine {
     /// they are shown, about 50 rows at a time, and set what comes back on the rows.
     /// Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
     /// one when any has files, and one look at the parts of each thread on both, 10 quota
-    /// units each); other accounts answer `nil` at once, as their rows already say.
+    /// units each); other accounts answer `nil` at once, as their rows already say. For
+    /// rows of `messages_page` pass their ids, all of them messages': each answer is about
+    /// its message alone (Gmail: the same from its messages, 5 units each). For what a
+    /// search found, `search_attachment_facts`.
     pub fn attachment_facts(
         &self,
         account_id: String,
@@ -192,17 +239,30 @@ impl Engine {
         thread_ids: Vec<String>,
         newest_ms: i64,
     ) -> Result<Vec<AttachmentFacts>> {
-        let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
-        Ok(open
-            .client
-            .attachment_flags(view, label, &thread_ids, newest_ms)?
-            .into_iter()
-            .map(|found| AttachmentFacts {
-                files: found.files,
-                invite: found.invite,
-            })
-            .collect())
+        self.facts(&account_id, view, label, &thread_ids, newest_ms)
+    }
+
+    /// `attachment_facts` for a run of rows `search` or `search_messages` found for `query`
+    /// (the same words), all conversations' or all messages'. Network for Gmail, as it is.
+    pub fn search_attachment_facts(
+        &self,
+        account_id: String,
+        query: String,
+        thread_ids: Vec<String>,
+        newest_ms: i64,
+    ) -> Result<Vec<AttachmentFacts>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(vec![AttachmentFacts::default(); thread_ids.len()]);
+        }
+        self.facts(
+            &account_id,
+            View::Search,
+            Some(query),
+            &thread_ids,
+            newest_ms,
+        )
     }
 
     /// All inboxes as kept: every account's inbox, newest first, each row with its account.
@@ -212,14 +272,14 @@ impl Engine {
     }
 
     /// Every account's `mailbox` as kept, newest first, each row with its account: the
-    /// accounts of the Space shown (`space_accounts`). Gmail's
-    /// own mailboxes (the Split Inbox categories, Important) leave out the accounts with
-    /// their own servers. Not for a label: labels are each account's own. Disk.
+    /// accounts of the Space shown (`space_accounts`). The inbox categories leave out the
+    /// accounts that have none, and Important the accounts with their own servers. Not for a
+    /// label: labels are each account's own. Disk.
     pub fn cached_every_mailbox(&self, mailbox: Mailbox) -> Result<Vec<ThreadRow>> {
         let view = every_view(&mailbox)?;
         let mut all: Vec<Row> = Vec::new();
         for account in self.listed_accounts() {
-            if !listing::takes_part(view, account.kind != AccountKind::Gmail) {
+            if !self.lists_in_every(view, &account) {
                 continue;
             }
             // One that cannot be opened (signed out, or removed meanwhile) is left out.
@@ -227,7 +287,8 @@ impl Engine {
                 continue;
             };
             all.extend(
-                listing::stored(&open.store, view, None)
+                // Each account keeps its own: every account's together is kept nowhere.
+                listing::stored(&open.store, view.base(), None)
                     .into_iter()
                     .map(|mut row| {
                         row.account = Some(account.id.clone());
@@ -236,7 +297,7 @@ impl Engine {
             );
         }
         listing::sort_newest_first(&mut all);
-        Ok(rows(&all))
+        Ok(self.rows_in(None, view, &all))
     }
 
     /// All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -250,15 +311,16 @@ impl Engine {
     /// Every account's `mailbox` (the Space shown's, `space_accounts`), as `all_inboxes`
     /// lists the inbox: each account's newest
     /// `per_account` threads of it, merged newest first, with each account's count of it
-    /// (`unread`: unread threads, or every draft for Drafts). Gmail's own mailboxes leave
-    /// out the accounts with their own servers. Not for a label: labels are each account's
-    /// own. Network.
+    /// (`unread`: unread threads, or every draft for Drafts; 0 for the categories that are
+    /// several labels', Notifications, `Priority` and `Other`: add up `counts`). The
+    /// accounts left out are those `cached_every_mailbox` leaves out. Not for a label:
+    /// labels are each account's own. Network.
     pub fn every_mailbox(&self, mailbox: Mailbox, per_account: u32) -> Result<AllInboxesPage> {
         let view = every_view(&mailbox)?;
         let count = listing::all_inboxes_count(per_account as usize);
         let mut opened = Vec::new();
         for account in self.listed_accounts() {
-            if listing::takes_part(view, account.kind != AccountKind::Gmail) {
+            if self.lists_in_every(view, &account) {
                 opened.push((account.id.clone(), self.connect(&account.id)));
             }
         }
@@ -308,7 +370,7 @@ impl Engine {
             .collect();
         unread.sort_by(|a, b| a.label_id.cmp(&b.label_id));
         Ok(AllInboxesPage {
-            threads: rows(&all.rows),
+            threads: self.rows_in(None, view, &all.rows),
             unread,
             failed_accounts: all.failed as u32,
         })

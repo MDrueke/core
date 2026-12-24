@@ -107,6 +107,8 @@ impl View {
             View::Updates => 2,
             View::Promotions => 3,
             View::Social => 4,
+            View::Other => 17,
+            View::Priority => 18,
             View::Starred => 5,
             View::Snoozed => 6,
             View::Reminders => 15,
@@ -142,6 +144,8 @@ impl View {
             14 => View::Trash,
             15 => View::Reminders,
             16 => View::Scheduled,
+            17 => View::Other,
+            18 => View::Priority,
             100..10_000 => View::Label(number - 100),
             _ => View::Inbox,
         }
@@ -152,7 +156,13 @@ impl View {
     pub fn gmail_only(self) -> bool {
         matches!(
             self.base(),
-            View::Primary | View::Updates | View::Promotions | View::Social | View::Important
+            View::Primary
+                | View::Updates
+                | View::Promotions
+                | View::Social
+                | View::Other
+                | View::Priority
+                | View::Important
         )
     }
 
@@ -167,9 +177,19 @@ impl View {
             View::Every(_) => return None,
             View::Inbox => has("INBOX"),
             View::Primary => has("INBOX") && has("CATEGORY_PERSONAL"),
-            View::Updates => has("INBOX") && has("CATEGORY_UPDATES"),
+            View::Updates => {
+                has("INBOX")
+                    && (has("CATEGORY_UPDATES") || has("CATEGORY_FORUMS") || has("CATEGORY_SOCIAL"))
+            }
             View::Promotions => has("INBOX") && has("CATEGORY_PROMOTIONS"),
             View::Social => has("INBOX") && has("CATEGORY_SOCIAL"),
+            View::Priority => has("INBOX") && (has("CATEGORY_PERSONAL") || has("CATEGORY_UPDATES")),
+            View::Other => {
+                has("INBOX")
+                    && !has("CATEGORY_PERSONAL")
+                    && !has("CATEGORY_UPDATES")
+                    && labels.iter().any(|l| l.starts_with("CATEGORY_"))
+            }
             View::Starred => has("STARRED"),
             View::Drafts => has("DRAFT"),
             View::Sent => has("SENT"),
@@ -224,9 +244,13 @@ impl View {
     /// mailboxes that are searches).
     fn own_label<'a>(&self, label_id: Option<&'a str>) -> Option<&'a str> {
         match self {
-            View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social => {
-                Some("INBOX")
-            }
+            View::Inbox
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority => Some("INBOX"),
             View::Starred => Some("STARRED"),
             View::Drafts => Some("DRAFT"),
             View::Sent => Some("SENT"),
@@ -530,6 +554,56 @@ pub(crate) fn delivered() {
     if let Some(mut hook) = DELIVERED.with(|d| d.borrow_mut().take()) {
         hook();
     }
+}
+
+/// A row, fresh, for either kind of id: a thread's (`Provider::summary`), or for a message
+/// row's (`message_row_id`) that message's alone, from its thread's (`Provider::
+/// message_rows`). Blocking (network, as the one it asks).
+pub fn row_of(client: &Client, id: &str, recipient: bool) -> Result<Summary> {
+    let Some((thread, _)) = message_row(id) else {
+        return client.summary(id, recipient);
+    };
+    client
+        .message_rows(&[thread.to_string()], recipient)?
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|row| row.id == id)
+        .ok_or_else(|| anyhow!(Answered::gone("That message is not here any more.")))
+}
+
+/// `row_of` for several ids of either kind, in the order given: each its row, or `None` when
+/// it is gone. Threads are asked for together (`Provider::summaries`), and so are the
+/// threads of the message rows. Blocking (network).
+pub fn rows_of(client: &Client, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
+    let (messages, threads): (Vec<&String>, Vec<&String>) =
+        ids.iter().partition(|id| is_message_row(id));
+    let threads: Vec<String> = threads.into_iter().cloned().collect();
+    let mut found = std::collections::HashMap::new();
+    if !threads.is_empty() {
+        let rows = client.summaries(&threads, recipient)?;
+        found.extend(threads.into_iter().zip(rows));
+    }
+    if !messages.is_empty() {
+        let mut of: Vec<String> = messages
+            .iter()
+            .map(|id| thread_of_row(id).to_string())
+            .collect();
+        of.sort();
+        of.dedup();
+        for row in client
+            .message_rows(&of, recipient)?
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            found.insert(row.id.clone(), Some(row));
+        }
+    }
+    Ok(ids
+        .iter()
+        .map(|id| found.get(id).cloned().flatten())
+        .collect())
 }
 
 /// Whether what was asked for is not on the server (sent or deleted, say).
@@ -1898,6 +1972,50 @@ pub fn normal_message_id(raw: &str) -> Option<String> {
     (!inner.is_empty() && !inner.contains(['<', '>']) && is_message_id(&id)).then_some(id)
 }
 
+/// A Message-ID canonicalized for cross-account duplicate matching: `normal_message_id`,
+/// requiring a non-empty `left@right` inside the brackets, preserving the left part's case
+/// and lowercasing the domain on the right.
+pub fn dedup_message_id(raw: &str) -> Option<String> {
+    let normal = normal_message_id(raw)?;
+    let inner = normal.strip_prefix('<')?.strip_suffix('>')?;
+    let (left, right) = inner.rsplit_once('@')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some(format!("<{left}@{}>", right.to_ascii_lowercase()))
+}
+
+/// What makes two accounts' emails the same one: the latest message's Message-ID and who
+/// sent it. The sender writes the Message-ID, so it alone says nothing, and an email whose
+/// sender check failed (`Authenticity::Fail`) has no key: it is never taken for another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmailKey {
+    message_id: String,
+    sender: String,
+}
+
+impl EmailKey {
+    pub(crate) fn new(
+        latest: Option<&str>,
+        sender: &str,
+        authenticity: Authenticity,
+    ) -> Option<Self> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || authenticity == Authenticity::Fail {
+            return None;
+        }
+        Some(Self {
+            message_id: dedup_message_id(latest?)?,
+            sender,
+        })
+    }
+
+    pub fn of_summary(summary: &Summary) -> Option<Self> {
+        let latest = summary.message_ids.last().map(String::as_str);
+        Self::new(latest, &summary.sender_address, summary.authenticity)
+    }
+}
+
 pub(crate) fn is_message_id(value: &str) -> bool {
     value.len() <= 998
         && value.starts_with('<')
@@ -1946,11 +2064,17 @@ pub enum View {
     /// `View::ALL_INBOXES`, every account's Inbox.
     Every(usize),
     Inbox,
-    /// Gmail's inbox categories.
+    /// The inbox categories (`CategoryStyle::Categories`): People (Gmail's Primary),
+    /// Notifications (Gmail's Updates, Forums and Social together), Newsletters (Gmail's
+    /// Promotions). Social is Gmail's alone, in no list of mailboxes.
     Primary,
     Updates,
     Promotions,
     Social,
+    /// In the Important & Other style (`CategoryStyle::ImportantOther`): Important, the
+    /// inbox's People and its one-off system mail (Gmail's Updates); Other, the rest.
+    Priority,
+    Other,
     /// One of the user's own labels, by position in the fetched label list.
     Label(usize),
     /// Results of a search; the query travels alongside.
@@ -2262,6 +2386,11 @@ pub struct Summary {
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
     pub people: Vec<Met>,
+    /// What each message's headers say it is (`sorting::shape`), for the Split Inbox of an
+    /// account whose server has no categories (`sorting::sort`). Not kept with the row: its
+    /// category is. `None` for one whose headers are not read yet.
+    #[serde(skip)]
+    pub shapes: Vec<Option<crate::sorting::Shape>>,
 }
 
 /// The people of one message, for address suggestions (`contacts.rs`).
@@ -2658,6 +2787,23 @@ pub trait Provider: Send + Sync {
     }
     /// Forgets the list rows kept in memory.
     fn forget_rows(&self);
+    /// Sorts the inbox into the Split Inbox with what the account knows of people
+    /// (`sorting::sort`), where the server has no categories of its own (IMAP, JMAP). The
+    /// default does nothing.
+    fn sort_with(&self, _contacts: &std::sync::Arc<crate::contacts::Contacts>) {}
+    /// Whether the account's Split Inbox is on (`Settings::has_split`): off until told, and
+    /// only then does a provider do what costs requests or changes mail for it. JMAP reads
+    /// and sorts inbox pages, IMAP reads the headers of an inbox indexed before again, and
+    /// Gmail moves automated mail out of its Primary. The default does nothing.
+    fn sort_inbox(&self, _on: bool) {}
+    /// The Split Inbox category the user put a sender in (bare address), if any.
+    fn chosen_category(&self, _address: &str) -> Option<crate::sorting::Category> {
+        None
+    }
+    /// Puts a sender in a Split Inbox category, or back to the one their mail says
+    /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
+    /// again (the change feed tells of them).
+    fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
@@ -2804,7 +2950,8 @@ pub trait Provider: Send + Sync {
     /// Whether threads have files attached and invitations (`Summary::has_attachments`,
     /// `Summary::has_invite`), for rows that do not say: `ids` are a run of a mailbox's
     /// rows (`view`, and `label_id` as for `threads_page`) in their listed order, the
-    /// newest of them dated `newest_ms`. Each `None` when not known. Asked apart from the
+    /// newest of them dated `newest_ms`: threads, or message rows (`messages_page`), each
+    /// then about its message alone. Each `None` when not known. Asked apart from the
     /// rows, so a page never waits for it.
     /// - Gmail: one `has:attachment` list of the same mailbox (`gmail::Client::
     ///   attachment_flags`), then a `filename:ics` one when any has files, at most two
@@ -3349,6 +3496,33 @@ mod tests {
         );
         assert_eq!(sanitize_address("a\r\nb\"<x>@y"), "abx@y");
         assert_eq!(sanitize("ana@example.com"), "anaexample.com");
+    }
+
+    #[test]
+    fn dedup_message_id_lowercases_domain_and_keeps_left_case() {
+        assert_eq!(
+            dedup_message_id(" <AbC@EXAMPLE.COM> "),
+            Some("<AbC@example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("AbC@Sub.Example.COM"),
+            Some("<AbC@sub.example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("<a@b@EXAMPLE.COM>"),
+            Some("<a@b@example.com>".into())
+        );
+        assert_eq!(dedup_message_id("<no-at-sign>"), None);
+        assert_eq!(dedup_message_id("<@example.com>"), None);
+        assert_eq!(dedup_message_id("<local@>"), None);
+        assert_eq!(dedup_message_id("<@>"), None);
+        assert_eq!(dedup_message_id(""), None);
+        assert_eq!(dedup_message_id("<>"), None);
+        assert_eq!(dedup_message_id("<has space@example.com>"), None);
+        assert_ne!(
+            dedup_message_id("<AbC@example.com>"),
+            dedup_message_id("<abc@example.com>")
+        );
     }
 
     #[test]

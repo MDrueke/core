@@ -701,6 +701,83 @@ fn searches_find_conversations_and_count_them_exactly() {
 }
 
 #[test]
+fn the_inbox_is_sorted_into_the_split_inbox_once_the_account_sorts_it() {
+    let fake = Fake::start();
+    fake.deliver(
+        &message(
+            "p1@x.test",
+            "Ana <ana@x.test>",
+            ME,
+            "Dinner",
+            "",
+            "Free on Friday?",
+        ),
+        "inbox",
+        &[],
+        1_000,
+    );
+    fake.deliver(
+        &message(
+            "n1@x.test",
+            "Paper <news@paper.test>",
+            ME,
+            "Top stories",
+            "List-Unsubscribe: <https://paper.test/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "This week.",
+        ),
+        "inbox",
+        &[],
+        2_000,
+    );
+    let client = fake.client();
+    client.sort_with(&Arc::new(crate::contacts::Contacts::new(ME)));
+    // Its Split Inbox off: no category is listed or counted.
+    assert!(
+        client
+            .threads_page(View::Promotions, None, 10, None)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(client.counts(&["CATEGORY_PERSONAL".into()]).is_empty());
+
+    client.sort_inbox(true);
+    let subjects = |view: View| -> Vec<String> {
+        let (rows, _) = client.threads_page(view, None, 10, None).unwrap();
+        rows.into_iter().map(|row| row.subject).collect()
+    };
+    assert_eq!(subjects(View::Primary), ["Dinner"]);
+    assert_eq!(subjects(View::Promotions), ["Top stories"]);
+    assert_eq!(subjects(View::Other), ["Top stories"]);
+    assert_eq!(subjects(View::Priority), ["Dinner"]);
+    assert!(subjects(View::Updates).is_empty());
+    let inbox = client.threads_page(View::Inbox, None, 10, None).unwrap().0;
+    assert!(inbox[0].labels.iter().any(|l| l == "CATEGORY_PROMOTIONS"));
+
+    let counts = client.counts(&["CATEGORY_PERSONAL".into(), "CATEGORY_PROMOTIONS".into()]);
+    assert_eq!(counts.get("CATEGORY_PERSONAL"), Some(&(1, 0)));
+    assert_eq!(counts.get("CATEGORY_PROMOTIONS"), Some(&(1, 0)));
+
+    // One page of one: the token goes on to the next row of the category.
+    let (first, next) = client.threads_page(View::Primary, None, 1, None).unwrap();
+    assert_eq!(first[0].subject, "Dinner");
+    let (rest, _) = client
+        .threads_page(View::Primary, None, 1, next.as_deref())
+        .unwrap();
+    assert!(rest.is_empty());
+
+    // An index another `sorting::VERSION` sorted: every mailbox is listed afresh, once.
+    let (_, point) = client.profile().unwrap();
+    assert!(client.history(&point).unwrap_err().is::<HistoryExpired>());
+    assert!(client.history(&point).unwrap().threads.is_empty());
+    // A sender put in a category: their threads are told with the next changes.
+    let news = inbox[0].id.clone();
+    client.choose_category("News@paper.test", Some(crate::sorting::Category::Updates));
+    assert_eq!(client.history(&point).unwrap().threads, [news]);
+    assert!(client.history(&point).unwrap().threads.is_empty());
+}
+
+#[test]
 fn counts_are_unread_threads_and_every_draft() {
     let fake = Fake::start();
     three_threads(&fake);
@@ -1430,6 +1507,11 @@ fn a_server_that_keeps_mail_in_one_mailbox_moves_it_for_a_label() {
     client.add_label(&ana, &work.id).unwrap();
     assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Work"]));
     client.remove_label(&ana, &work.id).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
+    // Done files it in Archive, and it comes back from there.
+    client.change(&ana, Change::Archive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Archive"]));
+    client.change(&ana, Change::Unarchive).unwrap();
     assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
     let fake = Fake::start();
     let client = fake.client();
@@ -2627,6 +2709,11 @@ fn a_message_row_opens_its_one_message() {
     assert_eq!(message.key, a[1]);
     assert!(message.unread);
     assert_eq!(message.address, "ana@x.test");
+    // Its row, and a conversation's beside it.
+    let ids = [crate::mail::message_row_id(&ana, &a[0]), ben.clone()];
+    let rows = crate::mail::rows_of(&client, &ids, false).unwrap();
+    let found: Vec<&str> = rows.iter().flatten().map(|r| r.id.as_str()).collect();
+    assert_eq!(found, ids);
     // Not of that thread, or not a message row: refused.
     assert!(
         client
