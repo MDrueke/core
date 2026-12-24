@@ -488,6 +488,8 @@ impl Mailboxes {
             View::Updates
             | View::Promotions
             | View::Social
+            | View::Other
+            | View::Priority
             | View::Important
             | View::Snoozed
             | View::Reminders

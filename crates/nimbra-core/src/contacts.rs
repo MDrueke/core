@@ -55,6 +55,10 @@ struct Book {
     sent_scan: Scan,
     #[serde(default)]
     received_scan: Scan,
+    /// The Split Inbox category the user put a sender in (`sorting`), by lowercase address.
+    /// A choice of theirs, not something learnt: kept when the rest is forgotten.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    chosen: HashMap<String, crate::sorting::Category>,
 }
 
 impl Default for Book {
@@ -64,6 +68,7 @@ impl Default for Book {
             people: HashMap::new(),
             sent_scan: Scan::default(),
             received_scan: Scan::default(),
+            chosen: HashMap::new(),
         }
     }
 }
@@ -203,6 +208,9 @@ impl Book {
     fn merge(&mut self, other: &Book) {
         for (address, known) in &other.people {
             self.people.entry(address.clone()).or_default().merge(known);
+        }
+        for (address, category) in &other.chosen {
+            self.chosen.insert(address.clone(), *category);
         }
     }
 }
@@ -434,10 +442,13 @@ struct State {
 /// threads that use the connection; the store's record is only ever written from here.
 pub struct Contacts {
     state: Mutex<State>,
+    /// Moved on whenever what sorting asks of the contacts (`sorting::Knows`) may have
+    /// changed, so a category kept from before is worked out again (`generation`).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Contacts {
-    fn new(email: &str) -> Self {
+    pub(crate) fn new(email: &str) -> Self {
         let me = Some(email.trim().to_lowercase())
             .filter(|e| !e.is_empty())
             .into_iter()
@@ -447,7 +458,18 @@ impl Contacts {
                 me,
                 ..State::default()
             }),
+            generation: Default::default(),
         }
+    }
+
+    /// Where the contacts stand for sorting (`Contacts::generation`).
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn moved(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     fn add_me(&self, address: &str) {
@@ -456,6 +478,8 @@ impl Contacts {
         if !address.is_empty() && !state.me.contains(&address) {
             state.book.people.remove(&address);
             state.me.push(address);
+            drop(state);
+            self.moved();
         }
     }
 
@@ -470,9 +494,14 @@ impl Contacts {
         }
         let kept: Option<Book> = store.load(KEY);
         let outdated = kept.as_ref().is_some_and(|b| b.version < BOOK_VERSION);
-        let mut saved = kept
-            .filter(|b| b.version >= BOOK_VERSION)
-            .unwrap_or_default();
+        // An older book is learnt again, but the categories the user chose stay.
+        let mut saved = match kept {
+            Some(book) if book.version < BOOK_VERSION => Book {
+                chosen: book.chosen,
+                ..Book::default()
+            },
+            kept => kept.unwrap_or_default(),
+        };
         let mut state = self.state.lock().unwrap();
         if state.store.is_some() {
             state.store = Some(store.clone());
@@ -486,6 +515,8 @@ impl Contacts {
         if learnt || outdated {
             Self::save(&state);
         }
+        drop(state);
+        self.moved();
     }
 
     /// Hands the book to the store's writer, once there is one. Until then the book is
@@ -500,8 +531,27 @@ impl Contacts {
     /// › Privacy clears only the shown account's store, and this is every account's.
     fn forget(&self) {
         let mut state = self.state.lock().unwrap();
-        state.book = Book::default();
+        state.book = Book {
+            chosen: std::mem::take(&mut state.book.chosen),
+            ..Book::default()
+        };
         Self::save(&state);
+        drop(state);
+        self.moved();
+    }
+
+    /// Puts a sender in a Split Inbox category, or back to the one their mail says
+    /// (`None`).
+    pub fn choose(&self, address: &str, category: Option<crate::sorting::Category>) {
+        let address = address.trim().to_lowercase();
+        let mut state = self.state.lock().unwrap();
+        match category {
+            Some(category) => state.book.chosen.insert(address, category),
+            None => state.book.chosen.remove(&address),
+        };
+        Self::save(&state);
+        drop(state);
+        self.moved();
     }
 
     pub fn learn(&self, mets: &[Met]) {
@@ -510,13 +560,26 @@ impl Contacts {
         }
         let mut state = self.state.lock().unwrap();
         let State { book, me, .. } = &mut *state;
-        let mut changed = false;
+        let (mut changed, mut wrote) = (false, false);
         for met in mets {
-            changed |= book.learn(met, me);
+            let learnt = book.learn(met, me);
+            changed |= learnt;
+            // Only mail the user sent can make someone one they wrote to.
+            wrote |= learnt
+                && (met.sent
+                    || me
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(met.from.address.trim())));
         }
         if changed {
+            let before = book.people.len();
             book.prune(now_ms());
+            wrote |= book.people.len() < before;
             Self::save(&state);
+        }
+        drop(state);
+        if wrote {
+            self.moved();
         }
     }
 
@@ -550,6 +613,14 @@ impl Contacts {
         });
         found.truncate(SHOWN * 4);
         found
+    }
+
+    /// The name the person at `address` goes by, as learnt from the account's mail: `None`
+    /// when they are not known, or only by their address. Memory only.
+    pub fn name_of(&self, address: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let known = state.book.people.get(&address.trim().to_lowercase())?;
+        (!known.name.is_empty()).then(|| known.name.clone())
     }
 
     /// One page of the first look through the account's newest sent, then received, mail.
@@ -590,7 +661,30 @@ impl Contacts {
         scan.next = next;
         let more = !(book.sent_scan.done && book.received_scan.done);
         Self::save(&state);
+        drop(state);
+        self.moved();
         Ok(more)
+    }
+}
+
+impl crate::sorting::Knows for Contacts {
+    fn is_me(&self, address: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.me.iter().any(|m| m.eq_ignore_ascii_case(address))
+    }
+
+    fn wrote_to(&self, address: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .book
+            .people
+            .get(&address.to_lowercase())
+            .is_some_and(|known| !known.sent.is_empty())
+    }
+
+    fn chosen(&self, address: &str) -> Option<crate::sorting::Category> {
+        let state = self.state.lock().unwrap();
+        state.book.chosen.get(&address.to_lowercase()).copied()
     }
 }
 
@@ -640,6 +734,7 @@ pub fn wrap<P: Provider + 'static>(inner: P, email: &str) -> Arc<Client> {
 /// The same for a new sign-in to an account that has a connection: it carries on with
 /// what that one learnt.
 pub fn wrap_sharing<P: Provider + 'static>(inner: P, contacts: Arc<Contacts>) -> Arc<Client> {
+    inner.sort_with(&contacts);
     Arc::new(Learning { inner, contacts })
 }
 
@@ -691,6 +786,19 @@ impl<P: Provider> Provider for Learning<P> {
     fn keep_rows_in(&self, store: &Arc<Store>) {
         self.inner.keep_rows_in(store);
         self.contacts.attach(store);
+    }
+    fn sort_with(&self, contacts: &Arc<Contacts>) {
+        self.inner.sort_with(contacts);
+    }
+    fn sort_inbox(&self, on: bool) {
+        self.inner.sort_inbox(on);
+    }
+    fn chosen_category(&self, address: &str) -> Option<crate::sorting::Category> {
+        crate::sorting::Knows::chosen(&*self.contacts, address)
+    }
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        self.contacts.choose(address, category);
+        self.inner.choose_category(address, category);
     }
     fn keep_listed_in(&self, db: &Arc<crate::mailstore::MailStore>) {
         self.inner.keep_listed_in(db);
@@ -1188,6 +1296,7 @@ mod tests {
                 ),
                 met(me(), &[person("Bo", "bo@example.com")], 11 * DAY, false),
             ],
+            shapes: Vec::new(),
         }
     }
 
@@ -1391,6 +1500,7 @@ mod tests {
                 },
                 "sent_scan": { "next": null, "taken": 40, "done": true },
                 "received_scan": { "next": null, "taken": 40, "done": true },
+                "chosen": { "news@shop.example": "Promotions" },
             });
             if let Some(version) = version {
                 book["version"] = version.into();
@@ -1415,6 +1525,11 @@ mod tests {
         let rewritten: Book = old.load(KEY).unwrap();
         assert_eq!(rewritten.version, BOOK_VERSION);
         assert!(rewritten.people.is_empty());
+        // The user's own choices are not learnt: they stay.
+        assert_eq!(
+            rewritten.chosen.get("news@shop.example"),
+            Some(&crate::sorting::Category::Promotions)
+        );
 
         let current = Arc::new(Store::temp());
         current.save(KEY, &book(Some(BOOK_VERSION))).unwrap();
@@ -1459,6 +1574,23 @@ mod tests {
             addresses(&contacts.suggest("nora")),
             ["new@company.example"]
         );
+    }
+
+    #[test]
+    fn the_name_of_an_address_is_the_one_learnt_for_it() {
+        let contacts = Contacts::new("me@example.com");
+        let now = now_ms();
+        let john = person("", "John@Example.com");
+        contacts.learn(&[met(me(), &[john], now - DAY, true)]);
+        // Written to by their address alone: no name yet.
+        assert_eq!(contacts.name_of("john@example.com"), None);
+        let named = person("John Doe", "john@example.com");
+        contacts.learn(&[met(named, &[me()], now, false)]);
+        assert_eq!(
+            contacts.name_of(" JOHN@example.com ").as_deref(),
+            Some("John Doe")
+        );
+        assert_eq!(contacts.name_of("ana@example.com"), None);
     }
 
     /// A conversation opened from Spam teaches no one, nor does a draft.

@@ -797,6 +797,7 @@ fn microsoft_account(exchange: &Exchange, shared: &[&str]) -> AccountRef {
         space: None,
         shared_mailboxes: Vec::new(),
         mailboxes: Default::default(),
+        default_from: String::new(),
         nickname: String::new(),
         color: None,
         id: "a1b2c3d4e5f6".into(),

@@ -932,6 +932,16 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
                         .unwrap_or_default()
                 )
             }
+            // A header's raw value (RFC 8621 4.1.3), null when the message has none.
+            name if name.starts_with("header:") && !name[7..].contains(':') => {
+                let raw = String::from_utf8_lossy(&mail.raw);
+                let head = raw.split("\r\n\r\n").next().unwrap_or_default();
+                let field = format!("{}:", name[7..].to_ascii_lowercase());
+                json!(head.split("\r\n").find_map(|line| {
+                    let (start, rest) = line.split_at_checked(field.len())?;
+                    (start.to_ascii_lowercase() == field).then(|| rest.to_string())
+                }))
+            }
             _ => continue,
         };
         out.insert(property.clone(), value);
