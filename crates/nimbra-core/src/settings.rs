@@ -37,6 +37,19 @@ pub struct Settings {
     /// them all on.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub off_accounts: std::collections::BTreeSet<String>,
+    /// By local account id, the inbox categories an account was set to show
+    /// (`categories`). One not in it has its default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inbox_categories: std::collections::BTreeMap<String, CategoryStyle>,
+    /// Local account ids whose inbox notifies only for its important categories
+    /// (`notifies_only`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub important_only: std::collections::BTreeSet<String>,
+    /// The Gmail accounts, by id, whose inbox is also sorted on Gmail itself
+    /// (`mail::Provider::sort_inbox`), which changes the user's own Gmail: none unless
+    /// turned on. The mobile apps' (the desktop app keeps its own beside its settings), for
+    /// this device alone: never in a backup.
+    pub sort_on_gmail: std::collections::BTreeSet<String>,
     /// Which new mail notifies: the inboxes', or the user's own folders' and labels' too.
     pub notify_about: NotifyAbout,
     /// Open mail in its original formatting (the web view) rather than the reader.
@@ -112,6 +125,9 @@ pub struct Settings {
     /// Space, at the bottom of a message, opens the next unread conversation (desktop app).
     /// Off unless turned on.
     pub space_next_unread: bool,
+    /// A message's attachments show between its sender and its text, rather than under its
+    /// text. Off unless turned on.
+    pub attachments_above: bool,
     /// How often to check Gmail for new mail, in seconds.
     pub check_every: u32,
     /// How long a sent message can still be taken back, in seconds (0: sent at once).
@@ -355,6 +371,19 @@ impl PictureSize {
     }
 }
 
+/// How an account's inbox is divided (`listing::split_mailboxes`). Gmail's are its own
+/// categories; another account's are sorted on this device (`sorting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CategoryStyle {
+    /// The inbox alone.
+    Off,
+    /// People, Notifications and Newsletters.
+    Categories,
+    /// Important and Other. Saved as "importantother".
+    ImportantOther,
+}
+
 /// Which new mail notifies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -580,6 +609,12 @@ pub struct AccountRef {
     /// server marks (`Mailboxes`). Set with `Mailboxes::set`.
     #[serde(default, skip_serializing_if = "Mailboxes::is_empty")]
     pub mailboxes: Mailboxes,
+    /// The address new mail starts from, as chosen in Settings: the account's own address
+    /// or one of its aliases. Empty follows the provider (Gmail's default "Send mail as",
+    /// else the own address), and so does a choice that is no longer one of its addresses.
+    /// Read it with `default_from`, set it with `set_default_from`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_from: String,
 }
 
 /// A named group of accounts (`Settings::spaces`). A scope, not a partition: each account
@@ -1016,16 +1051,44 @@ impl AccountRef {
             .find(|a| a.address.eq_ignore_ascii_case(address))
     }
 
-    /// Who a new message starts from: the alias Gmail starts new mail from, as From says
-    /// it (with its name). `None`: the account's own address.
+    /// Who a new message starts from, as From says it (with its name): the address chosen
+    /// in Settings (`set_default_from`), else the alias Gmail starts new mail from. `None`:
+    /// the account's own address.
     pub fn default_from(&self) -> Option<crate::mail::Person> {
-        self.aliases
-            .iter()
-            .find(|a| a.gmail_default)
+        let chosen = self.default_from.trim();
+        let alias = if chosen.is_empty() {
+            None
+        } else if chosen.eq_ignore_ascii_case(self.email.trim()) {
+            return None;
+        } else {
+            self.alias(chosen)
+        };
+        alias
+            .or_else(|| self.aliases.iter().find(|a| a.gmail_default))
             .map(|a| crate::mail::Person {
                 name: a.name.clone(),
                 address: a.address.clone(),
             })
+    }
+
+    /// Chooses the address new mail starts from (`default_from`): the account's own
+    /// address or one of its aliases, in any case. `None` goes back to the provider's
+    /// (Gmail's default, else the own address). Whether it was taken: an address that is
+    /// neither is refused.
+    pub fn set_default_from(&mut self, address: Option<&str>) -> bool {
+        let Some(address) = address.map(str::trim) else {
+            self.default_from.clear();
+            return true;
+        };
+        let address = if address.eq_ignore_ascii_case(self.email.trim()) {
+            self.email.trim().to_string()
+        } else if let Some(alias) = self.alias(address) {
+            alias.address.clone()
+        } else {
+            return false;
+        };
+        self.default_from = address;
+        true
     }
 
     /// Where replies to mail sent from `from` (an alias, or `None` for the account's own
@@ -1084,12 +1147,16 @@ impl AccountRef {
     }
 
     /// Takes an alias away (any case), whichever its source: a Gmail one comes back at the
-    /// next refresh while Gmail still lists it. Whether there was one.
+    /// next refresh while Gmail still lists it. New mail no longer starts from it when it
+    /// was chosen to (`set_default_from`). Whether there was one.
     pub fn remove_alias(&mut self, address: &str) -> bool {
         let address = address.trim();
         let before = self.aliases.len();
         self.aliases
             .retain(|a| !a.address.eq_ignore_ascii_case(address));
+        if self.default_from.trim().eq_ignore_ascii_case(address) {
+            self.default_from.clear();
+        }
         self.aliases.len() != before
     }
 
@@ -1193,6 +1260,10 @@ pub enum ThemeColors {
     Nord,
     JetBrains,
     Meridian,
+    Catppuccin,
+    TokyoNight,
+    Gruvbox,
+    RosePine,
     /// The user's own (`Settings::custom_colors`).
     Custom,
     // Last, for `serde(other)`.
@@ -1203,13 +1274,17 @@ pub enum ThemeColors {
 
 impl ThemeColors {
     /// Every set, in the order they are offered.
-    pub const ALL: [ThemeColors; 7] = [
+    pub const ALL: [ThemeColors; 11] = [
         ThemeColors::Nimbra,
         ThemeColors::Mono,
         ThemeColors::One,
         ThemeColors::Nord,
         ThemeColors::JetBrains,
         ThemeColors::Meridian,
+        ThemeColors::Catppuccin,
+        ThemeColors::TokyoNight,
+        ThemeColors::Gruvbox,
+        ThemeColors::RosePine,
         ThemeColors::Custom,
     ];
 
@@ -1221,6 +1296,10 @@ impl ThemeColors {
             ThemeColors::Nord => "Nord",
             ThemeColors::JetBrains => "JetBrains",
             ThemeColors::Meridian => "Meridian",
+            ThemeColors::Catppuccin => "Catppuccin",
+            ThemeColors::TokyoNight => "Tokyo Night",
+            ThemeColors::Gruvbox => "Gruvbox",
+            ThemeColors::RosePine => "Rosé Pine",
             ThemeColors::Custom => "Custom",
         }
     }
@@ -1270,6 +1349,9 @@ impl Default for Settings {
             notifications: true,
             muted_accounts: Default::default(),
             off_accounts: Default::default(),
+            inbox_categories: Default::default(),
+            important_only: Default::default(),
+            sort_on_gmail: Default::default(),
             original_view: true,
             load_images: true,
             reader_images: true,
@@ -1298,6 +1380,7 @@ impl Default for Settings {
             recent_searches: Vec::new(),
             mark_read: MarkRead::Open,
             space_next_unread: false,
+            attachments_above: false,
             check_every: 30,
             undo_send: 6,
             quote_replies: true,
@@ -1475,6 +1558,39 @@ impl Settings {
     /// check, list, count, notify about and send from.
     pub fn on_accounts(&self) -> impl Iterator<Item = &AccountRef> {
         self.accounts.iter().filter(|a| !self.is_off(&a.id))
+    }
+
+    /// The account's inbox categories (`inbox_categories`): none, on every kind of account,
+    /// until they are chosen.
+    pub fn categories(&self, account: &AccountRef) -> CategoryStyle {
+        self.inbox_categories
+            .get(&account.id)
+            .copied()
+            .unwrap_or(CategoryStyle::Off)
+    }
+
+    /// Which of the account's inbox mail notifies (`notifying::important`): with
+    /// `important_only`, its categories' important ones; otherwise all of it (`Off`).
+    pub fn notifies_only(&self, account: &AccountRef) -> CategoryStyle {
+        if self.important_only.contains(&account.id) {
+            self.categories(account)
+        } else {
+            CategoryStyle::Off
+        }
+    }
+
+    /// Whether the account's inbox is divided into categories (`categories`).
+    pub fn has_split(&self, account: &AccountRef) -> bool {
+        self.categories(account) != CategoryStyle::Off
+    }
+
+    /// Whether the account's connection sorts its inbox (`mail::Provider::sort_inbox`):
+    /// with its categories on and, on Gmail, only once that was turned on
+    /// (`sort_on_gmail`).
+    pub fn sorts_inbox(&self, account: &AccountRef) -> bool {
+        self.has_split(account)
+            && (account.kind() != crate::accounts::Kind::Gmail
+                || self.sort_on_gmail.contains(&account.id))
     }
 
     /// Whether the account was turned off (`accounts::turn_off`).
@@ -2491,6 +2607,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -2506,6 +2623,53 @@ mod tests {
             accounts: vec![account("a"), account("b"), account("c")],
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_gmail_account_is_sorted_only_once_turned_on() {
+        let account = |json: &str| serde_json::from_str::<AccountRef>(json).unwrap();
+        let gmail = account(r#"{"id":"a","email":"me@example.com"}"#);
+        let mut settings = Settings {
+            accounts: vec![gmail.clone()],
+            ..Settings::default()
+        };
+        assert!(!settings.has_split(&gmail), "no categories until chosen");
+        settings
+            .inbox_categories
+            .insert("a".into(), CategoryStyle::Categories);
+        assert!(settings.has_split(&gmail) && !settings.sorts_inbox(&gmail));
+        settings.sort_on_gmail.insert("a".into());
+        assert!(settings.sorts_inbox(&gmail));
+        settings
+            .inbox_categories
+            .insert("a".into(), CategoryStyle::Off);
+        assert!(!settings.sorts_inbox(&gmail), "its categories are off");
+        crate::accounts::remove(&mut settings, "a");
+        assert!(settings.sort_on_gmail.is_empty(), "forgotten with it");
+    }
+
+    #[test]
+    fn important_only_follows_each_accounts_categories() {
+        let mut settings = three();
+        settings.important_only.insert("a".into());
+        settings.important_only.insert("b".into());
+        settings
+            .inbox_categories
+            .insert("a".into(), CategoryStyle::Categories);
+        let only: Vec<CategoryStyle> = settings
+            .accounts
+            .iter()
+            .map(|a| settings.notifies_only(a))
+            .collect();
+        assert_eq!(
+            only,
+            [
+                CategoryStyle::Categories,
+                CategoryStyle::Off,
+                CategoryStyle::Off
+            ],
+            "categories off, or the switch off: the whole inbox"
+        );
     }
 
     fn ids<'a>(accounts: impl Iterator<Item = &'a AccountRef>) -> Vec<&'a str> {
@@ -3379,6 +3543,8 @@ mod tests {
         assert!(settings.reader_images);
         // Space moves on to the next unread conversation only when asked to.
         assert!(!settings.space_next_unread);
+        // Attachments show under a message's text until asked to show above it.
+        assert!(!settings.attachments_above);
         // The composer opens in the main window until asked to open in its own.
         assert!(!settings.compose_in_window);
         // The app's own engine unless one was chosen; one from a newer version is the app's.
@@ -3403,6 +3569,19 @@ mod tests {
         assert_eq!(settings.theme_colors, ThemeColors::Nimbra);
         let nord: Settings = serde_json::from_str(r#"{"theme_colors":"nord"}"#).unwrap();
         assert_eq!(nord.theme_colors, ThemeColors::Nord);
+        for (name, colors) in [
+            ("catppuccin", ThemeColors::Catppuccin),
+            ("tokyonight", ThemeColors::TokyoNight),
+            ("gruvbox", ThemeColors::Gruvbox),
+            ("rosepine", ThemeColors::RosePine),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&colors).unwrap(),
+                format!("\"{name}\"")
+            );
+            let read: ThemeColors = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(read, colors);
+        }
         let newer: Settings = serde_json::from_str(r#"{"theme_colors":"later"}"#).unwrap();
         assert_eq!(newer.theme_colors, ThemeColors::Nimbra);
         let own: Settings = serde_json::from_str(
@@ -3423,6 +3602,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     nickname: String::new(),
                     color: None,
                     id: String::new(),
@@ -3438,6 +3618,7 @@ mod tests {
                     space: None,
                     shared_mailboxes: Vec::new(),
                     mailboxes: Default::default(),
+                    default_from: String::new(),
                     nickname: String::new(),
                     color: None,
                     id: "bbbbbbbbbbbb".into(),
@@ -3632,6 +3813,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: "g".into(),
@@ -3842,6 +4024,78 @@ mod tests {
             .unwrap();
         assert_eq!(settings.default_signature("g").map(|s| &s.id), Some(&id));
         assert_eq!(settings.alias_signature_choice("g", "luan@gmail.com"), None);
+    }
+
+    #[test]
+    fn a_new_message_starts_from_the_address_chosen_for_it() {
+        let mut account = microsoft_account();
+        account.add_alias("Me@Example.com", "Me").unwrap();
+        account.add_alias("other@example.com", "").unwrap();
+        assert_eq!(account.default_from(), None);
+
+        // An alias, in any case: it keeps the alias's own spelling and name.
+        assert!(account.set_default_from(Some(" me@EXAMPLE.com ")));
+        assert_eq!(account.default_from, "Me@Example.com");
+        let from = account.default_from().unwrap();
+        assert_eq!(
+            (from.name.as_str(), from.address.as_str()),
+            ("Me", "Me@Example.com")
+        );
+
+        // Neither the own address nor an alias: refused, the choice stays.
+        assert!(!account.set_default_from(Some("stranger@example.com")));
+        assert_eq!(account.default_from().unwrap().address, "Me@Example.com");
+
+        // Kept in the settings file, and read back.
+        let json = serde_json::to_string(&account).unwrap();
+        let back: AccountRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.default_from().unwrap().address, "Me@Example.com");
+
+        // Removing the alias drops the choice: added again, it is not the default.
+        assert!(account.remove_alias("me@example.com"));
+        assert_eq!(account.default_from, "");
+        account.add_alias("me@example.com", "").unwrap();
+        assert_eq!(account.default_from(), None);
+
+        // The own address, and back to the provider's.
+        assert!(account.set_default_from(Some("other@example.com")));
+        assert!(account.set_default_from(Some("ME@contoso.com")));
+        assert_eq!(account.default_from(), None);
+        assert!(account.set_default_from(None));
+        assert_eq!(account.default_from, "");
+        // Nothing is written for no choice, as an older file has it.
+        let json = serde_json::to_value(&account).unwrap();
+        assert!(json.get("default_from").is_none());
+    }
+
+    #[test]
+    fn a_choice_wins_over_gmails_default_and_one_gone_falls_back_to_it() {
+        let mut account = gmail_account();
+        account.set_gmail_aliases(&[
+            alias("a@example.com", "", AliasSource::Gmail),
+            Alias {
+                gmail_default: true,
+                ..alias("b@example.com", "", AliasSource::Gmail)
+            },
+        ]);
+        assert!(account.set_default_from(Some("a@example.com")));
+        assert_eq!(account.default_from().unwrap().address, "a@example.com");
+        // The own address over Gmail's default alias.
+        assert!(account.set_default_from(Some("luan@gmail.com")));
+        assert_eq!(account.default_from(), None);
+        // A chosen alias Gmail no longer lists: Gmail's default again, and the choice is
+        // kept for when it is listed again.
+        assert!(account.set_default_from(Some("a@example.com")));
+        account.set_gmail_aliases(&[Alias {
+            gmail_default: true,
+            ..alias("b@example.com", "", AliasSource::Gmail)
+        }]);
+        assert_eq!(account.default_from().unwrap().address, "b@example.com");
+        account.set_gmail_aliases(&[
+            alias("a@example.com", "", AliasSource::Gmail),
+            alias("b@example.com", "", AliasSource::Gmail),
+        ]);
+        assert_eq!(account.default_from().unwrap().address, "a@example.com");
     }
 
     #[test]
@@ -4151,6 +4405,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),

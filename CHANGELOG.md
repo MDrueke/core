@@ -7,6 +7,101 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Breaking
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 
+## [0.1.124] - 2026-12-24
+
+### Added
+- **Four more colour sets.** `ThemeColors` has `Catppuccin`, `TokyoNight`, `Gruvbox` and `RosePine`, before `Custom` in `ALL`. A version without them reads their names as Nimbra. Thanks, [MDrueke](https://github.com/MDrueke).
+
+## [0.1.123] - 2026-12-24
+
+### Added
+- `Contacts::name_of(address)`: the name someone goes by, as learnt from the account's mail, for a list that has only their address (mail Nimbra sends carries addresses alone in To and Cc). `None` when they are not known or have no name. Memory only.
+
+## [0.1.122] - 2026-12-24
+
+### Changed
+- **Inbox categories are off until they are chosen, on Gmail too.** `Settings::categories` (and `Engine.inboxCategories`) gives `Off` for a Gmail account with no choice saved, where it gave Gmail's own categories. A saved choice stays as it is, and an app that does not set `EngineConfig.inbox_categories` lists Gmail's categories as before.
+
+## [0.1.121] - 2026-12-23
+
+### Fixed
+- A row read from the store no longer takes another message's Message-ID for its latest message's (`Row::latest_message_id`) when the server's list gave none. Since 0.1.120 it could be any message of the conversation, and the row looked changed once its messages were read.
+
+## [0.1.120] - 2026-12-23
+
+### Breaking
+- `listing::Row` has a new public field, `message_ids`, so code that builds or destructures one field by field must name it. See Added.
+- `AccountRef` has a new public field, `default_from`, so code that builds one with a struct literal must add it. See Added.
+
+### Added
+- **The same email in several accounts can be shown once and told about once.** `listing::deduplicate` groups the rows of different accounts that are the same email (`listing::Grouped`), and `listing::duplicate_unread_overlap` counts their extra unread copies. `mail::EmailKey` (`listing::Row::email_key`) says what makes them the same: the latest message's Message-ID (`mail::dedup_message_id`) and its sender, never an email that failed its sender check. `notifying::Deduplicator` and `notifying::fresh_summaries` leave out of an account's alerts what another account already told. `listing::Row::message_ids` keeps every Message-ID known for a row. Thanks, [Tsopic](https://github.com/Tsopic).
+- **The address new mail starts from, on every kind of account.** `AccountRef::set_default_from` chooses the account's own address or one of its aliases, and `default_from` gives it first, before Gmail's default "Send mail as" address. A chosen alias that is removed (`remove_alias`) is no longer the default; one a Gmail or JMAP refresh no longer lists is passed over until it is listed again.
+
+### Fixed
+- `Backfill::progress` no longer gives `stalled` without `retry_at` for a moment after a failed step: both are set together.
+
+## [0.1.119] - 2026-12-23
+
+### Breaking
+- **`Mailbox.Priority` and `Mailbox.Other`**, two new cases for an inbox divided into Important and Other. A Swift `switch` over `Mailbox` that lists every case needs them, and so does a Kotlin `when` without an `else`. Neither is ever listed until the app sets `EngineConfig.inbox_categories`. See Added.
+- `Settings` has a new public field, `sort_on_gmail`, so code that builds one with a struct literal must add it (or use `..Default::default()`).
+
+### Added
+- **Inbox categories in the Swift and Kotlin API**, as the Mac has them, once the app says it shows them (`EngineConfig::inbox_categories`, off by default: until then every account is as before, also one whose categories came with a Mac's settings backup). `Engine::inbox_categories` says how an account's inbox is divided and `set_category_style` changes it (`CategoryStyle`: off, Categories, or Important and Other); `mailboxes`, `every_mailbox` and `cached_every_mailbox` follow it. `set_important_only` notifies only about the important ones (`check_for_changes`). `sender_category` and `choose_sender_category` always show a sender's mail in one category (`InboxCategory`).
+- Nimbra changes nothing on Gmail until `Engine::set_sort_on_gmail` turns it on for an account (`Settings::sort_on_gmail` and `sorts_inbox`, off by default, kept on the device and never in a backup), and `choose_sender_category` is refused on a Gmail account before that.
+- `Engine::search_messages` searches with one row for each message found, for conversations turned off, and `search_attachment_facts` says which rows a search found have files and invitations.
+- `Engine::start_answer` takes a message's row id (`messages_page`, `search_messages`) and answers exactly that message, in its conversation, on every kind of account. It answered only a conversation's latest message, and failed on a row's id.
+- `Preferences::attachments_above` in the Swift and Kotlin API. A settings backup made on iOS or Android now has it too.
+- Links to an email (`nimbra://message/…`) inside an email are kept in its reader blocks (`TextSpan::link`, `rich::Span::link`), in HTML and in plain text. Only those `links::parse` reads: every other scheme but http, https and mailto is still dropped. Mail already kept on the device has them once it is fetched again.
+- `mail::row_of` and `mail::rows_of` read the rows of conversations and message rows alike.
+
+### Changed
+- `Engine::snooze`, `unsnooze` and `draft_for_thread` take a message's row id for its conversation, as the Mac does; `thread_summary` and `thread_summaries` give that message's own row; and `unblock_sender` and `move_to_inbox` take its whole conversation out of the Blocked label, as one message left there keeps all of it hidden. They failed on a row's id, or moved the one message.
+
+### Fixed
+- `Engine::cached_every_mailbox` and `cached_all_inboxes` give what each account keeps. They always gave an empty list, so All inboxes opened empty until the network answered, and stayed empty offline.
+- `Engine::messages_page` leaves blocked mail out of an inbox, as the conversation lists do.
+- Gmail: `Provider::attachment_flags` (`Engine::attachment_facts`) answers for message rows, each about its message alone, so a list with conversations off shows which messages have files and invitations. It failed on them.
+- An IMAP server that says it has CONDSTORE or QRESYNC and answers BAD to `CHANGEDSINCE` (some Coremail servers) is asked for every flag instead, from then on, rather than failing each look at a folder ([desktop#1216](https://github.com/nimbra-mail/desktop/issues/1216)). Thanks, [xfblue](https://github.com/xfblue), for the report.
+- A conversation older than the time mail is kept for, kept here because it has a draft, is listed in its mailbox again when paging past the kept mail ([desktop#1124](https://github.com/nimbra-mail/desktop/issues/1124)). Thanks, [corentinclichy](https://github.com/corentinclichy), for the report.
+- JMAP: Done on a server that keeps each message in one mailbox (`maxMailboxesPerEmail` 1) files the conversation in Archive instead of leaving it in the Inbox.
+
+## [0.1.118] - 2026-12-23
+
+### Breaking
+- **`NimbraError.Protection` and `NimbraError.KeyImport`**, two new cases (Kotlin: `NimbraException.Protection`, `KeyImport`). A Swift `switch` over `NimbraError` that lists every case needs them (iOS: `MailError.init`); Kotlin's `when` with an `else` needs nothing. See Added.
+- `Settings` has a new public field, `attachments_above`, so code that builds one with a struct literal must add it (or use `..Default::default()`). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `listing::split_mailboxes` takes the account's `settings::CategoryStyle` instead of whether it has its own servers, and `listing::mailboxes` and `listing::takes_part` also take whether its inbox has categories. `Settings`, `AccountBackup`, `Summary` and `mime::Headers` have new public fields, and `mail::View` has two new cases, `Priority` and `Other`. `View::Updates` now holds Gmail's Updates, Forums and Social together, and Social is no longer listed as a mailbox of its own, also in `Engine::mailboxes`; `listing::count_of` gives no count for `View::Updates`, which is several labels'. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+- **OpenPGP in the Swift and Kotlin API**, as the Mac has it. The account's own key: `openpgpKey`, `generateOpenpgpKey`, `importOpenpgpKey` (armored or binary, its passphrase asked once: `KeyImport` with `needsPassphrase`), `exportOpenpgpPublicKey`, `exportOpenpgpBackup` (locked with a passphrase when given; the only call that hands out a secret), `removeOpenpgpKey` and `refreshOpenpgpKey`, kept in the app's `SecretStore` (`openpgp-{account}`). The key book (`KnownOpenPgpKey`, with its `OpenPgpKeyOrigin` and `OpenPgpKeyTrust`): `openpgpBook`, `openpgpBookKey`, `openpgpKnownKey`, `openpgpKeyBefore` (the key a `changed` one came after), `importOpenpgpPublicKeys`, `addAttachedOpenpgpKey` (a key attached to a message, `isOpenpgpKeyFile`), `verifyOpenpgpKey` (which also accepts a changed key) and `removeOpenpgpBookKey`. While composing: `missingOpenpgpKeys`, `discoverOpenpgpKey` (the recipient's own domain, WKD) and `searchOpenpgpKeyserver` (keys.openpgp.org, only when the user asks), both on the network; `openpgpPublicKeyFile` is Attach my public key.
+- **S/MIME in the Swift and Kotlin API**: `smimeCertificate`, `importSmimeCertificate` (a `.p12` with its password), `removeSmimeCertificate` and `missingSmimeCertificates`.
+- **Signing and encrypting mail from the apps.** `OutgoingMessage.protection` (a `MessageProtection`: sign, encrypt, OpenPGP or S/MIME, `nil` by default) is sent as it asks, and a draft asking to be encrypted is saved encrypted to the sender; `DraftMessage.protection` says what a draft asks for. `accountSecurity` says which keys an account has, the standard its new mail uses and its defaults; `setDefaultProtection` and `chooseSecurityScheme` change them, as the Mac's Security settings do. `queueSend` and `scheduleSend` refuse what cannot be done with `NimbraError.Protection` (a `ProtectionProblem`: recipients without a key, no key, a key not for the address sent from, an expired one), and `protectionProblem` asks before Send.
+- **Security verdicts on mail read.** `MailMessage.security` (a `MessageSecurity`: OpenPGP or S/MIME, the signature's `SignatureVerdict` and signer, `EncryptionState`, and whether the signer's key `changed`) and `MailMessage.protectedSubject`, the Subject an encrypted message hid. `parseMessageForAccount` opens a `.eml` with the account's keys.
+- `Settings::attachments_above`, off by default and kept in backups: whether a message's attachments show between its sender and its text rather than under its text. The desktop app reads it; a backup made on iOS or Android leaves it out. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- The Swift and Kotlin API reaches more of what the Mac's Settings keep, for the iOS and Android apps: `Engine::set_always_bcc` (and `Account::always_bcc`), `turn_account_off` and `turn_account_on` (`Account::off`), `mute_account` and `notifies_account` (`Account::muted`), `hide_space_from_badge` (`Space::hidden_from_badge`), `role_folders` and `set_role_folder` for the folders an account uses as Archive, Trash, Spam, Sent and Drafts, `add_shared_mailbox` and `remove_shared_mailbox` for Microsoft 365 shared mailboxes (`Account::shared_mailboxes`), `avatar_color` and `set_avatar_color`, and `add_sent_with_signature` for a new account's first signature.
+- `Engine::messages_page` and `read_message` list and open mail one message a row, for `Preferences::conversations` turned off.
+- `ThreadRow::draft`, `senders`, `recipients` and `message_key`, and `MailMessage::draft`.
+- `message_link`, `parse_message_link` and `is_nimbra_link` make and read `nimbra://message` links, and `Engine::find_linked_message` finds the email one names in the accounts (network).
+- `MailtoDraft::from` carries a `mailto:` link's `from=`.
+- `snooze_text::parse` reads a snooze time typed in words or shorthand, moved from the Mac's Snooze menu with its tests: `mon 4pm`, `t`, `nw`, `eow`, `7d`, `1h30m`, `in 2 weeks at 3pm`, `jan 5`, `12/25`, `2027-01-15`. It gives the time and a `snooze_text::Label` for the app to put in its own words; whether a slash date is month first is passed in (`month_first`). `snooze_text::examples_in` gives the forms to show as a hint.
+- `parse_snooze_text` (with `SnoozeGuess`, `SnoozeLabel` and `CalendarDay`) and `snooze_text_examples` bring them to the Swift and Kotlin API, and `parse_time_of_day` and `next_time_of_day` read a time of day alone ("4:30 PM", "noon").
+- `add_signature_picture`, `signature_picture_html`, `signature_picture_data_uri` and `signature_html_shown` add a picture to a signature, above or beside its text.
+- `push::Device::register_fcm` and `Engine::register_push_device_fcm` register an Android device with the push server by its FCM registration token (`{"platform": "fcm", "fcmToken": …}`, data-only pushes), within the same 30 registrations a day (network).
+- `UnsentReport::incomplete` says when some of what an earlier run left could not be looked at.
+- Inbox categories for every account ([desktop#1226](https://github.com/nimbra-mail/desktop/issues/1226)). `Settings::inbox_categories` sets each account's `CategoryStyle`: off, Categories (People, Notifications and Newsletters) or Important and Other; by default Gmail has Categories and the others none. `sorting` sorts an IMAP or JMAP inbox on the device, from its mail's headers and whom the user has written to, under Gmail's own category labels. `Provider::choose_category` always puts a sender in one category. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- On Gmail, automated mail filed under Primary moves to the category its headers say, on Gmail too, and a thread the user moves back stays. Only once the app turns the account's categories on (`Provider::sort_inbox`, `gmail::Client::with_categories`): until then nothing is changed on Gmail, and no IMAP inbox is read again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `Settings::important_only` and `notifying::new_important_mail`: an account can notify only for People and Notifications, or only for Important. Mail not sorted yet always notifies. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- An account turned off is never opened: every `Engine` call that would connect to it is refused (`invalid`, with words to show), also push, while the badge, the every-account mailboxes and link lookups pass over it. `turn_account_off` is refused while a message from the account is still on its way, as on the Mac; what waits for the connection stays in its store until it is on again. Clearing kept mail still clears it.
+- `Engine::badge_count` leaves out accounts turned off or muted and Spaces kept off the badge, and `check_for_changes` notifies about neither an account turned off nor one muted, as the Mac does. An account muted on the Mac and brought over with a settings backup is now muted on the phone too.
+
+### Fixed
+- S/MIME signatures are checked against Mozilla's certificate authorities on iOS and Android (`smime::trust`), the roots TLS already trusts there. There were none, so every intact signature showed as untrusted.
+- A thread row's `snippet` in the Swift and Kotlin API is the decrypted text once an OpenPGP message is read (`listing::Row::preview`), not the list's snippet of the encrypted message.
+- IMAP: a message moved or deleted leaves its folder's index as soon as the server confirms it, so one moved out of Trash no longer shows there still when the server answers from a copy that is behind (Zoho). Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.117] - 2026-12-23
 
 ### Added

@@ -2359,7 +2359,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nimbra-core"
-version = "0.1.117"
+version = "0.1.124"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -2398,6 +2398,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "url",
+ "webpki-root-certs",
  "webpki-roots",
  "windows-native-keyring-store",
  "windows-sys 0.61.2",
@@ -2406,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "nimbra-ffi"
-version = "0.1.117"
+version = "0.1.124"
 dependencies = [
  "anyhow",
  "chrono",

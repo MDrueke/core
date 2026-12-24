@@ -449,7 +449,7 @@ pub fn answer(
 /// Whether `subject` already starts with a reply mark ("Re:", "RE[2]:", "AW:", "SV:"…) or,
 /// for a forward, a forward mark ("Fwd:", "Fw:", "WG:", "TR:"…): it is kept as it is,
 /// so no second one goes in front of it.
-fn marked(subject: &str, forward: bool) -> bool {
+pub(crate) fn marked(subject: &str, forward: bool) -> bool {
     const REPLY: &[&str] = &["re", "aw", "sv", "antw", "odp", "vs"];
     const FORWARD: &[&str] = &["fwd", "fw", "wg", "tr", "rv", "vb", "vl", "doorst"];
     let Some((word, _)) = subject.trim_start().split_once(':') else {

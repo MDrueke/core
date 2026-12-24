@@ -215,6 +215,7 @@ impl Connection {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             id,
             email: email.to_string(),
             name: String::new(),
@@ -283,6 +284,14 @@ pub struct AccountBackup {
     /// The folders it uses for Archive, Trash and the rest (`AccountRef::mailboxes`).
     #[serde(default, skip_serializing_if = "crate::settings::Mailboxes::is_empty")]
     pub mailboxes: crate::settings::Mailboxes,
+    /// Its inbox categories (`Settings::inbox_categories`). Older backups leave the local
+    /// choice alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_categories: Option<crate::settings::CategoryStyle>,
+    /// Whether it notifies only for important mail (`Settings::important_only`). Written only
+    /// when on: a phone, which has no such setting, never turns it off on a Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub important_only: Option<bool>,
     /// Its signatures, shared ones too. Their ids hold only within the file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<SignatureBackup>,
@@ -474,6 +483,7 @@ preferences! {
     sidebar_auto_hide: bool,
     mark_read: MarkRead,
     space_next_unread: bool,
+    attachments_above: bool,
     check_every: u32,
     undo_send: u32,
     quote_replies: bool,
@@ -611,6 +621,8 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                     .map(|mailbox| mailbox.address.clone())
                     .collect(),
                 mailboxes: account.mailboxes.clone(),
+                inbox_categories: settings.inbox_categories.get(id).copied(),
+                important_only: settings.important_only.contains(id).then_some(true),
                 signatures: settings
                     .signatures
                     .iter()
@@ -837,6 +849,16 @@ impl Backup {
                     settings.muted_accounts.remove(id);
                 }
             }
+            if let Some(style) = account.inbox_categories {
+                settings.inbox_categories.insert(id.clone(), style);
+            }
+            if let Some(only) = account.important_only {
+                if only {
+                    settings.important_only.insert(id.clone());
+                } else {
+                    settings.important_only.remove(id);
+                }
+            }
             if let Some(local) = settings.accounts.iter_mut().find(|a| a.id == *id) {
                 if let Some(spaces) = &spaces {
                     local.space = account.space.as_ref().and_then(|s| spaces.get(s)).cloned();
@@ -970,6 +992,7 @@ mod tests {
             space: None,
             shared_mailboxes: Vec::new(),
             mailboxes: Default::default(),
+            default_from: String::new(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -1410,6 +1433,7 @@ mod tests {
                 "theme": "sepia",
                 "mark_read": "never",
                 "space_next_unread": true,
+                "attachments_above": true,
                 "compose_in_window": true,
                 "html_renderer": "blitz",
                 "collapsed": ["labels", "", "labels", "a\u{7}b"],
@@ -1435,6 +1459,7 @@ mod tests {
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
         assert!(into.space_next_unread);
+        assert!(into.attachments_above);
         assert!(into.compose_in_window);
         assert_eq!(into.html_renderer, HtmlRenderer::Blitz);
         assert_eq!(into.collapsed, ["labels"]);

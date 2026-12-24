@@ -683,6 +683,8 @@ pub(crate) struct Email {
     pub(crate) authentication: Vec<String>,
     /// Its Message-ID, without angle brackets (`messageId`), when asked for and it has one.
     pub(crate) message_id: Option<String>,
+    /// What its headers say it is (`sorting::shape`): plain when they were not asked for.
+    pub(crate) shape: crate::sorting::Shape,
 }
 
 /// What a list row needs of each message.
@@ -703,6 +705,29 @@ pub(crate) const ROW: &[&str] = &[
     "attachments",
     "header:Authentication-Results:asText:all",
     "messageId",
+    // What `sorting::shape` reads (raw, null when missing).
+    "header:List-Id",
+    "header:List-Post",
+    "header:List-Unsubscribe",
+    "header:List-Unsubscribe-Post",
+    "header:List-Help",
+    "header:Return-Path",
+    "header:Precedence",
+    "header:Auto-Submitted",
+    "header:X-Auto-Response-Suppress",
+    "header:Feedback-ID",
+    "header:X-SES-Outgoing",
+    "header:X-Mailgun-Sid",
+    "header:X-SG-EID",
+    "header:X-MC-User",
+    "header:X-Mandrill-User",
+    "header:X-PM-Message-Id",
+    "header:X-SFMC-Stack",
+    "header:X-MSFBL",
+    "header:X-CSA-Complaints",
+    "header:X-MSYS-API",
+    "header:X-MarketoID",
+    "header:Reply-To",
 ];
 
 /// `Email/get`'s arguments `args` asking for `properties`, and of the parts they read only
@@ -837,6 +862,19 @@ impl Email {
                         .collect()
                 })
                 .unwrap_or_default(),
+            shape: crate::sorting::shape(
+                |name| value.get(format!("header:{name}")).and_then(Value::as_str),
+                &value
+                    .pointer("/from/0/email")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase(),
+                value
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
             message_id: value
                 .get("messageId")
                 .and_then(Value::as_array)
@@ -1042,6 +1080,16 @@ pub struct Client {
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
     query_pages: Mutex<list::QueryPages>,
+    /// The account's contacts, which sort its inbox into the Split Inbox (`sorting`).
+    contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
+    /// Whether its Split Inbox is on: only then are its categories listed and counted
+    /// (`Provider::sort_inbox`).
+    split: std::sync::atomic::AtomicBool,
+    /// The inbox threads each sender's mail was listed in, by address (`sorted`), so a
+    /// sender put in a category (`Provider::choose_category`) has their threads told.
+    senders: Mutex<HashMap<String, HashSet<String>>>,
+    /// Threads sorted anew since the last look at what changed, told with it (`history`).
+    told: Mutex<Vec<String>>,
 }
 
 impl Drop for Client {
@@ -1082,6 +1130,10 @@ impl Client {
             clock: crate::listing::CountClock::default(),
             watch: Arc::default(),
             query_pages: Mutex::default(),
+            contacts: std::sync::OnceLock::new(),
+            split: std::sync::atomic::AtomicBool::new(false),
+            senders: Mutex::default(),
+            told: Mutex::default(),
         }
     }
 
@@ -1323,7 +1375,23 @@ impl Provider for Client {
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
-        self.history_since(start)
+        if self.sorted_anew() {
+            return Err(crate::mail::HistoryExpired.into());
+        }
+        let mut changes = self.history_since(start)?;
+        for thread in std::mem::take(&mut *self.told.lock().unwrap()) {
+            if !changes.threads.contains(&thread) {
+                changes.threads.push(thread);
+            }
+        }
+        Ok(changes)
+    }
+
+    fn choose_category(&self, address: &str, _category: Option<crate::sorting::Category>) {
+        let address = address.trim().to_lowercase();
+        if let Some(threads) = self.senders.lock().unwrap().get(&address) {
+            self.told.lock().unwrap().extend(threads.iter().cloned());
+        }
     }
 
     fn wait_for_change(&self, timeout: Duration) -> bool {
@@ -1341,9 +1409,13 @@ impl Provider for Client {
         limit: usize,
         page: Option<&str>,
     ) -> Result<(Vec<Summary>, Option<String>)> {
+        if let Some(contacts) = self.sorts(view) {
+            return self.category_page(view.base(), limit, page, contacts.as_ref());
+        }
         self.in_label(view, label_id, |client, label_id| {
             client.page(view, label_id, limit, page)
         })
+        .map(|(rows, next)| (self.sorted(rows), next))
     }
 
     fn lists_messages(&self) -> bool {
@@ -1356,8 +1428,22 @@ impl Provider for Client {
         limit: usize,
         page: Option<&str>,
     ) -> Result<(Vec<Summary>, Option<String>)> {
+        // A category's are the inbox's in it, page by page.
+        let asked = view;
+        let view = if self.sorts(view).is_some() {
+            View::Inbox
+        } else {
+            view
+        };
         self.in_label(view, label_id, |client, label_id| {
             Client::messages_page(client, view, label_id, limit, page)
+        })
+        .map(|(rows, next)| {
+            let mut rows = self.sorted(rows);
+            if asked != view {
+                rows.retain(|row| asked.base().holds(&row.labels, None) == Some(true));
+            }
+            (rows, next)
         })
     }
     fn message_rows(
@@ -1365,11 +1451,15 @@ impl Provider for Client {
         threads: &[String],
         recipient: bool,
     ) -> Result<Vec<Option<Vec<Summary>>>> {
-        self.routed_many(
+        let found = self.routed_many(
             threads,
             || None,
             |client, threads| client.message_rows_of(threads, recipient),
-        )
+        )?;
+        Ok(found
+            .into_iter()
+            .map(|rows| rows.map(|rows| self.sorted(rows)))
+            .collect())
     }
     fn message(&self, id: &str) -> Result<Message> {
         self.routed(id, Client::read_message)
@@ -1380,6 +1470,9 @@ impl Provider for Client {
         label_id: Option<&str>,
         count: usize,
     ) -> Result<Option<String>> {
+        if let Some(contacts) = self.sorts(view) {
+            return self.category_after(view.base(), count, contacts.as_ref());
+        }
         self.in_label(view, label_id, |client, label_id| {
             client.after(view, label_id, count)
         })
@@ -1393,7 +1486,19 @@ impl Provider for Client {
     }
 
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
-        self.summaries_routed(ids, recipient)
+        let found = self.summaries_routed(ids, recipient)?;
+        Ok(found
+            .into_iter()
+            .map(|row| row.map(|row| self.sorted(vec![row]).remove(0)))
+            .collect())
+    }
+
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        let _ = self.contacts.set(contacts.clone());
+    }
+
+    fn sort_inbox(&self, on: bool) {
+        self.split.store(on, Ordering::Relaxed);
     }
 
     fn find_message(&self, message_id: &str) -> Result<Option<String>> {
@@ -1562,9 +1667,13 @@ impl Provider for Client {
     }
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        let Ok((counts, settled)) = self.count_all(label_ids) else {
+        let Ok((mut counts, mut settled)) = self.count_all(label_ids) else {
             return HashMap::new();
         };
+        if let Ok(categories) = self.category_counts(label_ids) {
+            settled.extend(categories.keys().cloned());
+            counts.extend(categories);
+        }
         // A complete Mailbox/get also settles ids with no corresponding mailbox
         // (including the sidebar's Gmail categories). Leave their counts absent. Those of
         // a shared account that failed are not settled.

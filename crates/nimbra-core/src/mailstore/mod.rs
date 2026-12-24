@@ -2278,7 +2278,8 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
-    t.message_id, t.people, t.decrypted";
+    t.message_id, t.people, t.decrypted,
+    (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid)";
 
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
 /// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
@@ -2350,12 +2351,22 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             labels: json(row.get(13)?),
             message_labels: json(row.get(14)?),
             senders: json(row.get(15)?),
-            // The latest message's alone (`threads.message_id`); every message's is in
-            // `message_ids`, for `find_message`.
-            message_ids: row.get::<_, Option<String>>(24)?.into_iter().collect(),
+            // Every known Message-ID from `message_ids`, keeping `threads.message_id` last: the
+            // last is taken for the latest message's. None while that one is not known, or
+            // any other message's would be.
+            message_ids: match row.get::<_, Option<String>>(24)? {
+                Some(latest) => {
+                    let mut ids: Vec<String> = json(row.get(27)?);
+                    ids.retain(|id| id != &latest);
+                    ids.push(latest);
+                    ids
+                }
+                None => Vec::new(),
+            },
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
             has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),
+            shapes: Vec::new(),
         },
         recipient,
     })

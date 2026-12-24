@@ -44,6 +44,8 @@ pub struct Headers {
     pub authentication: Vec<String>,
     /// The addresses it was delivered to (`delivered_to`).
     pub delivered_to: Vec<String>,
+    /// What its headers say it is (`sorting::shape`).
+    pub shape: crate::sorting::Shape,
 }
 
 /// One whole message. `message_key` is the backend's id for it, carried by its attachments.
@@ -276,6 +278,9 @@ pub fn headers(raw_header_bytes: &[u8]) -> Option<Headers> {
     }
     // The first names the thread's root; the last are the closest.
     let references = crate::mail::capped_references(ids(parsed.headers().value("References")));
+    let from = from_of(&parsed);
+    let subject = parsed.subject().map(clean_header).unwrap_or_default();
+    let shape = crate::sorting::shape(|name| header_raw(&parsed, name), &from.address, &subject);
     Some(Headers {
         message_id: ids(parsed.headers().value("Message-ID"))
             .into_iter()
@@ -285,13 +290,14 @@ pub fn headers(raw_header_bytes: &[u8]) -> Option<Headers> {
             .into_iter()
             .next(),
         references,
-        from: from_of(&parsed),
+        from,
         to: people_of(parsed.all_to()),
         cc: people_of(parsed.all_cc()),
-        subject: parsed.subject().map(clean_header).unwrap_or_default(),
+        subject,
         timestamp_ms: timestamp_ms(&parsed),
         authentication: authentication_results(&parsed),
         delivered_to: delivered_to(&parsed),
+        shape,
     })
 }
 

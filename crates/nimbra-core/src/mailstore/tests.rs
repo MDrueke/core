@@ -1677,6 +1677,26 @@ fn nothing_older_than_the_window_is_kept_and_scrolling_past_it_still_works() {
 }
 
 #[test]
+fn an_old_conversation_with_a_draft_is_listed_past_the_window() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    fake.add(Fake::thread("new", &["INBOX"], now));
+    fake.add(Fake::thread("old", &["INBOX"], now - 700 * DAY));
+    fake.add(Fake::thread("draft", &["INBOX", "DRAFT"], now - 800 * DAY));
+    // Kept for its draft, though it is past the year.
+    page(&*fake, &db, View::Drafts, None, None, 10).unwrap();
+    assert!(db.thread("draft").unwrap().is_some());
+    // The first time, and once the store knows the inbox down to the window.
+    for _ in 0..2 {
+        let listed = page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+        assert_eq!(ids(&listed.rows), ["new", "old", "draft"]);
+        assert!(!listed.more);
+    }
+    remove_db(&db);
+}
+
+#[test]
 fn the_window_moves_once_a_day_not_with_every_check() {
     let now = now_ms();
     let cutoff = Window::OneYear.cutoff_ms(now).unwrap();
@@ -3399,6 +3419,29 @@ fn a_row_names_its_latest_message_for_a_link() {
 }
 
 #[test]
+fn a_row_never_takes_another_messages_id_for_its_latest() {
+    let db = MailStore::temp();
+    // The list gives no Message-ID; the messages, once read, give theirs.
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let listed = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(listed.latest_message_id, None);
+    let mut old = fake.thread("a").unwrap().remove(0);
+    old.message_id = "<zz-old@x>".into();
+    old.timestamp_ms -= 1;
+    let mut reply = fake.thread("a").unwrap().remove(0);
+    reply.message_id = "<aa-reply@x>".into();
+    assert!(db.keep_thread("a", vec![old, reply]).unwrap());
+    // The list still said nothing: the same row as before, not a new one to save.
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.latest_message_id, None);
+    // The latest message's own header says which it is.
+    let row = db.thread("a").unwrap().unwrap();
+    assert_eq!(row.message_id(), Some("<aa-reply@x>"));
+    remove_db(&db);
+}
+
+#[test]
 fn a_row_keeps_who_it_can_name_until_the_thread_changes() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
@@ -3421,6 +3464,46 @@ fn a_row_keeps_who_it_can_name_until_the_thread_changes() {
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
     let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
     assert_eq!(row.cast.senders, vec![person("Ana", "ana@x.test")]);
+    remove_db(&db);
+}
+
+#[test]
+fn reading_a_stored_row_preserves_all_message_ids_with_latest_last() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    fake.threads.lock().unwrap()[0].message_ids =
+        vec!["<first@x>".into(), "<second@x>".into(), "<latest@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.latest_message_id.as_deref(), Some("<latest@x>"));
+    assert_eq!(row.message_ids.len(), 3);
+    assert!(row.message_ids.contains(&"<first@x>".to_string()));
+    assert!(row.message_ids.contains(&"<second@x>".to_string()));
+    assert_eq!(
+        row.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
+
+    let single = db.thread("a").unwrap().unwrap();
+    assert_eq!(single.message_ids.len(), 3);
+    assert_eq!(
+        single.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
+
+    // Loading messages keeps the additional header message_id too.
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<loaded@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    let loaded = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert!(loaded.message_ids.contains(&"<first@x>".to_string()));
+    assert!(loaded.message_ids.contains(&"<second@x>".to_string()));
+    assert!(loaded.message_ids.contains(&"<loaded@x>".to_string()));
+    assert_eq!(
+        loaded.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
     remove_db(&db);
 }
 

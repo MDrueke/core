@@ -392,6 +392,18 @@ impl Provider for Delegated {
             .fold(self.own.writes(), |all, share| all + share.client.writes())
     }
 
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        self.own.sort_with(contacts);
+    }
+
+    fn sort_inbox(&self, on: bool) {
+        self.own.sort_inbox(on);
+    }
+
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        self.own.choose_category(address, category);
+    }
+
     fn forget_rows(&self) {
         self.own.forget_rows();
         for share in &self.shares {
