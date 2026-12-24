@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.123] - 2026-12-24
+
 ### Added
 - `Contacts::name_of(address)`: the name someone goes by, as learnt from the account's mail, for a list that has only their address (mail Nimbra sends carries addresses alone in To and Cc). `None` when they are not known or have no name. Memory only.
 
