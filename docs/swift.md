@@ -57,6 +57,7 @@ The Swift API, by area (each `Engine` method says in its doc whether it goes to 
 | Templates | `templates`, `templateNamed` (ask before replacing), `saveTemplate`, `renameTemplate`, `deleteTemplate`, `restoreTemplate` (errors: `TemplateError`) |
 | Signatures | `signatures`, `addSignature`, `updateSignature`, `deleteSignature`, `setDefaultSignature`, `setSignatureShared` |
 | Preferences | `preferences`, `setPreferences` (the shared `Settings`), `clearKeptMail` |
+| Set up from a computer | `isPhoneSetupCode`, `PhoneSetup.receive` (local network) and `cancel`, then `reviewSettingsBackup` and `importSettingsBackup`. Only for a code from the app's own camera, never from a link |
 | Staying current | `checkForChanges` (what to notify about), `watch` (`ChangeWatch`), `checkIntervalSeconds`, `pendingWork` (the next deadline for a timer or background task), `badgeCount`, `markReadAfterMs` |
 | Push | `registerPushDevice`, `forgetPushDevice`, `enablePush(accountId:target:existing:)`, `renewPush`, `disablePush` (a `PushRegistration` to keep; errors `NeedsConsent`, `Unsupported`, `UnknownDevice`, `DeviceRejected`); `PushPeek(config:secrets:)` with `peekGmail` and `peekGraph` (a `PushNews`) in the Notification Service Extension. See [Push](push.md) |
 
