@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.132] - 2026-12-26
+
 ### Added
 
 - **iOS and Android can hold back mail from people the user does not know** (Gatekeeper in the macOS app, `screener` in the engine). `Engine::set_screener` turns it on for an account and `screener_on` says whether it is; `screener_waiting` lists the conversations that wait and `check_screener` looks for them again; `let_sender_in`, `block_waiting_sender` and `undo_sender_answer` answer a sender and take the answer back. What waits is left out of the inbox lists, `counts`, `cached_counts`, `badge_count` and `check_for_changes`. Off until the app turns it on, and nothing changes until then. Each device has its own answers. Thanks, [corentinclichy](https://github.com/corentinclichy).
