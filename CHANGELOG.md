@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.133] - 2026-12-27
+
 ### Added
 
 - `Backfill::start_eager` fills an IMAP account whose host sets no limit without pausing between steps, and fetches the next messages while the last are written. After a slow-down or a lost connection it goes at the usual pace for ten minutes. `start` and `start_adaptive` keep their pace.
