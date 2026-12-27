@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.134] - 2026-12-27
+
 ### Breaking
 
 - `mail::Message` and `listing::Header` have four new fields, `signers`, `enforced`, `proof` and `on_list`: Rust code that builds them must set them. The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
