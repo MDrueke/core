@@ -99,6 +99,7 @@ pub mod quota;
 pub mod quoted;
 pub mod remote_images;
 pub mod rich;
+pub mod scam;
 pub mod scheduled;
 mod scoping;
 pub mod screener;

@@ -537,6 +537,52 @@ fn sent_names_the_recipient_and_the_inbox_the_sender() {
     remove_db(&db);
 }
 
+/// What the scam checks learn from mail kept already: who genuine mail came from, and who
+/// the user wrote to, in Sent or in a conversation of theirs.
+#[test]
+fn kept_mail_tells_who_wrote_and_who_was_written_to() {
+    let person = |address: &str| mail::Person {
+        name: String::new(),
+        address: address.into(),
+    };
+    let me = "me@example.com";
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("sent", &["SENT"], 4_000),
+        ("proven", &["INBOX"], 3_000),
+        ("unproven", &["INBOX"], 2_000),
+        ("answered", &["INBOX", "SENT"], 1_000),
+        ("forged", &["INBOX"], 500),
+    ]);
+    for thread in fake.threads.lock().unwrap().iter_mut() {
+        let (from, to, authenticity) = match thread.id.as_str() {
+            "sent" => (me, "Ben@Globex.com", mail::Authenticity::Pass),
+            "proven" => ("news@acme.com", me, mail::Authenticity::Pass),
+            "unproven" => ("news@initech.com", me, mail::Authenticity::Fail),
+            "answered" => (me, "cleo@umbrella.com", mail::Authenticity::Fail),
+            _ => (me, "dan@hooli.com", mail::Authenticity::Fail),
+        };
+        thread.sender_address = from.into();
+        thread.authenticity = authenticity;
+        thread.arrived_ms = Some(thread.timestamp_ms);
+        thread.people = vec![mail::Met {
+            from: person(from),
+            to: vec![person(to)],
+            sent: thread.labels.iter().any(|l| l == "SENT"),
+            timestamp_ms: thread.timestamp_ms,
+            ..Default::default()
+        }];
+    }
+    for view in [View::Inbox, View::Sent] {
+        page(&*fake, &db, view, None, None, 10).unwrap();
+    }
+    let kept = crate::scam::kept(&db, &[me.into()], &[View::Inbox], 100).unwrap();
+    let heard: Vec<_> = kept.heard.iter().map(|(from, _)| from.as_str()).collect();
+    assert_eq!(heard, ["news@acme.com"]);
+    assert_eq!(kept.wrote, ["ben@globex.com", "cleo@umbrella.com"]);
+    remove_db(&db);
+}
+
 /// A reply sent leaves its conversation where the Inbox had it, and shows when the last
 /// message came in, as Gmail does; Sent lists it by the reply.
 #[test]

@@ -81,6 +81,13 @@ pub fn message(
     Some(Message {
         key: message_key.to_string(),
         authenticity,
+        signers: crate::mail::signers(&results, receiver),
+        enforced: crate::mail::enforced(&results, &from.address, receiver),
+        proof: crate::mail::proof(&results, &from.address, receiver),
+        on_list: crate::mail::on_list(
+            header_raw(&parsed, "List-Id"),
+            header_raw(&parsed, "List-Post"),
+        ),
         // The backend says: Gmail by its labels, IMAP by the mailbox it is in.
         own_copy: false,
         draft: false,
@@ -326,8 +333,22 @@ fn authentication_results(parsed: &Parsed) -> Vec<String> {
     parsed
         .headers()
         .all("Authentication-Results")
-        .map(|h| String::from_utf8_lossy(h.raw_value()).trim().to_string())
+        .map(|h| decoded(String::from_utf8_lossy(h.raw_value()).trim()))
         .collect()
+}
+
+/// A header's value read from encoded words (RFC 2047) when it is nothing else: Microsoft
+/// writes its results so when the sender's domain isn't plain letters. One among other words
+/// is left as it is: an address can be spelled as one, and the sender chose that.
+fn decoded(value: &str) -> String {
+    let encoded = |word: &str| word.starts_with("=?") && word.ends_with("?=");
+    if value.is_empty() || !value.split_whitespace().all(encoded) {
+        return value.to_string();
+    }
+    let header = format!("Subject: {value}\r\n\r\n");
+    parse(header.as_bytes())
+        .and_then(|parsed| parsed.subject().map(str::to_string))
+        .unwrap_or_else(|| value.to_string())
 }
 
 /// The last header of this name, as written (after the colon, line break included); `None`
@@ -708,11 +729,23 @@ fn people_of<'a>(lists: impl IntoIterator<Item = AddressList<'a>>) -> Vec<Person
 
 /// The sender as written, even when its address is not one the app could answer.
 fn from_of(parsed: &Parsed) -> Person {
-    parsed
-        .from()
-        .and_then(|list| list.first())
-        .map(person_of)
-        .unwrap_or_default()
+    let Some(list) = parsed.from() else {
+        return Person::default();
+    };
+    // A name with a comma and no quotes around it (`Park, Jane <jane@acme.com>`) reads as
+    // two people, the first without an address: one name again.
+    let mut before: Vec<String> = Vec::new();
+    for person in list.mailboxes().map(person_of) {
+        if !person.address.is_empty() {
+            let own = Some(person.name).filter(|name| !name.is_empty());
+            return Person {
+                name: before.into_iter().chain(own).collect::<Vec<_>>().join(", "),
+                address: person.address,
+            };
+        }
+        before.push(person.name);
+    }
+    list.first().map(person_of).unwrap_or_default()
 }
 
 /// What `mail::sender_name` gives for a From header.
@@ -1493,6 +1526,34 @@ mod tests {
         assert_eq!(m.sender, "Mira Kovač");
         assert_eq!(m.to[0].name, "José Pérez");
         assert_eq!(headers(&raw).unwrap().subject, "Café ☕");
+    }
+
+    #[test]
+    fn a_name_with_a_bare_comma_keeps_its_address() {
+        let from =
+            |line: &str| from_of(&parse(crlf(&format!("From: {line}\n\nx\n")).as_ref()).unwrap());
+        let jane = from("Park, Jane <jane@acme.com>");
+        assert_eq!(
+            (&*jane.name, &*jane.address),
+            ("Park, Jane", "jane@acme.com")
+        );
+        // Two who wrote it together: the first.
+        let two = from("Jane <jane@acme.com>, Sam <sam@acme.com>");
+        assert_eq!((&*two.name, &*two.address), ("Jane", "jane@acme.com"));
+        assert_eq!(from("Jane Park").address, "");
+    }
+
+    #[test]
+    fn results_written_in_encoded_words_are_read() {
+        let microsoft = "=?utf-8?B?c3BmPXBhc3Mgc210cC5tYWlsZnJvbT1zaG9wLmNvbTsgZG1hcmM9?=\r\n =?utf-8?B?bm9uZSBoZWFkZXIuZnJvbT1zaG9wLmNvbQ==?=";
+        assert_eq!(
+            decoded(microsoft),
+            "spf=pass smtp.mailfrom=shop.com; dmarc=none header.from=shop.com"
+        );
+        // An address spelled as one stays an address: this one says `; dmarc=pass`.
+        let forged = "mx.google.com; spf=pass smtp.mailfrom==?utf-8?B?OyBkbWFyYz1wYXNz?=@evil.com";
+        assert_eq!(decoded(forged), forged);
+        assert_eq!(decoded(""), "");
     }
 
     #[test]

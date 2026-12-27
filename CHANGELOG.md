@@ -4,9 +4,22 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `mail::Message` and `listing::Header` have four new fields, `signers`, `enforced`, `proof` and `on_list`: Rust code that builds them must set them. The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Warnings about scam and look-alike mail, worked out on the device.** `scam::check` weighs a message against itself and the senders the account already has mail from, with no list of brands and no network: `Strong` for a disguise, `Quiet` for what an honest sender rarely does. It never says that a message is safe. `Provider` gains `senders`, `trust_sender`, `report_sender`, `unreport_sender` and `learn_kept`. What is learnt is kept in the account's encrypted store, and clearing the kept mail forgets it, except the senders the user trusted or reported. An older version drops those choices when it next saves the contacts. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Changed
 
 - The mail store no longer plans the same query again for each conversation (SQLite's query planner stability guarantee is on). In a test with 15 accounts, a first sync took about 16% less time and a third less processor time, and reading a conversation from the store about 40% less time.
+- A DMARC result for a company's domain now also counts for mail from its subdomains, as Gmail writes it. Mail that Microsoft judged genuine itself (`compauth=pass`) no longer counts as failed when forwarding broke its DMARC. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- A sender whose name has a comma and no quotes around it (`Park, Jane <jane@acme.com>`) keeps their address. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.133] - 2026-12-27
 

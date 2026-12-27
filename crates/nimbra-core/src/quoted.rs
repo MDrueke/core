@@ -245,6 +245,22 @@ pub fn history_block(blocks: &[Block]) -> Option<usize> {
     (block < blocks.len()).then_some(block)
 }
 
+/// How many of `blocks`, from the first, hold what the sender of a message wrote: up to its
+/// trailing history (`history_block`), or to a line under their words that says who wrote
+/// the rest ("On 4 Dec, Ana wrote:"), as Yahoo quotes a message with no mark on its text.
+pub fn written(blocks: &[Block]) -> usize {
+    let own = history_block(blocks).unwrap_or(blocks.len());
+    let words = |block: &Block| !block.text.trim().is_empty();
+    let Some(first) = blocks.iter().position(words) else {
+        return own;
+    };
+    blocks[..own]
+        .iter()
+        .skip(first + 1)
+        .position(|block| block.quote == 0 && block.text.split('\n').any(is_attribution))
+        .map_or(own, |at| first + 1 + at)
+}
+
 // ------------------------------------------------------------------ emails as sent
 
 const SKIPPED: &[&str] = &[
@@ -661,6 +677,21 @@ mod tests {
             let blocks = crate::rich::from_text(paragraphs.iter().map(|p| p.to_string()).collect());
             assert_eq!(history_block(&blocks), None, "{paragraphs:?}");
         }
+    }
+
+    #[test]
+    fn what_was_written_ends_where_someone_else_s_words_start() {
+        let written = |paragraphs: &[&str]| {
+            super::written(&crate::rich::from_text(
+                paragraphs.iter().map(|p| p.to_string()).collect(),
+            ))
+        };
+        let said = "On Fri, Dec 4, 2026, Ben Ortiz <ben@example.com> wrote:";
+        assert_eq!(written(&["Fine.", said, "Lunch?"]), 1);
+        assert_eq!(written(&["Fine.", said, "> Lunch?"]), 1);
+        // Nothing above it, or none: all of it.
+        assert_eq!(written(&[said, "Lunch?"]), 2);
+        assert_eq!(written(&["Fine.", "Lunch?"]), 2);
     }
 
     #[test]

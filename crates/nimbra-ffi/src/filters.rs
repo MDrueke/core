@@ -238,6 +238,8 @@ mod tests {
 
     #[test]
     fn filters_are_kept_in_order_for_each_account() {
+        // The backup's test counts every account's filters, and one is deleted here.
+        let _held = crate::engine::locked(&crate::engine::tests::PREFERENCES);
         let engine = engine();
         let (id, _) = fake_account(&engine, "filters@example.org");
         let (other, _) = fake_account(&engine, "nofilters@example.org");
