@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - `Backfill::start_eager` fills an IMAP account whose host sets no limit without pausing between steps, and fetches the next messages while the last are written. After a slow-down or a lost connection it goes at the usual pace for ten minutes. `start` and `start_adaptive` keep their pace.
+- **New Space, the same in every app.** `Settings::make_space` and, in the Swift and Kotlin API, `Engine::make_space` make a Space with its accounts in one call. The first one made comes with "Personal" only for the accounts left out of it, and stands alone when there are none. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ### Changed
 
@@ -32,6 +33,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Short or empty previews are filled in while older mail is still downloading, and those a lost connection interrupted are tried again.
 - A server that never gives older messages by their position no longer stops an IMAP folder's older mail from being found.
 - A mail server that sends far more than it announced can no longer fill the memory: one answer is read up to 256 MiB.
+- **Deleting a Space no longer deletes the only other one.** One Space can now stand alone, with every account in it: `Settings::spaces_on` is true from one, `remove_space` clears the Spaces only with the last, and a settings backup carries a lone Space. In the Swift and Kotlin API, `Engine::spaces` can now list a single one. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.132] - 2026-12-26
 
