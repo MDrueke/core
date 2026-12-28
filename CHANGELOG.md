@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.135] - 2026-12-28
+
 ### Breaking
 
 - `notifying::new_important_mail` takes the account's muted labels as its last argument (`Settings::muted_labels_of`; an empty set for none). The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
