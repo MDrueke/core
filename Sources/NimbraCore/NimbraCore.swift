@@ -1593,7 +1593,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -4014,7 +4015,8 @@ open func cancelSignIn(requestId: String)  {try! rustCall() {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -24789,7 +24791,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() != 46164) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 49560) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 19880) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {

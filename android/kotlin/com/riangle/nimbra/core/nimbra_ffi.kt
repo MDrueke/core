@@ -2513,7 +2513,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() and 0xFFFF) != 46164) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() and 0xFFFF) != 49560) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() and 0xFFFF) != 19880) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() and 0xFFFF) != 17557) {
@@ -4831,7 +4831,8 @@ public interface EngineInterface {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -7556,7 +7557,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */

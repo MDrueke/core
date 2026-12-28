@@ -383,6 +383,10 @@ pub struct AccountBackup {
     /// when on: a phone, which has no such setting, never turns it off on a Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub important_only: Option<bool>,
+    /// Its labels and folders whose new mail never notifies (`Settings::muted_labels`), by
+    /// id. Written only when some are: an older backup, or a phone's, leaves them alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_labels: Option<Vec<String>>,
     /// Its signatures, shared ones too. Their ids hold only within the file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<SignatureBackup>,
@@ -830,6 +834,10 @@ pub fn export_with(
                 mailboxes: account.mailboxes.clone(),
                 inbox_categories: settings.inbox_categories.get(id).copied(),
                 important_only: settings.important_only.contains(id).then_some(true),
+                muted_labels: settings
+                    .muted_labels
+                    .get(id)
+                    .map(|labels| labels.iter().cloned().collect()),
                 signatures: settings
                     .signatures
                     .iter()
@@ -1127,6 +1135,12 @@ impl Backup {
             }
             if let Some(style) = account.inbox_categories {
                 settings.inbox_categories.insert(id.clone(), style);
+            }
+            if let Some(labels) = &account.muted_labels {
+                settings.muted_labels.remove(id);
+                for label in names(labels, MAX_LABELS) {
+                    settings.mute_label(id, &label, true);
+                }
             }
             if let Some(only) = account.important_only {
                 if only {
@@ -1490,6 +1504,7 @@ mod tests {
     fn mutes_follow_matched_accounts_across_devices() {
         let mut from = set_up();
         from.muted_accounts.insert(String::new());
+        from.mute_label("", "Label_news", true);
         let mut into = Settings {
             accounts: vec![
                 account("changed", "ana@example.com"),
@@ -1499,7 +1514,11 @@ mod tests {
             muted_accounts: ["other".into(), "extra".into()].into(),
             ..Settings::default()
         };
+        into.mute_label("other", "Label_kept", true);
         round_trip(&from, &mut into);
+        assert!(into.is_label_muted("changed", "Label_news"));
+        // An account with none muted in the file keeps its own.
+        assert!(into.is_label_muted("other", "Label_kept"));
         assert_eq!(
             into.muted_accounts,
             ["changed".into(), "extra".into()].into()

@@ -37,6 +37,10 @@ pub struct Settings {
     /// Local account ids whose new mail stays silent, even in All inboxes.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub muted_accounts: std::collections::BTreeSet<String>,
+    /// By local account id, its labels and folders (ids) whose new mail never notifies, in
+    /// the inbox too (`mute_label`, `notifying::told`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub muted_labels: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Local account ids turned off (`accounts::turn_off`): still listed in `accounts`, with
     /// their sign-ins and kept mail, but nothing checks, lists or sends from them until they
     /// are turned on again (`on_accounts`). An older version passes over the field and has
@@ -1536,6 +1540,7 @@ impl Default for Settings {
             templates: Vec::new(),
             notifications: true,
             muted_accounts: Default::default(),
+            muted_labels: Default::default(),
             off_accounts: Default::default(),
             inbox_categories: Default::default(),
             important_only: Default::default(),
@@ -1640,6 +1645,38 @@ impl Settings {
         self.notifications
             && !self.muted_accounts.contains(id)
             && !(self.spaces_on() && self.muted_spaces.contains(self.space_of(id)))
+    }
+
+    /// The labels and folders of `account` whose new mail never notifies (`mute_label`).
+    pub fn muted_labels_of(&self, account: &str) -> std::collections::BTreeSet<String> {
+        self.muted_labels.get(account).cloned().unwrap_or_default()
+    }
+
+    /// Whether new mail with this label (or in this folder) of `account` stays silent.
+    pub fn is_label_muted(&self, account: &str, label: &str) -> bool {
+        self.muted_labels
+            .get(account)
+            .is_some_and(|labels| labels.contains(label))
+    }
+
+    /// Mutes or unmutes new mail with a label (or in a folder) of `account`. Whether it
+    /// changed.
+    pub fn mute_label(&mut self, account: &str, label: &str, muted: bool) -> bool {
+        if muted {
+            return self
+                .muted_labels
+                .entry(account.to_string())
+                .or_default()
+                .insert(label.to_string());
+        }
+        let Some(labels) = self.muted_labels.get_mut(account) else {
+            return false;
+        };
+        let removed = labels.remove(label);
+        if labels.is_empty() {
+            self.muted_labels.remove(account);
+        }
+        removed
     }
 
     /// Whether the account's Space lets its unread count on the app's badge: not when the
@@ -3337,6 +3374,22 @@ mod tests {
         assert!(!back.notifies_account("b"));
         settings.mute_space(&work, false);
         assert!(settings.notifies_account("b"));
+    }
+
+    #[test]
+    fn muted_labels_are_kept_per_account_and_go_with_it() {
+        let mut settings = three();
+        assert!(settings.mute_label("b", "Label_news", true));
+        assert!(!settings.mute_label("b", "Label_news", true), "once");
+        assert!(settings.is_label_muted("b", "Label_news"));
+        assert!(!settings.is_label_muted("a", "Label_news"));
+        let back = from_file(&to_file(&settings).unwrap()).unwrap();
+        assert_eq!(back.muted_labels_of("b"), ["Label_news".to_string()].into());
+        assert!(settings.mute_label("b", "Label_news", false));
+        assert!(settings.muted_labels.is_empty());
+        settings.mute_label("b", "Label_news", true);
+        crate::accounts::remove(&mut settings, "b");
+        assert!(settings.muted_labels.is_empty());
     }
 
     #[test]

@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `notifying::new_important_mail` takes the account's muted labels as its last argument (`Settings::muted_labels_of`; an empty set for none). The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Labels and folders whose new mail never notifies.** `Settings::mute_label`, `is_label_muted` and `muted_labels_of` keep them for each account, and `notifying::told` says whether a conversation notifies: never with a muted label, in the inbox too. Unread counts and badges are unchanged. `Engine::check_for_changes` follows them, renaming a label or folder keeps its mute, and backups carry them. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.134] - 2026-12-27
 
 ### Breaking
