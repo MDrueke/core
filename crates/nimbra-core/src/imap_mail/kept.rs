@@ -118,6 +118,8 @@ impl Base {
                 tag_names: index.tag_names.clone(),
                 shared_ids: index.shared_ids.clone(),
                 sent_at: None,
+                joined: index.joined.clone(),
+                told: Told::default(),
                 ..*index
             },
         })

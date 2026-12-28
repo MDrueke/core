@@ -48,6 +48,9 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) struct Open {
     pub(crate) client: Arc<mail::Client>,
     pub(crate) store: Arc<Store>,
+    /// How many times conversations that waited in the Screener were put back in the inbox: a
+    /// listing begun before does not have them (`refresh_mailbox`).
+    pub(crate) shown_again: std::sync::atomic::AtomicU64,
 }
 
 /// A sign-in the browser has not come back from yet.
@@ -97,6 +100,9 @@ pub struct Engine {
     avatars: Mutex<Option<Arc<Store>>>,
     /// Apple Contacts as the app hands them over (`system_contacts`), opened on first use.
     pub(crate) system: Mutex<Option<Arc<nimbra_core::system_contacts::SystemBook>>>,
+    /// Answers given to senders who waited (`let_sender_in`, `block_waiting_sender`), newest
+    /// last, to undo.
+    pub(crate) answers: Mutex<Vec<crate::screener::SenderAnswer>>,
 }
 
 #[uniffi::export]
@@ -145,6 +151,7 @@ impl Engine {
             brands: Mutex::new(None),
             avatars: Mutex::new(None),
             system: Mutex::new(None),
+            answers: Default::default(),
         }))
     }
 
@@ -956,21 +963,18 @@ impl Engine {
     /// that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
     /// `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
     /// `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
-    /// `CATEGORY_SOCIAL`.
+    /// `CATEGORY_SOCIAL`. Mail that waits in the Screener is in none of these.
     pub fn counts(&self, account_id: String, label_ids: Vec<String>) -> Result<Vec<LabelCount>> {
         let open = self.connect(&account_id)?;
         let counts = open.client.counts(&label_ids);
-        Ok(label_ids
-            .into_iter()
-            .filter_map(|id| {
-                let (unread, total) = *counts.get(&id)?;
-                Some(LabelCount {
-                    label_id: id,
-                    unread,
-                    total,
-                })
+        Ok(open.without_waiting(label_ids.into_iter().filter_map(|id| {
+            let (unread, total) = *counts.get(&id)?;
+            Some(LabelCount {
+                label_id: id,
+                unread,
+                total,
             })
-            .collect())
+        })))
     }
 
     /// Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
@@ -1051,8 +1055,10 @@ impl Engine {
     /// read) is put away. `SyncResult::notify` is false for an account muted on its own
     /// (`mute_account`) or in a muted Space, and for one turned off. For an account that
     /// notifies only about important mail (`set_important_only`), only that is named and
-    /// counted. With `Preferences::deduplicate_mail` on, an email that another account's
-    /// notification named, or that was read there, is not named again. Network.
+    /// counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+    /// too. With `Preferences::deduplicate_mail` on, an email that another account's
+    /// notification named, or that was read there, is not named again. Mail that waits in the
+    /// Screener (`set_screener`) is not named nor counted. Network.
     pub fn check_for_changes(
         &self,
         account_id: String,
@@ -1061,9 +1067,12 @@ impl Engine {
         let open = self.connect(&account_id)?;
         let preferences = self.preferences();
         // As the Mac: silent for a muted account or Space, and for one turned off.
-        let notify = {
+        let (notify, muted) = {
             let settings = locked(&self.settings);
-            settings.notifies_account(&account_id) && !settings.is_off(&account_id)
+            (
+                settings.notifies_account(&account_id) && !settings.is_off(&account_id),
+                settings.muted_labels_of(&account_id),
+            )
         };
         let notify_filed = notify && preferences.notify_all_folders;
         let only = self.notifies_only(&account_id);
@@ -1082,10 +1091,12 @@ impl Engine {
             })
         };
         let Some(cursor) = cursor.filter(|c| !c.is_empty()) else {
-            blocking::sweep(&*open.client, &open.store);
+            self.judged(&open, || blocking::sweep(&*open.client, &open.store));
             return fresh(false);
         };
-        match open.client.history(&cursor) {
+        let fed = open.client.history(&cursor);
+        // Looking at who wrote may find someone who waited to be known.
+        self.judged(&open, || match fed {
             Ok(changes) => {
                 // As the Mac's `news_of`: filed mail is screened for blocked senders when it
                 // notifies or counts, and named with the inbox's when it notifies.
@@ -1101,12 +1112,18 @@ impl Engine {
                 };
                 let news = if notify_filed {
                     let all = inbox.iter().chain(&filed).cloned().collect();
-                    new_important_mail(&*open.client, Some(&open.store), all, only)
+                    new_important_mail(&*open.client, Some(&open.store), all, only, &muted)
                 } else {
                     if !filed.is_empty() {
                         blocking::screen(&*open.client, &open.store, filed);
                     }
-                    new_important_mail(&*open.client, Some(&open.store), inbox.clone(), only)
+                    new_important_mail(
+                        &*open.client,
+                        Some(&open.store),
+                        inbox.clone(),
+                        only,
+                        &muted,
+                    )
                 };
                 let news = if notify {
                     self.told_once(&account_id, news)
@@ -1128,7 +1145,7 @@ impl Engine {
             }
             Err(error) if error.is::<mail::HistoryExpired>() => fresh(true),
             Err(error) => Err(error.into()),
-        }
+        })
     }
 
     /// The app icon's number: unread threads in every account's inbox, as last counted
@@ -1138,7 +1155,8 @@ impl Engine {
     /// accounts turned off or muted (`mute_account`) do not count, nor those of a Space
     /// muted or kept off the badge (`hide_space_from_badge`). With
     /// `Preferences::deduplicate_mail` on, the same email in several of their inboxes counts
-    /// once, as far as the inboxes kept show it. Disk.
+    /// once, as far as the inboxes kept show it. Mail that waits in the Screener does not
+    /// count. Disk.
     pub fn badge_count(&self) -> Result<u32> {
         let preferences = self.preferences();
         if !preferences.badge {
@@ -1159,7 +1177,9 @@ impl Engine {
                 continue;
             };
             let meta: listing::Meta = open.store.load(listing::META).unwrap_or_default();
-            let count = meta.counts.get("INBOX").map_or(0, |(unread, _)| *unread);
+            let waiting = nimbra_core::screener::load(&open.store).unread(mail::View::Inbox);
+            let count =
+                (meta.counts.get("INBOX")).map_or(0, |(unread, _)| unread.saturating_sub(waiting));
             if let Some(filed) = open.store.load::<u32>(UNREAD_ELSEWHERE) {
                 elsewhere.insert(account.id.clone(), filed);
             }
@@ -1228,20 +1248,24 @@ impl Engine {
     ) -> Result<ActionOutcome> {
         let open = self.connect(&account_id)?;
         let one = std::slice::from_ref(&thread_id);
+        let done = |outcome| {
+            nimbra_core::screener::changed(&open.store, one, action.change());
+            Ok(outcome)
+        };
         if nimbra_core::outbox::queue_behind(&open.store, one, action.change())?[0] {
-            return Ok(ActionOutcome::Queued);
+            return done(ActionOutcome::Queued);
         }
         match open.client.change(&thread_id, action.change()) {
             Ok(()) => {
                 if action.changes_counts() {
                     Self::recount_inbox(&open);
                 }
-                Ok(ActionOutcome::Done)
+                done(ActionOutcome::Done)
             }
             // Offline, or the server too busy for it now: it waits, as on the Mac.
             Err(error) if mail::retry_later(&error) => {
                 nimbra_core::outbox::queue(&open.store, &thread_id, action.change())?;
-                Ok(ActionOutcome::Queued)
+                done(ActionOutcome::Queued)
             }
             Err(error) => Err(error.into()),
         }
@@ -1299,6 +1323,13 @@ impl Engine {
         if !waiting.is_empty() {
             nimbra_core::outbox::queue_all(&open.store, waiting)?;
         }
+        let made: Vec<String> = thread_ids
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| !matches!(outcome, ThreadOutcome::Failed { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        nimbra_core::screener::changed(&open.store, &made, change);
         if action.changes_counts() && outcomes.contains(&ThreadOutcome::Done) {
             Self::recount_inbox(&open);
         }
@@ -1328,6 +1359,14 @@ impl Engine {
             })
             .collect();
         if Self::moves_inbox(&add, &remove) && outcomes.contains(&ThreadOutcome::Done) {
+            if remove.contains(&"INBOX") {
+                let made = thread_ids.iter().zip(&outcomes);
+                let made: Vec<&str> = made
+                    .filter(|(_, outcome)| **outcome == ThreadOutcome::Done)
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                nimbra_core::screener::gone(&open.store, &made);
+            }
             Self::recount_inbox(&open);
         }
         Ok(outcomes)
@@ -1347,6 +1386,9 @@ impl Engine {
         let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
         open.client.relabel(&thread_id, &add, &remove)?;
         if Self::moves_inbox(&add, &remove) {
+            if remove.contains(&"INBOX") {
+                nimbra_core::screener::gone(&open.store, &[&thread_id]);
+            }
             Self::recount_inbox(&open);
         }
         Ok(())
@@ -1414,7 +1456,7 @@ impl Engine {
             Ok(mut labels) => {
                 listing::sort_labels(&mut labels);
                 if let Some(old) = before.labels.iter().find(|l| l.id == label_id) {
-                    self.move_label_colors(&account_id, &before.labels, &labels, old, &name)?;
+                    self.move_label_settings(&account_id, &before.labels, &labels, old, &name)?;
                 }
                 Self::keep_labels(&open, |kept| *kept = labels)
             }
@@ -1431,7 +1473,16 @@ impl Engine {
     pub fn delete_label(&self, account_id: String, label_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_label(&label_id)?;
-        Self::keep_labels(&open, |kept| kept.retain(|l| l.id != label_id))
+        Self::keep_labels(&open, |kept| kept.retain(|l| l.id != label_id))?;
+        // An IMAP folder's id is its name: one made again by that name is not muted.
+        let muted = locked(&self.settings).is_label_muted(&account_id, &label_id);
+        if muted {
+            self.change_settings(|settings| {
+                settings.mute_label(&account_id, &label_id, false);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
@@ -1486,6 +1537,7 @@ impl Engine {
             })?;
         if row.labels.iter().any(|label| label == "INBOX") {
             open.client.change(&thread_id, mail::Change::Archive)?;
+            nimbra_core::screener::gone(&open.store, &[&thread_id]);
             Self::recount_inbox(&open);
         }
         Ok(())
@@ -1631,6 +1683,7 @@ impl Engine {
         open.client
             .relabel(&thread_id, &[label_id.as_str()], leaves)?;
         if !leaves.is_empty() {
+            nimbra_core::screener::gone(&open.store, &[&thread_id]);
             Self::recount_inbox(&open);
         }
         Ok(())
@@ -2519,12 +2572,12 @@ impl Engine {
         out
     }
 
-    /// The colours kept on this device for an account's labels follow a rename of
+    /// The colours and mutes kept on this device for an account's labels follow a rename of
     /// `renamed_label` to `new` to the ids they are listed under now (`after`): an IMAP
     /// folder's id is its name, so it and every folder inside it has a new one, and a tag's
     /// is its keyword's. Only labels of its kind move (`Label::kind`). As the Mac does.
     /// Disk.
-    fn move_label_colors(
+    fn move_label_settings(
         &self,
         account_id: &str,
         before: &[mail::Label],
@@ -2545,24 +2598,36 @@ impl Engine {
             }
         };
         self.change_settings(|settings| {
-            let moved: Vec<(String, String, String)> = before
+            let moved: Vec<(String, String, Option<String>, bool)> = before
                 .iter()
                 .filter(|label| label.kind == kind)
                 .filter_map(|label| {
-                    let color = settings.label_color(account_id, &label.id)?.to_string();
+                    let color = settings
+                        .label_color(account_id, &label.id)
+                        .map(str::to_string);
+                    let muted = settings.is_label_muted(account_id, &label.id);
+                    if color.is_none() && !muted {
+                        return None;
+                    }
                     let name = renamed(&label.name)?;
                     let to = after
                         .iter()
                         .find(|l| l.name == name && l.kind == label.kind)?;
-                    (to.id != label.id).then(|| (label.id.clone(), to.id.clone(), color))
+                    (to.id != label.id).then(|| (label.id.clone(), to.id.clone(), color, muted))
                 })
                 .collect();
             // Every old id off first: a new id may be one an old one had.
-            for (from, _, _) in &moved {
+            for (from, _, _, _) in &moved {
                 settings.set_label_color(account_id, from, None);
+                settings.mute_label(account_id, from, false);
             }
-            for (_, to, color) in &moved {
-                settings.set_label_color(account_id, to, Some(color));
+            for (_, to, color, muted) in &moved {
+                if color.is_some() {
+                    settings.set_label_color(account_id, to, color.as_deref());
+                }
+                if *muted {
+                    settings.mute_label(account_id, to, true);
+                }
             }
             Ok(())
         })
@@ -2704,7 +2769,11 @@ impl Engine {
         let store = Arc::new(Store::open(&account.id)?);
         client.keep_rows_in(&store);
         // Another thread may have opened it meanwhile: theirs is kept.
-        let open = Arc::new(Open { client, store });
+        let open = Arc::new(Open {
+            client,
+            store,
+            shown_again: Default::default(),
+        });
         let open = locked(&self.open)
             .entry(account.id.clone())
             .or_insert(open)
@@ -2768,6 +2837,7 @@ pub(crate) mod tests {
             brands: Mutex::new(None),
             avatars: Mutex::new(None),
             system: Mutex::new(None),
+            answers: Default::default(),
         }
     }
 
@@ -2913,6 +2983,7 @@ pub(crate) mod tests {
             Arc::new(Open {
                 client,
                 store: Arc::new(Store::temp()),
+                shown_again: Default::default(),
             }),
         );
         (id, fake)
@@ -4459,7 +4530,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         engine
-            .move_label_colors(&id, &before, &after, &before[2], "Job")
+            .move_label_settings(&id, &before, &after, &before[2], "Job")
             .unwrap();
         let settings = locked(&engine.settings);
         assert_eq!(settings.label_color(&id, "kB"), Some("#4a86e8"));
@@ -4468,17 +4539,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_renamed_folder_keeps_its_colour_and_so_do_those_inside_it() {
+    fn a_renamed_folder_keeps_its_colour_and_mute_and_so_do_those_inside_it() {
         let engine = engine();
         let id = fake_imap_account(&engine, "renamed@example.com");
         let before = [
             mail::Label::new("Finance", "Finance"),
             mail::Label::new("Finance/Bonds", "Finance/Bonds"),
+            mail::Label::new("Finance/Loans", "Finance/Loans"),
             mail::Label::new("Other", "Other"),
         ];
         let after = [
             mail::Label::new("Money", "Money"),
             mail::Label::new("Money/Bonds", "Money/Bonds"),
+            mail::Label::new("Money/Loans", "Money/Loans"),
             mail::Label::new("Other", "Other"),
         ];
         engine
@@ -4486,17 +4559,43 @@ pub(crate) mod tests {
                 settings.set_label_color(&id, "Finance", Some("#fb4c2f"));
                 settings.set_label_color(&id, "Finance/Bonds", Some("#4a86e8"));
                 settings.set_label_color(&id, "Other", Some("#999999"));
+                // Muted with a colour, and without one.
+                settings.mute_label(&id, "Finance", true);
+                settings.mute_label(&id, "Finance/Loans", true);
                 Ok(())
             })
             .unwrap();
         engine
-            .move_label_colors(&id, &before, &after, &before[0], "Money")
+            .move_label_settings(&id, &before, &after, &before[0], "Money")
             .unwrap();
         let settings = locked(&engine.settings);
         assert_eq!(settings.label_color(&id, "Money"), Some("#fb4c2f"));
         assert_eq!(settings.label_color(&id, "Money/Bonds"), Some("#4a86e8"));
         assert_eq!(settings.label_color(&id, "Other"), Some("#999999"));
         assert_eq!(settings.label_color(&id, "Finance"), None);
+        assert_eq!(
+            settings.muted_labels_of(&id),
+            ["Money".to_string(), "Money/Loans".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn a_deleted_labels_mute_goes_with_it() {
+        let engine = engine();
+        let (id, _fake) = fake_account(&engine, "unmuted@example.com");
+        let label = engine.create_label(id.clone(), "News".into()).unwrap();
+        engine
+            .change_settings(|settings| {
+                settings.mute_label(&id, &label.id, true);
+                settings.mute_label(&id, "Label_kept", true);
+                Ok(())
+            })
+            .unwrap();
+        engine.delete_label(id.clone(), label.id).unwrap();
+        assert_eq!(
+            locked(&engine.settings).muted_labels_of(&id),
+            ["Label_kept".to_string()].into()
+        );
     }
 
     #[test]

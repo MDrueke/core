@@ -1244,8 +1244,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
      * for what this app does not set. The user's notes on conversations are in it, in plain
-     * text like the rest: the app says so where it offers the export. Disk and Keychain
-     * (the notes, the first time).
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
     func exportSettings() throws  -> Data
     
@@ -1256,7 +1256,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
      * Its notes on conversations are added to those here: where both have one, the newer
-     * stays. What it did, as `review_settings_backup` said. Read `accounts` and
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
      * `preferences` again after. Disk and Keychain.
      */
     func importSettingsBackup(bytes: Data) throws  -> BackupReview
@@ -1265,7 +1266,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk and Keychain (each account's filters).
      */
     func reviewSettingsBackup(bytes: Data) throws  -> BackupReview
     
@@ -1517,7 +1518,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
      * muted or kept off the badge (`hide_space_from_badge`). With
      * `Preferences::deduplicate_mail` on, the same email in several of their inboxes counts
-     * once, as far as the inboxes kept show it. Disk.
+     * once, as far as the inboxes kept show it. Mail that waits in the Screener does not
+     * count. Disk.
      */
     func badgeCount() throws  -> UInt32
     
@@ -1591,8 +1593,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
-     * notification named, or that was read there, is not named again. Network.
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
+     * notification named, or that was read there, is not named again. Mail that waits in the
+     * Screener (`set_screener`) is not named nor counted. Network.
      */
     func checkForChanges(accountId: String, cursor: String?) throws  -> SyncResult
     
@@ -1662,7 +1666,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
      * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
      * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
-     * `CATEGORY_SOCIAL`.
+     * `CATEGORY_SOCIAL`. Mail that waits in the Screener is in none of these.
      */
     func counts(accountId: String, labelIds: [String]) throws  -> [LabelCount]
     
@@ -2149,6 +2153,60 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func wakeDue(accountId: String) throws  -> [SnoozedThread]
     
     /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+    func applyFilter(accountId: String, filter: MailFilter) throws  -> UInt32
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+    func countFilterMatches(accountId: String, query: String) throws  -> UInt32
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+    func deleteFilter(accountId: String, filterId: String) throws 
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+    func filterProblem(accountId: String, filter: MailFilter) throws  -> FilterProblem?
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+    func filters(accountId: String) throws  -> [MailFilter]
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+    func moveFilter(accountId: String, filterId: String, to: UInt32) throws 
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+    func saveFilter(accountId: String, filter: MailFilter) throws  -> MailFilter
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+    func sweepFilters(accountId: String) throws  -> UInt32
+    
+    /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
      * pages, as far as the list was scrolled), fetched side by side and merged newest
      * first. An account that fails is left out and counted; all failing is the error.
@@ -2261,7 +2319,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * with the changes made. Snoozed and Reminders also have the snoozes kept here.
      * `next_page` is where the page after those threads starts: hand it to `load_more`;
      * `None` when the server has no more. An inbox never lists blocked mail (in the
-     * Blocked label, or from a blocked sender), so it may hold fewer threads than a page,
+     * Blocked label, or from a blocked sender) nor mail that waits in the Screener
+     * (`screener_waiting`), so it may hold fewer threads than a page,
      * even none, with a `next_page` still after them. Nothing is kept when it fails.
      * Network.
      */
@@ -2538,6 +2597,56 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func renewPush(accountId: String, target: PushTarget, registration: PushRegistration) throws  -> PushRegistration
     
     /**
+     * Block, for a sender who waits: as `block_sender`, all of their threads that wait put
+     * away in the Blocked label. When it fails (offline, say) nobody is blocked and they
+     * wait for an answer again. Network.
+     */
+    func blockWaitingSender(accountId: String, address: String) throws 
+    
+    /**
+     * `screener_waiting`, once the inboxes were looked through again for who waits: for
+     * when the user opens the list. Offline, it is as it was. Network (nothing for an
+     * account whose Screener is off).
+     */
+    func checkScreener(accountId: String?) throws  -> [ThreadRow]
+    
+    /**
+     * Accept: the sender's mail reaches the inbox, what waited and from now on. It is in
+     * `cached_threads` at once, also offline. Disk.
+     */
+    func letSenderIn(accountId: String, address: String) throws 
+    
+    /**
+     * Whether the account holds back mail from people the user does not know. Off until
+     * `set_screener`. Each device has its own, with its own answers: no server keeps them,
+     * and a settings backup does not carry them. Disk.
+     */
+    func screenerOn(accountId: String) throws  -> Bool
+    
+    /**
+     * The conversations that wait for an answer, newest first: an account's, or with `nil`
+     * those of every account of the Space shown (`space_accounts`), each with its account.
+     * As last looked up: listing an inbox, `check_for_changes` and `check_screener` bring
+     * it up to date. They open and take actions as any other. Disk.
+     */
+    func screenerWaiting(accountId: String?) throws  -> [ThreadRow]
+    
+    /**
+     * Turns the account's Screener on, for mail that comes from now on, or off: then what
+     * waited is in the inbox again, as unread as it was. The senders let in are kept for
+     * the next time. List the inbox again after. Disk.
+     */
+    func setScreener(accountId: String, on: Bool) throws 
+    
+    /**
+     * Undoes `let_sender_in` or `block_waiting_sender`: the sender waits for an answer
+     * again, and blocked mail is back in the inbox on the server, as unread as it was. For
+     * the Undo offered right after an answer: once the app was closed, `invalid`. Network
+     * (after Accept it works offline too).
+     */
+    func undoSenderAnswer(accountId: String, address: String) throws 
+    
+    /**
      * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
      * its new mail uses and what that asks for by default: for the composer's Sign and
      * Encrypt, and the account's Security settings. Keychain (the first time a run).
@@ -2749,12 +2858,22 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
      */
     func addSpace(firstName: String, name: String, icon: String?, color: String?) throws  -> String
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+    func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String]) throws  -> String
     
     /**
      * Moves a Space to another place in the switcher: `to` is its place after the move (0
@@ -2771,8 +2890,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
     func removeSpace(spaceId: String) throws 
     
@@ -2795,8 +2914,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func spaceDefaultAccount()  -> String?
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
     func spaces()  -> [Space]
     
@@ -2841,6 +2960,42 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * How many cards are kept. Disk the first time (and the Keychain), no network.
      */
     func systemContactsCount() throws  -> UInt32
+    
+    /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+    func deleteTemplate(templateId: String) throws  -> DeletedTemplate?
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+    func renameTemplate(templateId: String, name: String) throws 
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+    func restoreTemplate(deleted: DeletedTemplate) throws 
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+    func saveTemplate(name: String, untitled: String, subject: String, html: String) throws  -> MailTemplate
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+    func templateNamed(name: String)  -> MailTemplate?
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+    func templates()  -> [MailTemplate]
     
     /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
@@ -3196,8 +3351,8 @@ open func turnAccountOn(accountId: String)throws  -> Bool  {
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
      * for what this app does not set. The user's notes on conversations are in it, in plain
-     * text like the rest: the app says so where it offers the export. Disk and Keychain
-     * (the notes, the first time).
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
 open func exportSettings()throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3215,7 +3370,8 @@ open func exportSettings()throws  -> Data  {
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
      * Its notes on conversations are added to those here: where both have one, the newer
-     * stays. What it did, as `review_settings_backup` said. Read `accounts` and
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
      * `preferences` again after. Disk and Keychain.
      */
 open func importSettingsBackup(bytes: Data)throws  -> BackupReview  {
@@ -3232,7 +3388,7 @@ open func importSettingsBackup(bytes: Data)throws  -> BackupReview  {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk and Keychain (each account's filters).
      */
 open func reviewSettingsBackup(bytes: Data)throws  -> BackupReview  {
     return try  FfiConverterTypeBackupReview_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3716,7 +3872,8 @@ open func avatarSources() -> [AvatarSource]  {
      * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
      * muted or kept off the badge (`hide_space_from_badge`). With
      * `Preferences::deduplicate_mail` on, the same email in several of their inboxes counts
-     * once, as far as the inboxes kept show it. Disk.
+     * once, as far as the inboxes kept show it. Mail that waits in the Screener does not
+     * count. Disk.
      */
 open func badgeCount()throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3858,8 +4015,10 @@ open func cancelSignIn(requestId: String)  {try! rustCall() {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
-     * notification named, or that was read there, is not named again. Network.
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
+     * notification named, or that was read there, is not named again. Mail that waits in the
+     * Screener (`set_screener`) is not named nor counted. Network.
      */
 open func checkForChanges(accountId: String, cursor: String?)throws  -> SyncResult  {
     return try  FfiConverterTypeSyncResult_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3980,7 +4139,7 @@ open func countUnreadElsewhere(accountId: String)throws  -> UInt32  {
      * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
      * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
      * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
-     * `CATEGORY_SOCIAL`.
+     * `CATEGORY_SOCIAL`. Mail that waits in the Screener is in none of these.
      */
 open func counts(accountId: String, labelIds: [String])throws  -> [LabelCount]  {
     return try  FfiConverterSequenceTypeLabelCount.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5004,6 +5163,129 @@ open func wakeDue(accountId: String)throws  -> [SnoozedThread]  {
 }
     
     /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+open func applyFilter(accountId: String, filter: MailFilter)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_apply_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+open func countFilterMatches(accountId: String, query: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_count_filter_matches(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(query),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+open func deleteFilter(accountId: String, filterId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_delete_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(filterId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+open func filterProblem(accountId: String, filter: MailFilter)throws  -> FilterProblem?  {
+    return try  FfiConverterOptionTypeFilterProblem.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_filter_problem(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+open func filters(accountId: String)throws  -> [MailFilter]  {
+    return try  FfiConverterSequenceTypeMailFilter.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_filters(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+open func moveFilter(accountId: String, filterId: String, to: UInt32)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_move_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(filterId),
+        FfiConverterUInt32.lower(to),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+open func saveFilter(accountId: String, filter: MailFilter)throws  -> MailFilter  {
+    return try  FfiConverterTypeMailFilter_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_save_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+open func sweepFilters(accountId: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sweep_filters(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
      * pages, as far as the list was scrolled), fetched side by side and merged newest
      * first. An account that fails is left out and counted; all failing is the error.
@@ -5223,7 +5505,8 @@ open func readThread(accountId: String, threadId: String)throws  -> MailThread  
      * with the changes made. Snoozed and Reminders also have the snoozes kept here.
      * `next_page` is where the page after those threads starts: hand it to `load_more`;
      * `None` when the server has no more. An inbox never lists blocked mail (in the
-     * Blocked label, or from a blocked sender), so it may hold fewer threads than a page,
+     * Blocked label, or from a blocked sender) nor mail that waits in the Screener
+     * (`screener_waiting`), so it may hold fewer threads than a page,
      * even none, with a `next_page` still after them. Nothing is kept when it fails.
      * Network.
      */
@@ -5803,6 +6086,112 @@ open func renewPush(accountId: String, target: PushTarget, registration: PushReg
 }
     
     /**
+     * Block, for a sender who waits: as `block_sender`, all of their threads that wait put
+     * away in the Blocked label. When it fails (offline, say) nobody is blocked and they
+     * wait for an answer again. Network.
+     */
+open func blockWaitingSender(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_block_waiting_sender(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * `screener_waiting`, once the inboxes were looked through again for who waits: for
+     * when the user opens the list. Offline, it is as it was. Network (nothing for an
+     * account whose Screener is off).
+     */
+open func checkScreener(accountId: String?)throws  -> [ThreadRow]  {
+    return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_check_screener(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Accept: the sender's mail reaches the inbox, what waited and from now on. It is in
+     * `cached_threads` at once, also offline. Disk.
+     */
+open func letSenderIn(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_let_sender_in(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Whether the account holds back mail from people the user does not know. Off until
+     * `set_screener`. Each device has its own, with its own answers: no server keeps them,
+     * and a settings backup does not carry them. Disk.
+     */
+open func screenerOn(accountId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_screener_on(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The conversations that wait for an answer, newest first: an account's, or with `nil`
+     * those of every account of the Space shown (`space_accounts`), each with its account.
+     * As last looked up: listing an inbox, `check_for_changes` and `check_screener` bring
+     * it up to date. They open and take actions as any other. Disk.
+     */
+open func screenerWaiting(accountId: String?)throws  -> [ThreadRow]  {
+    return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_screener_waiting(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the account's Screener on, for mail that comes from now on, or off: then what
+     * waited is in the inbox again, as unread as it was. The senders let in are kept for
+     * the next time. List the inbox again after. Disk.
+     */
+open func setScreener(accountId: String, on: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_screener(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(on),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Undoes `let_sender_in` or `block_waiting_sender`: the sender waits for an answer
+     * again, and blocked mail is back in the inbox on the server, as unread as it was. For
+     * the Undo offered right after an answer: once the app was closed, `invalid`. Network
+     * (after Accept it works offline too).
+     */
+open func undoSenderAnswer(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_undo_sender_answer(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
      * its new mail uses and what that asks for by default: for the composer's Sign and
      * Encrypt, and the account's Security settings. Keychain (the first time a run).
@@ -6216,7 +6605,7 @@ open func activeSpace() -> String  {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
@@ -6230,6 +6619,28 @@ open func addSpace(firstName: String, name: String, icon: String?, color: String
         FfiConverterString.lower(name),
         FfiConverterOptionString.lower(icon),
         FfiConverterOptionString.lower(color),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+open func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_make_space(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(firstName),
+        FfiConverterString.lower(name),
+        FfiConverterOptionString.lower(icon),
+        FfiConverterOptionString.lower(color),
+        FfiConverterSequenceString.lower(accountIds),uniffiCallStatus
     )
 })
 }
@@ -6265,8 +6676,8 @@ open func muteSpace(spaceId: String, muted: Bool)throws   {try rustCallWithError
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
 open func removeSpace(spaceId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -6318,8 +6729,8 @@ open func spaceDefaultAccount() -> String?  {
 }
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
 open func spaces() -> [Space]  {
     return try!  FfiConverterSequenceTypeSpace.lift(try! rustCall() {
@@ -6414,6 +6825,91 @@ open func systemContactsCount()throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_engine_system_contacts_count(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+open func deleteTemplate(templateId: String)throws  -> DeletedTemplate?  {
+    return try  FfiConverterOptionTypeDeletedTemplate.lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_delete_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+open func renameTemplate(templateId: String, name: String)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_rename_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+open func restoreTemplate(deleted: DeletedTemplate)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_restore_template(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeDeletedTemplate_lower(deleted),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+open func saveTemplate(name: String, untitled: String, subject: String, html: String)throws  -> MailTemplate  {
+    return try  FfiConverterTypeMailTemplate_lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_save_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(untitled),
+        FfiConverterString.lower(subject),
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+open func templateNamed(name: String) -> MailTemplate?  {
+    return try!  FfiConverterOptionTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_template_named(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+open func templates() -> [MailTemplate]  {
+    return try!  FfiConverterSequenceTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_templates(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -6814,6 +7310,171 @@ public func FfiConverterTypeOutgoingSend_lift(_ handle: UInt64) throws -> Outgoi
 #endif
 @Sendable public func FfiConverterTypeOutgoingSend_lower(_ value: OutgoingSend) -> UInt64 {
     return FfiConverterTypeOutgoingSend.lower(value)
+}
+
+
+
+
+
+
+/**
+ * One scan. Make another for the next.
+ */
+public protocol PhoneSetupProtocol: AnyObject, Sendable {
+    
+    /**
+     * Ends `receive`, from another thread: it then fails with `Cancelled`, within two seconds.
+     */
+    func cancel() 
+    
+    /**
+     * The settings of the computer showing `code`, as a backup's bytes for
+     * `Engine::review_settings_backup` and `import_settings_backup`. `device_name` is what
+     * the computer shows this phone as. Changes nothing here. Local network: it blocks for
+     * over half a minute while the computer does not answer (the first time, iOS asks
+     * whether the app may use the local network meanwhile), and as long again on a slow
+     * network: never on the main thread.
+     */
+    func receive(code: String, deviceName: String) throws  -> Data
+    
+}
+/**
+ * One scan. Make another for the next.
+ */
+open class PhoneSetup: PhoneSetupProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_nimbra_ffi_fn_clone_phonesetup(self.handle, $0) }
+    }
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_constructor_phonesetup_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_nimbra_ffi_fn_free_phonesetup(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Ends `receive`, from another thread: it then fails with `Cancelled`, within two seconds.
+     */
+open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_phonesetup_cancel(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The settings of the computer showing `code`, as a backup's bytes for
+     * `Engine::review_settings_backup` and `import_settings_backup`. `device_name` is what
+     * the computer shows this phone as. Changes nothing here. Local network: it blocks for
+     * over half a minute while the computer does not answer (the first time, iOS asks
+     * whether the app may use the local network meanwhile), and as long again on a slow
+     * network: never on the main thread.
+     */
+open func receive(code: String, deviceName: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypePhoneSetupError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_phonesetup_receive(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(code),
+        FfiConverterString.lower(deviceName),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePhoneSetup: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = PhoneSetup
+
+    public static func lift(_ handle: UInt64) throws -> PhoneSetup {
+        return PhoneSetup(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: PhoneSetup) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PhoneSetup {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: PhoneSetup, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePhoneSetup_lift(_ handle: UInt64) throws -> PhoneSetup {
+    return try FfiConverterTypePhoneSetup.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePhoneSetup_lower(_ value: PhoneSetup) -> UInt64 {
+    return FfiConverterTypePhoneSetup.lower(value)
 }
 
 
@@ -8416,7 +9077,7 @@ public struct BackupReview: Equatable, Hashable {
     public var missing: [String]
     /**
      * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-     * yours."); 0 when it has fewer than two, and the device's are left as they are.
+     * yours."); 0 when it has none, and the device's are left as they are.
      */
     public var spaces: UInt32
     /**
@@ -8424,6 +9085,28 @@ public struct BackupReview: Equatable, Hashable {
      * left out, and everything else is imported.
      */
     public var unreadableNotes: UInt32
+    /**
+     * How many filters it adds to the accounts, after their own: the ones an account has
+     * already are not added again.
+     */
+    public var filters: UInt32
+    /**
+     * How many of those move mail to Trash: worth saying before the user goes ahead.
+     */
+    public var trashFilters: UInt32
+    /**
+     * How many of the file's filters are left out: not valid, more than an account keeps
+     * (200), or, after an import, those of an account whose store could not be written.
+     */
+    public var filtersLeftOut: UInt32
+    /**
+     * How many templates it adds after this device's own, which stay.
+     */
+    public var templates: UInt32
+    /**
+     * How many of the file's templates are left out: not valid, or more than are kept.
+     */
+    public var templatesLeftOut: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8443,17 +9126,39 @@ public struct BackupReview: Equatable, Hashable {
          */missing: [String], 
         /**
          * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-         * yours."); 0 when it has fewer than two, and the device's are left as they are.
+         * yours."); 0 when it has none, and the device's are left as they are.
          */spaces: UInt32 = UInt32(0), 
         /**
          * How many of the file's notes cannot be read (damaged, or another version's): they are
          * left out, and everything else is imported.
-         */unreadableNotes: UInt32 = UInt32(0)) {
+         */unreadableNotes: UInt32 = UInt32(0), 
+        /**
+         * How many filters it adds to the accounts, after their own: the ones an account has
+         * already are not added again.
+         */filters: UInt32 = UInt32(0), 
+        /**
+         * How many of those move mail to Trash: worth saying before the user goes ahead.
+         */trashFilters: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's filters are left out: not valid, more than an account keeps
+         * (200), or, after an import, those of an account whose store could not be written.
+         */filtersLeftOut: UInt32 = UInt32(0), 
+        /**
+         * How many templates it adds after this device's own, which stay.
+         */templates: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's templates are left out: not valid, or more than are kept.
+         */templatesLeftOut: UInt32 = UInt32(0)) {
         self.accounts = accounts
         self.added = added
         self.missing = missing
         self.spaces = spaces
         self.unreadableNotes = unreadableNotes
+        self.filters = filters
+        self.trashFilters = trashFilters
+        self.filtersLeftOut = filtersLeftOut
+        self.templates = templates
+        self.templatesLeftOut = templatesLeftOut
     }
 
     
@@ -8476,7 +9181,12 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
                 added: FfiConverterSequenceString.read(from: &buf), 
                 missing: FfiConverterSequenceString.read(from: &buf), 
                 spaces: FfiConverterUInt32.read(from: &buf), 
-                unreadableNotes: FfiConverterUInt32.read(from: &buf)
+                unreadableNotes: FfiConverterUInt32.read(from: &buf), 
+                filters: FfiConverterUInt32.read(from: &buf), 
+                trashFilters: FfiConverterUInt32.read(from: &buf), 
+                filtersLeftOut: FfiConverterUInt32.read(from: &buf), 
+                templates: FfiConverterUInt32.read(from: &buf), 
+                templatesLeftOut: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -8486,6 +9196,11 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.missing, into: &buf)
         FfiConverterUInt32.write(value.spaces, into: &buf)
         FfiConverterUInt32.write(value.unreadableNotes, into: &buf)
+        FfiConverterUInt32.write(value.filters, into: &buf)
+        FfiConverterUInt32.write(value.trashFilters, into: &buf)
+        FfiConverterUInt32.write(value.filtersLeftOut, into: &buf)
+        FfiConverterUInt32.write(value.templates, into: &buf)
+        FfiConverterUInt32.write(value.templatesLeftOut, into: &buf)
     }
 }
 
@@ -8939,6 +9654,69 @@ public func FfiConverterTypeCopyOutcome_lift(_ buf: RustBuffer) throws -> CopyOu
 #endif
 @Sendable public func FfiConverterTypeCopyOutcome_lower(_ value: CopyOutcome) -> RustBuffer {
     return FfiConverterTypeCopyOutcome.lower(value)
+}
+
+
+/**
+ * A template deleted, for `Engine::restore_template`.
+ */
+public struct DeletedTemplate: Equatable, Hashable {
+    /**
+     * Its place in the list, from 0.
+     */
+    public var place: UInt32
+    public var template: MailTemplate
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its place in the list, from 0.
+         */place: UInt32, template: MailTemplate) {
+        self.place = place
+        self.template = template
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DeletedTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeletedTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeletedTemplate {
+        return
+            try DeletedTemplate(
+                place: FfiConverterUInt32.read(from: &buf), 
+                template: FfiConverterTypeMailTemplate.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeletedTemplate, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.place, into: &buf)
+        FfiConverterTypeMailTemplate.write(value.template, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeletedTemplate_lift(_ buf: RustBuffer) throws -> DeletedTemplate {
+    return try FfiConverterTypeDeletedTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDeletedTemplate_lower(_ value: DeletedTemplate) -> RustBuffer {
+    return FfiConverterTypeDeletedTemplate.lower(value)
 }
 
 
@@ -10074,6 +10852,131 @@ public func FfiConverterTypeLinkedMessage_lift(_ buf: RustBuffer) throws -> Link
 }
 
 
+/**
+ * A filter, with what it does to a new message its search matches.
+ */
+public struct MailFilter: Equatable, Hashable {
+    /**
+     * Empty for a new one: `save_filter` gives it its id.
+     */
+    public var id: String
+    /**
+     * The search, as typed in the search field.
+     */
+    public var query: String
+    /**
+     * Skip the inbox.
+     */
+    public var archive: Bool
+    public var markRead: Bool
+    public var star: Bool
+    /**
+     * The labels to add, by id, where a message can have several (Gmail, JMAP).
+     */
+    public var labelIds: [String]
+    /**
+     * The folder to move to, by id, on an account whose mail is in one folder at a time
+     * (IMAP). It leaves the inbox.
+     */
+    public var moveTo: String?
+    public var trash: Bool
+    /**
+     * When it was made (ms since the epoch): mail from before is left as it is. Kept by
+     * the engine, whatever is given here.
+     */
+    public var madeMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Empty for a new one: `save_filter` gives it its id.
+         */id: String, 
+        /**
+         * The search, as typed in the search field.
+         */query: String, 
+        /**
+         * Skip the inbox.
+         */archive: Bool = false, markRead: Bool = false, star: Bool = false, 
+        /**
+         * The labels to add, by id, where a message can have several (Gmail, JMAP).
+         */labelIds: [String] = [], 
+        /**
+         * The folder to move to, by id, on an account whose mail is in one folder at a time
+         * (IMAP). It leaves the inbox.
+         */moveTo: String? = nil, trash: Bool = false, 
+        /**
+         * When it was made (ms since the epoch): mail from before is left as it is. Kept by
+         * the engine, whatever is given here.
+         */madeMs: Int64 = Int64(0)) {
+        self.id = id
+        self.query = query
+        self.archive = archive
+        self.markRead = markRead
+        self.star = star
+        self.labelIds = labelIds
+        self.moveTo = moveTo
+        self.trash = trash
+        self.madeMs = madeMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MailFilter: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailFilter: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailFilter {
+        return
+            try MailFilter(
+                id: FfiConverterString.read(from: &buf), 
+                query: FfiConverterString.read(from: &buf), 
+                archive: FfiConverterBool.read(from: &buf), 
+                markRead: FfiConverterBool.read(from: &buf), 
+                star: FfiConverterBool.read(from: &buf), 
+                labelIds: FfiConverterSequenceString.read(from: &buf), 
+                moveTo: FfiConverterOptionString.read(from: &buf), 
+                trash: FfiConverterBool.read(from: &buf), 
+                madeMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailFilter, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.query, into: &buf)
+        FfiConverterBool.write(value.archive, into: &buf)
+        FfiConverterBool.write(value.markRead, into: &buf)
+        FfiConverterBool.write(value.star, into: &buf)
+        FfiConverterSequenceString.write(value.labelIds, into: &buf)
+        FfiConverterOptionString.write(value.moveTo, into: &buf)
+        FfiConverterBool.write(value.trash, into: &buf)
+        FfiConverterInt64.write(value.madeMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailFilter_lift(_ buf: RustBuffer) throws -> MailFilter {
+    return try FfiConverterTypeMailFilter.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMailFilter_lower(_ value: MailFilter) -> RustBuffer {
+    return FfiConverterTypeMailFilter.lower(value)
+}
+
+
 public struct MailMessage: Equatable, Hashable {
     /**
      * The provider's id of the message (Gmail's message id, the IMAP or JMAP key), as its
@@ -10523,6 +11426,84 @@ public func FfiConverterTypeMailServers_lift(_ buf: RustBuffer) throws -> MailSe
 #endif
 @Sendable public func FfiConverterTypeMailServers_lower(_ value: MailServers) -> RustBuffer {
     return FfiConverterTypeMailServers.lower(value)
+}
+
+
+/**
+ * A message saved to start others from: its subject (may be empty) and its text, with its
+ * formatting and pictures. Never its recipients, attachments, signature or quote.
+ */
+public struct MailTemplate: Equatable, Hashable {
+    public var id: String
+    /**
+     * What it is listed as: never empty, and no other template's (case aside).
+     */
+    public var name: String
+    public var subject: String
+    /**
+     * Cleaned, as a signature is: it goes in the composer as it is.
+     */
+    public var html: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, 
+        /**
+         * What it is listed as: never empty, and no other template's (case aside).
+         */name: String, subject: String, 
+        /**
+         * Cleaned, as a signature is: it goes in the composer as it is.
+         */html: String) {
+        self.id = id
+        self.name = name
+        self.subject = subject
+        self.html = html
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MailTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailTemplate {
+        return
+            try MailTemplate(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                html: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailTemplate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterString.write(value.html, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailTemplate_lift(_ buf: RustBuffer) throws -> MailTemplate {
+    return try FfiConverterTypeMailTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMailTemplate_lower(_ value: MailTemplate) -> RustBuffer {
+    return FfiConverterTypeMailTemplate.lower(value)
 }
 
 
@@ -16019,6 +17000,112 @@ public func FfiConverterTypeEncryptionState_lift(_ buf: RustBuffer) throws -> En
 
 
 /**
+ * Why a filter cannot be saved (`Engine::filter_problem`), for the app to say in its
+ * language.
+ */
+
+public enum FilterProblem: Equatable, Hashable {
+    
+    /**
+     * Its words are no search (none, too long, or not understood).
+     */
+    case notASearch
+    /**
+     * It has a word only Gmail's own search knows, which cannot be judged on this device.
+     */
+    case onlyGmailKnows
+    /**
+     * Nothing in it tells some new mail from the rest: every message would match.
+     */
+    case matchesEverything
+    /**
+     * It does nothing.
+     */
+    case noAction
+    /**
+     * The account has as many filters as it keeps (200).
+     */
+    case tooMany
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FilterProblem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterProblem: FfiConverterRustBuffer {
+    typealias SwiftType = FilterProblem
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterProblem {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notASearch
+        
+        case 2: return .onlyGmailKnows
+        
+        case 3: return .matchesEverything
+        
+        case 4: return .noAction
+        
+        case 5: return .tooMany
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FilterProblem, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notASearch:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .onlyGmailKnows:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .matchesEverything:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .noAction:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .tooMany:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterProblem_lift(_ buf: RustBuffer) throws -> FilterProblem {
+    return try FfiConverterTypeFilterProblem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterProblem_lower(_ value: FilterProblem) -> RustBuffer {
+    return FfiConverterTypeFilterProblem.lower(value)
+}
+
+
+
+/**
  * A job an account's folder does that Settings can give another folder
  * (`Engine::role_folders`).
  */
@@ -17656,6 +18743,121 @@ public func FfiConverterTypeOpenPgpKeyTrust_lift(_ buf: RustBuffer) throws -> Op
     return FfiConverterTypeOpenPgpKeyTrust.lower(value)
 }
 
+
+
+/**
+ * Why the settings did not come, for the app to say in its own words.
+ */
+public 
+enum PhoneSetupError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * Not a code from Nimbra on a computer.
+     */
+    case NotACode
+    /**
+     * Made by a newer version of Nimbra: update this app.
+     */
+    case Newer
+    /**
+     * The computer did not answer: not on the same Wi-Fi, a network that keeps devices
+     * apart, local network access refused in the system's settings, or an expired code.
+     */
+    case NotFound
+    /**
+     * The computer answered but the settings did not come: the code was already used, or the
+     * connection was lost. A new code is needed if this one was used.
+     */
+    case Interrupted
+    /**
+     * `cancel` was called.
+     */
+    case Cancelled
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension PhoneSetupError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePhoneSetupError: FfiConverterRustBuffer {
+    typealias SwiftType = PhoneSetupError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PhoneSetupError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .NotACode
+        case 2: return .Newer
+        case 3: return .NotFound
+        case 4: return .Interrupted
+        case 5: return .Cancelled
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PhoneSetupError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .NotACode:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .Newer:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .NotFound:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .Interrupted:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .Cancelled:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePhoneSetupError_lift(_ buf: RustBuffer) throws -> PhoneSetupError {
+    return try FfiConverterTypePhoneSetupError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePhoneSetupError_lower(_ value: PhoneSetupError) -> RustBuffer {
+    return FfiConverterTypePhoneSetupError.lower(value)
+}
 
 
 /**
@@ -19614,6 +20816,132 @@ public func FfiConverterTypeSplitCategory_lift(_ buf: RustBuffer) throws -> Spli
 
 
 /**
+ * Why a template was not saved, for the app to say in its language.
+ */
+public 
+enum TemplateError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * Nothing is written in it.
+     */
+    case Empty
+    /**
+     * Over 1 MB, its pictures included.
+     */
+    case TooLarge
+    /**
+     * It fits, but not beside the others: together they would be over 2 MB.
+     */
+    case NoRoom
+    /**
+     * There are as many as are kept (100).
+     */
+    case Full
+    /**
+     * Another template has the name.
+     */
+    case NameTaken
+    /**
+     * The settings could not be written.
+     */
+    case Failed(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension TemplateError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTemplateError: FfiConverterRustBuffer {
+    typealias SwiftType = TemplateError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TemplateError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Empty
+        case 2: return .TooLarge
+        case 3: return .NoRoom
+        case 4: return .Full
+        case 5: return .NameTaken
+        case 6: return .Failed(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TemplateError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Empty:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .TooLarge:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .NoRoom:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .Full:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .NameTaken:
+            writeInt(&buf, Int32(5))
+        
+        
+        case let .Failed(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTemplateError_lift(_ buf: RustBuffer) throws -> TemplateError {
+    return try FfiConverterTypeTemplateError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTemplateError_lower(_ value: TemplateError) -> RustBuffer {
+    return FfiConverterTypeTemplateError.lower(value)
+}
+
+
+/**
  * The size of mail text in the reader, from smallest to largest. The Mac draws them at
  * 13.5, 15, 17 and 19 points.
  */
@@ -20339,6 +21667,30 @@ fileprivate struct FfiConverterOptionTypeConversationNote: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeDeletedTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = DeletedTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeDeletedTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeDeletedTemplate.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeDraftQuote: FfiConverterRustBuffer {
     typealias SwiftType = DraftQuote?
 
@@ -20451,6 +21803,30 @@ fileprivate struct FfiConverterOptionTypeMailMessage: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMailMessage.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = MailTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMailTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMailTemplate.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -21003,6 +22379,30 @@ fileprivate struct FfiConverterOptionTypeDiscovery: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeDiscovery.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFilterProblem: FfiConverterRustBuffer {
+    typealias SwiftType = FilterProblem?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFilterProblem.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFilterProblem.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -21602,6 +23002,31 @@ fileprivate struct FfiConverterSequenceTypeLabelCount: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMailFilter: FfiConverterRustBuffer {
+    typealias SwiftType = [MailFilter]
+
+    public static func write(_ value: [MailFilter], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMailFilter.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MailFilter] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MailFilter]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMailFilter.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer {
     typealias SwiftType = [MailMessage]
 
@@ -21619,6 +23044,31 @@ fileprivate struct FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMailMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = [MailTemplate]
+
+    public static func write(_ value: [MailTemplate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMailTemplate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MailTemplate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MailTemplate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMailTemplate.read(from: &buf))
         }
         return seq
     }
@@ -22861,6 +24311,18 @@ public func isOpenpgpKeyFile(mime: String) -> Bool  {
 })
 }
 /**
+ * Whether a scanned text is a computer's code, of any version: pass over every other code
+ * the camera sees. Memory only.
+ */
+public func isPhoneSetupCode(text: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_is_phone_setup_code(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
  * Keeps the senders' pictures store in `folder` instead of the engine's data folder (the
  * other stores stay there): the iOS app's App Group, so that its Notification Service
  * Extension can read the pictures (`PushPictures`). Before the `Engine` is made; the same
@@ -23134,6 +24596,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_is_openpgp_key_file() != 37096) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_is_phone_setup_code() != 23890) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_use_shared_folder() != 1751) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23218,13 +24683,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_turn_account_on() != 18276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_export_settings() != 39124) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_export_settings() != 44545) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() != 9429) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() != 59809) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 15843) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 53960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() != 8538) {
@@ -23302,7 +24767,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_avatar_sources() != 27559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 34086) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 20246) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_begin_google_sign_in() != 22136) {
@@ -23326,7 +24791,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() != 46164) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 5394) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 19880) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {
@@ -23347,7 +24812,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_count_unread_elsewhere() != 43971) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 57660) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 38578) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_create_label() != 37073) {
@@ -23533,6 +24998,30 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_wake_due() != 52554) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply_filter() != 55113) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches() != 9653) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_filter() != 25742) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_filter_problem() != 21216) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_filters() != 53772) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_move_filter() != 48903) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_filter() != 43449) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() != 14360) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() != 45754) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23569,7 +25058,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_read_thread() != 31198) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_mailbox() != 61458) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_mailbox() != 8412) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_search_attachment_facts() != 8277) {
@@ -23674,6 +25163,27 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_renew_push() != 41384) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_block_waiting_sender() != 7649) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_screener() != 49223) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_let_sender_in() != 51567) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_screener_on() != 49111) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_screener_waiting() != 5140) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_screener() != 5208) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_undo_sender_answer() != 8724) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_account_security() != 33911) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23746,7 +25256,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_active_space() != 15915) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 7382) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 43122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_make_space() != 15034) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_move_space() != 64742) {
@@ -23755,7 +25268,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_mute_space() != 62980) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 42496) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 63433) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_account_space() != 45364) {
@@ -23767,7 +25280,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_space_default_account() != 19507) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 55571) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 8312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_switch_space() != 58112) {
@@ -23788,10 +25301,34 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_system_contacts_count() != 32832) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_template() != 12350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_rename_template() != 52270) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_restore_template() != 59409) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_template() != 261) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_template_named() != 50770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_templates() != 32775) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_check_interval_seconds() != 15347) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_watch() != 41545) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_phonesetup_cancel() != 11312) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_phonesetup_receive() != 54964) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_pushpeek_peek_gmail() != 23684) {
@@ -23852,6 +25389,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_constructor_engine_new() != 64115) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_constructor_phonesetup_new() != 23229) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_constructor_pushpeek_new() != 35778) {

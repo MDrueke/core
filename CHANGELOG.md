@@ -9,6 +9,112 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 - **`Settings::composer_editor`, the editor that writes messages in the desktop app's composer** ([desktop#1068](https://github.com/nimbra-mail/desktop/discussions/1068)). A new public field, like `html_renderer`: `ComposerEditor::Default` (the default, and what an unknown name reads as) leaves the editor to the app; `WebView` (an editing page in the platform's web view) and `Native` (the app's own editor, with no web view) are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out.
 
+### Added
+
+- `mail::TooLarge` says that a message is larger than the engine reads, where it was `MayHaveArrived` ("check your connection"). Asking again gives the same.
+
+### Fixed
+
+- **Gmail conversations over 10 MB open.** They failed as if the connection had, each time. A conversation is now read in one answer up to 32 MB, and past that one message at a time. The background download keeps them too.
+- **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. Once everything else is kept, the fill reads those inbox conversations again, once, newest first. What is kept stays until its new copy is here, so nothing is missing offline meanwhile. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.136] - 2026-12-28
+
+### Added
+
+- `MailStore::subscriptions`: the senders of the newsletters and offers kept, with how many of their messages were opened (`note_opened_soon`, for the messages shown in full, counted from `opens_since`), how to leave them, and what is still in the inbox. `is_list_suspect` says whether the message that tells how is one the reader warns about. Mail kept before is put in its index by the background fill (`settle_lists`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Fixed
+
+- A list preview built from the message itself (IMAP) stops before the sender's signature: at the `-- ` line in plain text, and at the element that Nimbra, Gmail, Thunderbird, Outlook and Zoho mark it with in HTML. A signature inside a quote cuts nothing, and a message that is only a signature still shows it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.135] - 2026-12-28
+
+### Breaking
+
+- `notifying::new_important_mail` takes the account's muted labels as its last argument (`Settings::muted_labels_of`; an empty set for none). The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Labels and folders whose new mail never notifies.** `Settings::mute_label`, `is_label_muted` and `muted_labels_of` keep them for each account, and `notifying::told` says whether a conversation notifies: never with a muted label, in the inbox too. Unread counts and badges are unchanged. `Engine::check_for_changes` follows them, renaming a label or folder keeps its mute, and backups carry them. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.134] - 2026-12-27
+
+### Breaking
+
+- `mail::Message` and `listing::Header` have four new fields, `signers`, `enforced`, `proof` and `on_list`: Rust code that builds them must set them. The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Warnings about scam and look-alike mail, worked out on the device.** `scam::check` weighs a message against itself and the senders the account already has mail from, with no list of brands and no network: `Strong` for a disguise, `Quiet` for what an honest sender rarely does. It never says that a message is safe. `Provider` gains `senders`, `trust_sender`, `report_sender`, `unreport_sender` and `learn_kept`. What is learnt is kept in the account's encrypted store, and clearing the kept mail forgets it, except the senders the user trusted or reported. An older version drops those choices when it next saves the contacts. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- The mail store no longer plans the same query again for each conversation (SQLite's query planner stability guarantee is on). In a test with 15 accounts, a first sync took about 16% less time and a third less processor time, and reading a conversation from the store about 40% less time.
+- A DMARC result for a company's domain now also counts for mail from its subdomains, as Gmail writes it. Mail that Microsoft judged genuine itself (`compauth=pass`) no longer counts as failed when forwarding broke its DMARC. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- A sender whose name has a comma and no quotes around it (`Park, Jane <jane@acme.com>`) keeps their address. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.133] - 2026-12-27
+
+### Added
+
+- `Backfill::start_eager` fills an IMAP account whose host sets no limit without pausing between steps, and fetches the next messages while the last are written. After a slow-down or a lost connection it goes at the usual pace for ten minutes. `start` and `start_adaptive` keep their pace.
+- **New Space, the same in every app.** `Settings::make_space` and, in the Swift and Kotlin API, `Engine::make_space` make a Space with its accounts in one call. The first one made comes with "Personal" only for the accounts left out of it, and stands alone when there are none. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Changed
+
+- The background download over IMAP asks for many messages at once and lists older mail in larger batches, with far fewer round trips, and lets other work use its connection between requests.
+- Older mail is kept with less work: what search needs is made ready before the database is written, and the background fill's messages are written behind everything else, so lists and changes no longer queue behind them.
+- Accounts filling side by side no longer wait on each other for SQLite's count of the memory it uses, which is now off.
+
+### Fixed
+
+- A folder renumbered by the server during the background download could leave a conversation with another message's text.
+- A flag changed while older messages were being indexed could be lost.
+- Indexing a large mailbox no longer fills the change feed, which made every mailbox be listed again.
+- A refused extra connection, or Cyrus's limit on open connections, no longer signs the account out.
+- The background fill no longer says it is done while conversations are still to come, and a busy account no longer makes it pass conversations over until its next run.
+- Pausing the fill no longer cuts short the wait a server asked for.
+- Messages that arrived before an error, a pause or a lost connection are kept, not always downloaded again, and cut-off answers count towards the daily limit.
+- After the first download, the files of all kept mail are no longer read a second time.
+- Mail kept after "clear kept mail" is no longer dropped and downloaded again the next time the app opens.
+- A draft saved again while the background fill was downloading it is no longer kept with its old text.
+- A conversation listed before its oldest message was found no longer loses its downloaded text at the next sync (`start_eager`).
+- A preview made longer after the download no longer makes an IMAP conversation lose its downloaded text.
+- Conversations in a folder the server renumbers during the background download are asked for again in the same run (`start_eager`).
+- Short or empty previews are filled in while older mail is still downloading, and those a lost connection interrupted are tried again.
+- A server that never gives older messages by their position no longer stops an IMAP folder's older mail from being found.
+- A mail server that sends far more than it announced can no longer fill the memory: one answer is read up to 256 MiB.
+- **Deleting a Space no longer deletes the only other one.** One Space can now stand alone, with every account in it: `Settings::spaces_on` is true from one, `remove_space` clears the Spaces only with the last, and a settings backup carries a lone Space. In the Swift and Kotlin API, `Engine::spaces` can now list a single one. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.132] - 2026-12-26
+
+### Added
+
+- **iOS and Android can hold back mail from people the user does not know** (Gatekeeper in the macOS app, `screener` in the engine). `Engine::set_screener` turns it on for an account and `screener_on` says whether it is; `screener_waiting` lists the conversations that wait and `check_screener` looks for them again; `let_sender_in`, `block_waiting_sender` and `undo_sender_answer` answer a sender and take the answer back. What waits is left out of the inbox lists, `counts`, `cached_counts`, `badge_count` and `check_for_changes`. Off until the app turns it on, and nothing changes until then. Each device has its own answers. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **iOS and Android can have filters.** `Engine::filters`, `save_filter`, `delete_filter` and `move_filter` keep an account's; `filter_problem` says why one cannot be saved, `count_filter_matches` how many messages it matches now, and `apply_filter` does it to those. `check_for_changes` already sends new mail through them; `sweep_filters` catches up on what came while the app was closed. A settings backup carries them both ways, and `BackupReview` says how many are added (`filters`), move mail to Trash (`trash_filters`) or are left out (`filters_left_out`). Each device has its own. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **iOS and Android can have composer templates.** `Engine::templates`, `template_named`, `save_template`, `rename_template`, `delete_template` and `restore_template`; `TemplateError` says why one is refused. `BackupReview::templates` says how many a settings backup adds, and `templates_left_out` how many it cannot. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `listing::show_again` puts conversations let in back in the kept inbox lists, and `screener::changed` tells the Screener what the user did to mail that waits.
+- **Set up a phone from a computer.** `phone_setup::Offer` shows a code to scan and hands the settings to one phone over the local network, sealed with a key only the code has, within two minutes and without a server. `PhoneSetup::receive` fetches them on the phone, as a backup for `import_settings_backup`: no password or sign-in is ever in it. `backup::only_accounts` leaves out the accounts the user did not pick, and everything set up for them. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **An index of every file attached to kept mail.** `MailStore::files` lists them newest first, filtered by kind (`mail::FileKind`), sender and name, in any script; `file_kinds` and `file_senders` count them. Drafts, Trash and Spam are left out, and a file its replies carry again is listed once. Mail kept before is added by the background fill (`settle_files`), or by the app when it opens the list. `View::Files` names the list. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `blocking::block_and_tell` says which conversations a block took from the inbox, and `blocking::put_back` puts them back.
+
+### Changed
+
+- **Importing a settings backup on iOS and Android adds its filters**, which act on mail that comes from then on, some of them moving it to Trash (`BackupReview::trash_filters`). They were left out before.
+- Exporting the settings on iOS and Android fails when an account's filters cannot be read, rather than leaving them out without a word.
+
+### Breaking
+
+- `mail::View` has `Files`, so code that matches it must take it in. The Swift and Kotlin APIs are unchanged.
+
+### Fixed
+
+- **A reply stays in its conversation on IMAP accounts** when it names only the message it answers, or was found before it: it was listed as a conversation of its own. Conversations already split are joined once, at the first launch. A joined conversation still opens and changes by the id it had, so a snooze, a reminder or a change made offline is not lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.131] - 2026-12-26
 
 ### Added

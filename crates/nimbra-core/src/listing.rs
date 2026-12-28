@@ -170,6 +170,21 @@ pub struct Header {
     /// kept before it was read.
     #[serde(default)]
     pub authenticity: mail::Authenticity,
+    /// The domains whose DKIM signatures passed (`mail::Message::signers`). Empty for a
+    /// message kept before they were read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<String>,
+    /// DMARC failed under an enforced policy (`mail::Message::enforced`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforced: bool,
+    /// How far its sender is proven (`mail::Message::proof`). `Unread` for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "mail::Proof::is_unread")]
+    pub proof: mail::Proof,
+    /// Sent through a mailing list (`mail::Message::on_list`). False for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_list: bool,
     /// The account's own copy (`mail::Message::own_copy`). False for a message kept before
     /// it was read, until its thread is read again.
     #[serde(default)]
@@ -212,6 +227,10 @@ impl Header {
             message_id: message.message_id.clone(),
             references: message.references.clone(),
             authenticity: message.authenticity,
+            signers: message.signers.clone(),
+            enforced: message.enforced,
+            proof: message.proof,
+            on_list: message.on_list,
             own_copy: message.own_copy,
             draft: message.draft,
             delivered_to: message.delivered_to.clone(),
@@ -1521,6 +1540,54 @@ pub fn refresh(
     })
 }
 
+/// Conversations the kept inbox lists left out are to be in them again (let in, or the
+/// Screener turned off): `rows` are put in the lists they belong to, those kept already, and
+/// every inbox is listed afresh next time, as the change feed says nothing of them.
+/// Blocking (disk).
+pub fn show_again(store: &crate::store::Store, rows: &[Row]) -> Result<()> {
+    const INBOXES: [View; 7] = [
+        View::Inbox,
+        View::Primary,
+        View::Updates,
+        View::Promotions,
+        View::Social,
+        View::Priority,
+        View::Other,
+    ];
+    for view in INBOXES {
+        let name = record(view, None);
+        let mut theirs: Vec<Row> = rows
+            .iter()
+            .filter(|row| view.holds(&row.labels, None) == Some(true))
+            .cloned()
+            .collect();
+        if theirs.is_empty() || store.load::<Vec<Row>>(&name).is_none() {
+            continue;
+        }
+        for row in &mut theirs {
+            row.place(view);
+        }
+        store.update(&name, |list: &mut Vec<Row>| {
+            let fresh = theirs.iter().filter(|row| row.id.is_some());
+            let fresh: Vec<Row> = fresh
+                .filter(|row| !list.iter().any(|kept| kept.id == row.id))
+                .cloned()
+                .collect();
+            list.extend(fresh);
+            sort_newest_first(list);
+            *list = kept(&*list);
+        })?;
+    }
+    if store.load::<Meta>(META).is_some() {
+        store.update(META, |meta: &mut Meta| {
+            for view in INBOXES {
+                meta.synced_to.remove(&record(view, None));
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// What the change feed brings into an inbox, told to the account's Screener before the list
 /// is screened. Blocking (network, while the Screener is on).
 pub fn screened_updates(
@@ -2373,6 +2440,10 @@ mod tests {
             blocks: Vec::new(),
             html: html.map(str::to_string),
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
             own_copy: false,
             draft: false,
             unread: sender == "Ben",
@@ -2425,6 +2496,10 @@ mod tests {
             blocks: Vec::new(),
             html: None,
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
             own_copy: false,
             draft: false,
             unread: false,

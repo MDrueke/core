@@ -8,6 +8,8 @@
 //! - One writer thread per database runs every write, in one transaction each (label
 //!   changes waiting one behind the other share one), in the order handed over; reads use
 //!   a few connections of their own (WAL) and wait for the writes handed over before them.
+//!   The background fill's own writes go in a lane behind all others (`lanes`), which
+//!   neither reads nor other writes wait for.
 //!   Everything here blocks: never on the main thread, except `write_soon`, `clear_soon`
 //!   and the others in `_soon`, which return at once.
 //! - `page` lists a mailbox from the store first and from the server only past what the
@@ -19,18 +21,24 @@
 //! ids or keys.
 
 mod backfill;
+mod files;
+mod filling;
 mod import;
+mod lanes;
+mod lists;
 mod network;
+mod overlap;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -40,9 +48,14 @@ use crate::query::{Query, Term, What};
 use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
+use filling::Read;
+use lanes::{Lane, Lanes, Next};
+
 pub use backfill::{
     Backfill, Pace, Progress, Stalled, Step, Window, backfill_step, progress as backfill_progress,
 };
+pub use files::{FileFilter, FileFrom, FileSender, KeptFile};
+pub use lists::Subscription;
 pub use network::{
     Page, Synced, attachment_flags, initial_page, messages_page, page, recheck, relist_kept, sync,
 };
@@ -64,6 +77,17 @@ const GIVE_UP_EVERY: Duration = Duration::from_millis(250);
 const WAITING: u8 = 0;
 const BEGUN: u8 = 1;
 const TAKEN_BACK: u8 = 2;
+/// The prepared statements the writer keeps: listing and keeping threads run about 30
+/// between them, and rusqlite's own 16 had each push out the next.
+const WRITER_STATEMENTS: usize = 48;
+/// The writer's page cache, as `PRAGMA cache_size` has it: SQLite's own, 2,000 KB.
+const WRITER_CACHE: i64 = -2_000;
+/// How many pages of write-ahead log are folded into the file at once
+/// (`PRAGMA wal_autocheckpoint`): SQLite's own.
+const CHECKPOINT_PAGES: i64 = 1_000;
+/// How many pieces of the search index are merged at a time (FTS5's `automerge`): its own.
+/// Kept in the file, so one made with another is set to this when opened.
+const SEARCH_AUTOMERGE: i64 = 4;
 /// The folder inside the record store, and the database in it.
 const FOLDER: &str = "mail";
 const FILE: &str = "mail.db";
@@ -107,15 +131,6 @@ struct Relabel {
 /// saves, and still a short wait for the reads and writes behind it.
 const RELABELS_TOGETHER: usize = 50;
 
-/// Writes handed over, and writes done.
-#[derive(Default)]
-struct Tickets {
-    counts: Mutex<(u64, u64)>,
-    done: Condvar,
-    /// The write running now: where in the code it was handed over, and since when.
-    running: Mutex<Option<(&'static Location<'static>, Instant)>>,
-}
-
 /// A write that takes this long is said in the log, with where it was handed over.
 const SLOW_WRITE: Duration = Duration::from_secs(3);
 
@@ -130,23 +145,8 @@ fn handed_from(from: &Location) -> String {
     format!("{file}:{}", from.line())
 }
 
-impl Tickets {
-    /// So many more writes are done, in the order they were handed over.
-    fn finish(&self, writes: usize) {
-        locked(&self.counts).1 += writes as u64;
-        self.done.notify_all();
-    }
-
-    /// Waits until the write with this place in the queue is done, or `patience` runs out.
-    fn wait_for(&self, ticket: u64, patience: Duration) -> bool {
-        let counts = locked(&self.counts);
-        let (counts, _) = self
-            .done
-            .wait_timeout_while(counts, patience, |counts| counts.1 < ticket)
-            .unwrap_or_else(PoisonError::into_inner);
-        counts.1 >= ticket
-    }
-}
+/// The write running now: where in the code it was handed over, and since when.
+type Running = Mutex<Option<(&'static Location<'static>, Instant)>>;
 
 /// What an account's mail database keeps (`MailStore::kept`): for Settings to show beside
 /// its size on disk.
@@ -161,12 +161,53 @@ pub struct KeptMail {
     pub oldest_ms: Option<i64>,
 }
 
+/// A write handed over whose answer is waited for (`MailStore::ask`). Dropped, the write is
+/// still made.
+struct Asked<R> {
+    answered: mpsc::Receiver<Result<R>>,
+    /// `WAITING`, `BEGUN` or `TAKEN_BACK`. Taken back while it waits its turn once the
+    /// caller is given up on for good (`quota::unless`: a check nobody waits for any more),
+    /// so a jammed writer is not also kept busy with work nobody wants. Once begun it is
+    /// waited for: nothing is half done, and nothing written after the caller was told it
+    /// was not.
+    turn: Arc<AtomicU8>,
+}
+
+impl<R> Asked<R> {
+    /// The write's answer, once it is made. Blocking.
+    fn wait(self) -> Result<R> {
+        loop {
+            match self.answered.recv_timeout(GIVE_UP_EVERY) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("the mail database is closed"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::quota::stopped()
+                        && self
+                            .turn
+                            .compare_exchange(
+                                WAITING,
+                                TAKEN_BACK,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok()
+                    {
+                        return Err(crate::quota::Held.into());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One account's mail database.
 pub struct MailStore {
     path: PathBuf,
     key: DbKey,
-    jobs: Mutex<Option<mpsc::Sender<Queued>>>,
-    tickets: Arc<Tickets>,
+    lanes: Arc<Lanes<Queued>>,
+    running: Arc<Running>,
     /// The writer thread, joined on `close` and on drop: its connection closes before
     /// they return, never while the process exits (SQLCipher frees its memory at exit).
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -241,12 +282,13 @@ impl MailStore {
         refetch_openpgp_misread(&mut connection)?;
         refetch_signed_sender(&mut connection)?;
         tidy(&mut connection)?;
+        set_automerge(&connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
         }
-        let tickets = Arc::new(Tickets::default());
-        let (sender, jobs) = mpsc::channel::<Queued>();
-        let done = tickets.clone();
+        let lanes = Arc::new(Lanes::new());
+        let running: Arc<Running> = Arc::default();
+        let (jobs, now) = (lanes.clone(), running.clone());
         let readers: Arc<Mutex<Vec<Connection>>> = Arc::default();
         let used = Arc::new(AtomicBool::new(false));
         let (idle_readers, idle) = (readers.clone(), used.clone());
@@ -255,18 +297,12 @@ impl MailStore {
             .spawn(move || {
                 ON_WRITER.set(true);
                 let mut connection = connection;
-                // Taken off the queue with label changes it does not go with: the next.
-                let mut next = None;
                 loop {
-                    let queued = match next.take() {
-                        Some(queued) => Ok(queued),
-                        None => jobs.recv_timeout(QUIET),
-                    };
-                    match queued {
-                        Ok((job, from)) => {
+                    match jobs.next(QUIET) {
+                        Next::Job(lane, (job, from)) => {
                             idle.store(true, Ordering::SeqCst);
                             let started = Instant::now();
-                            *locked(&done.running) = Some((from, started));
+                            *locked(&now) = Some((from, started));
                             let writes = match job {
                                 Job::Alone(work) => {
                                     // A write that panics must not take the ones after it
@@ -277,13 +313,12 @@ impl MailStore {
                                     1
                                 }
                                 Job::Relabel(first) => {
-                                    let relabels;
-                                    (relabels, next) = waiting_with(first, &jobs);
+                                    let relabels = waiting_with(first, &jobs);
                                     relabel_together(&mut connection, &relabels);
                                     relabels.len()
                                 }
                             };
-                            *locked(&done.running) = None;
+                            *locked(&now) = None;
                             let took = started.elapsed();
                             if took >= SLOW_WRITE {
                                 eprintln!(
@@ -292,14 +327,14 @@ impl MailStore {
                                     handed_from(from)
                                 );
                             }
-                            done.finish(writes);
+                            jobs.finish(lane, writes);
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Next::Quiet => {
                             if idle.swap(false, Ordering::SeqCst) {
                                 release_memory(&connection, &idle_readers);
                             }
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Next::Closed => break,
                     }
                 }
             })
@@ -307,8 +342,8 @@ impl MailStore {
         Ok(MailStore {
             path: path.to_path_buf(),
             key,
-            jobs: Mutex::new(Some(sender)),
-            tickets,
+            lanes,
+            running,
             writer: Mutex::new(Some(writer)),
             readers,
             used,
@@ -323,6 +358,9 @@ impl MailStore {
     pub fn temp() -> Arc<Self> {
         let dir =
             std::env::temp_dir().join(format!("nimbra-db-test-{}", mail::random_hex(8).unwrap()));
+        // One at a time, as `for_store` opens them: SQLite takes itself for ready a moment
+        // before SQLCipher is, and of two first opens at once one cannot set its key.
+        let _open = locked(&OPEN);
         Arc::new(Self::open_at(&dir.join(FILE), DbKey::from_bytes([3; 32])).unwrap())
     }
 
@@ -335,28 +373,17 @@ impl MailStore {
     // ------------------------------------------------------------ the writer and readers
 
     #[track_caller]
-    fn hand_over(&self, work: Work) -> u64 {
-        self.queue(Job::Alone(work))
+    fn hand_over(&self, work: Work) {
+        self.queue(Lane::Main, Job::Alone(work));
     }
 
+    /// Puts a write in the queue. Closed, it is dropped, and nothing waits for it.
     #[track_caller]
-    fn queue(&self, job: Job) -> u64 {
+    fn queue(&self, lane: Lane, job: Job) {
         let from = Location::caller();
-        let jobs = locked(&self.jobs);
-        let ticket = {
-            let mut counts = locked(&self.tickets.counts);
-            counts.0 += 1;
-            counts.0
-        };
-        let sent = match jobs.as_ref() {
-            Some(sender) if !self.closed.load(Ordering::SeqCst) => sender.send((job, from)).is_ok(),
-            _ => false,
-        };
-        if !sent {
-            // Closed: the job is dropped, and counted as done so nothing waits for it.
-            self.tickets.finish(1);
+        if !self.closed.load(Ordering::SeqCst) {
+            self.lanes.hand_over(lane, (job, from));
         }
-        ticket
     }
 
     /// Runs `work` in one transaction on the writer, after everything handed over before,
@@ -366,46 +393,34 @@ impl MailStore {
         &self,
         work: impl FnOnce(&Transaction) -> Result<R> + Send + 'static,
     ) -> Result<R> {
+        self.ask(Lane::Main, |connection| in_transaction(connection, work))?
+            .wait()
+    }
+
+    /// Hands `work` to the writer, in `lane`, and returns at once with where its answer
+    /// comes. Not from inside another write.
+    #[track_caller]
+    fn ask<R: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+    ) -> Result<Asked<R>> {
         if ON_WRITER.get() {
             bail!("a mail database write inside another");
         }
         let (answer, answered) = mpsc::channel();
-        // Taken back while it waits its turn once the caller is given up on for good
-        // (`quota::unless`: a check nobody waits for any more), so a jammed writer is not
-        // also kept busy with work nobody wants. Once begun it is waited for: nothing is
-        // half done, and nothing written after the caller was told it was not.
         let turn = Arc::new(AtomicU8::new(WAITING));
         let taken = turn.clone();
-        self.hand_over(Box::new(move |connection| {
+        let work: Work = Box::new(move |connection| {
             if taken
                 .compare_exchange(WAITING, BEGUN, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                answer.send(in_transaction(connection, work)).ok();
+                answer.send(work(connection)).ok();
             }
-        }));
-        loop {
-            match answered.recv_timeout(GIVE_UP_EVERY) {
-                Ok(answer) => return answer,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(anyhow!("the mail database is closed"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if crate::quota::stopped()
-                        && turn
-                            .compare_exchange(
-                                WAITING,
-                                TAKEN_BACK,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            )
-                            .is_ok()
-                    {
-                        return Err(crate::quota::Held.into());
-                    }
-                }
-            }
-        }
+        });
+        self.queue(lane, Job::Alone(work));
+        Ok(Asked { answered, turn })
     }
 
     /// Hands `work` to the writer and returns at once. A failure is reported (without its
@@ -419,7 +434,8 @@ impl MailStore {
         }));
     }
 
-    /// Runs `look` on a read connection, after the writes handed over before. Blocking.
+    /// Runs `look` on a read connection, after the writes handed over before, but the
+    /// fill's (`keep_read`). Blocking.
     pub fn read<R>(&self, look: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
         self.read_after_writes(true, look)
     }
@@ -436,13 +452,10 @@ impl MailStore {
             bail!("the mail database is closed");
         }
         if after_writes && !ON_WRITER.get() {
-            let asked = locked(&self.tickets.counts).0;
-            if !self.tickets.wait_for(asked, READ_WAIT) {
-                let waiting = {
-                    let counts = locked(&self.tickets.counts);
-                    counts.0.saturating_sub(counts.1)
-                };
-                let running = match *locked(&self.tickets.running) {
+            let asked = self.lanes.handed(Lane::Main);
+            if !self.lanes.wait_for(Lane::Main, asked, READ_WAIT) {
+                let waiting = self.lanes.left(Lane::Main);
+                let running = match *locked(&self.running) {
                     Some((from, since)) => format!(
                         "a write from {} running for {} s",
                         handed_from(from),
@@ -469,11 +482,15 @@ impl MailStore {
         answer
     }
 
-    /// Waits until every write handed over so far is done, or `deadline` (quitting).
+    /// Waits until every write handed over so far is done, the fill's too, or `deadline`
+    /// (quitting).
     pub fn flush(&self, deadline: Instant) -> bool {
-        let asked = locked(&self.tickets.counts).0;
-        self.tickets
-            .wait_for(asked, deadline.saturating_duration_since(Instant::now()))
+        // Both counted first: what comes while it waits is not waited for.
+        let asked = [Lane::Main, Lane::Fill].map(|lane| (lane, self.lanes.handed(lane)));
+        asked.into_iter().all(|(lane, writes)| {
+            let patience = deadline.saturating_duration_since(Instant::now());
+            self.lanes.wait_for(lane, writes, patience)
+        })
     }
 
     /// Closes it: nothing more is written or read, and it returns once the writes handed
@@ -489,7 +506,7 @@ impl MailStore {
     /// Ends the writer's queue and waits for the writer to finish it and close its
     /// connection (not from the writer itself, which cannot wait for itself).
     fn stop_writer(&self) {
-        locked(&self.jobs).take();
+        self.lanes.close();
         let writer = locked(&self.writer).take();
         if let Some(writer) = writer
             && writer.thread().id() != std::thread::current().id()
@@ -503,16 +520,24 @@ impl MailStore {
     /// Forgets every thread kept (Settings › clear kept mail), after the writes handed over
     /// before, and gives the space back: the file is rebuilt at its new size and the
     /// write-ahead log emptied, so a clear frees what it says. The database, its key and its
-    /// window stay.
+    /// window stay, and what was put right once stays so (`ONCE`): without its marks, the
+    /// next opening would let mail kept since go, to be downloaded again.
     pub fn clear_soon(&self) {
         self.hand_over(Box::new(|connection| {
             let cleared = in_transaction(connection, |tx| {
-                tx.execute_batch(
+                let marks: Vec<String> = ONCE.iter().map(|mark| format!("'{mark}'")).collect();
+                tx.execute_batch(&format!(
                     "DELETE FROM search; DELETE FROM members; DELETE FROM contents;
                      DELETE FROM threads; DELETE FROM mailboxes; DELETE FROM listed;
-                     DELETE FROM state WHERE key NOT IN ('imported', 'window', 'fill_bytes');",
-                )?;
-                Ok(())
+                     DELETE FROM state
+                       WHERE key NOT IN ('imported', 'window', 'fill_bytes', {});",
+                    marks.join(", ")
+                ))?;
+                // Nothing is kept from before the indexes of files and lists.
+                files::mark_settled(tx)?;
+                lists::mark_settled(tx)?;
+                set_value(tx, INBOX_PROOF_READ, &1)?;
+                lists::forget_opens(tx)
             });
             if let Err(error) = cleared {
                 eprintln!(
@@ -902,29 +927,6 @@ impl MailStore {
         self.write(move |tx| put_content(tx, &id, &content, html.as_deref()))
     }
 
-    /// Keeps the messages the fill read, together: a write of its own for each thread writes
-    /// several times as much to the disk. A thread whose row changed since is left, and so
-    /// is one that has its messages by now. Blocking (disk).
-    fn keep_read(&self, read: Vec<Read>) -> Result<()> {
-        if read.is_empty() {
-            return Ok(());
-        }
-        let read = Arc::new(read);
-        let all = read.clone();
-        if self
-            .write(move |tx| all.iter().try_for_each(|read| put_read(tx, read)))
-            .is_ok()
-        {
-            return Ok(());
-        }
-        // One that cannot be kept does not take the ones before it along.
-        for n in 0..read.len() {
-            let read = read.clone();
-            self.write(move |tx| put_read(tx, &read[n]))?;
-        }
-        Ok(())
-    }
-
     /// `keep_content` without waiting, after what was handed to the writer before. For the
     /// main thread.
     pub fn keep_content_soon(&self, row: Row) {
@@ -943,11 +945,8 @@ impl MailStore {
     /// other, are written together. A failure is reported as `write_soon`'s is, and undoes
     /// that change alone. For the main thread.
     pub fn relabel_soon(&self, thread_id: &str, add: Vec<String>, remove: Vec<String>) {
-        self.queue(Job::Relabel(Relabel {
-            id: thread_id.to_string(),
-            add,
-            remove,
-        }));
+        let id = thread_id.to_string();
+        self.queue(Lane::Main, Job::Relabel(Relabel { id, add, remove }));
     }
 
     /// Adds and takes off labels of a kept thread, as a change the app just asked the
@@ -1043,6 +1042,19 @@ impl MailStore {
     }
 }
 
+/// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
+/// of an empty store too.
+const ONCE: [&str; 9] = [
+    LEFT_SPAM_AND_TRASH,
+    MESSAGE_IDS_FILLED,
+    HTML_LIMITS_RAISED,
+    SMIME_READ,
+    OPENPGP_MISREAD,
+    SIGNED_SENDER,
+    INBOX_PROOF_READ,
+    DECRYPTED_KEPT,
+    QUOTES_INDEXED,
+];
 /// The state key of the window.
 const WINDOW: &str = "window";
 /// The state key of what the fill downloaded (`MailStore::fill_bytes`).
@@ -1149,17 +1161,16 @@ fn relabel_in(tx: &Transaction, id: &str, add: &[String], remove: &[String]) -> 
 
 /// The label changes that go in one transaction: `first`, and those waiting right behind
 /// it, `RELABELS_TOGETHER` at most. Never one behind another write, so all land in the
-/// order they were handed over; that write, taken off the queue to look, is the second.
-fn waiting_with(first: Relabel, jobs: &mpsc::Receiver<Queued>) -> (Vec<Relabel>, Option<Queued>) {
+/// order they were handed over.
+fn waiting_with(first: Relabel, jobs: &Lanes<Queued>) -> Vec<Relabel> {
     let mut relabels = vec![first];
-    while relabels.len() < RELABELS_TOGETHER {
-        match jobs.try_recv() {
-            Ok((Job::Relabel(relabel), _)) => relabels.push(relabel),
-            Ok(other) => return (relabels, Some(other)),
-            Err(_) => break,
-        }
+    while relabels.len() < RELABELS_TOGETHER
+        && let Some((Job::Relabel(relabel), _)) =
+            jobs.next_if(|(job, _)| matches!(job, Job::Relabel(_)))
+    {
+        relabels.push(relabel);
     }
-    (relabels, None)
+    relabels
 }
 
 /// Makes these label changes, in order, in one transaction. When anything in it fails, all
@@ -1220,11 +1231,41 @@ pub fn clear(store: &Store) {
 
 /// Lets the connections' page caches go once the database has been quiet (`QUIET`): they
 /// fill to SQLite's 2 MB each while mail syncs and is read, and would hold it from then on.
+/// The writer's prepared statements (`WRITER_STATEMENTS`) go too.
 fn release_memory(writer: &Connection, readers: &Mutex<Vec<Connection>>) {
+    writer.flush_prepared_statement_cache();
     let _ = writer.release_memory();
     for reader in locked(readers).iter() {
         let _ = reader.release_memory();
     }
+}
+
+/// Turns off SQLite's count of the memory it uses, once, before the first database opens. It
+/// is one count for the whole process, under one mutex held around every allocation and every
+/// free, so accounts filling side by side waited on each other though each has a database of
+/// its own.
+///
+/// Gives up what reads that count: `sqlite3_memory_used` and `sqlite3_status`'s memory
+/// figures, and SQLite's soft and hard heap limits. Nothing here uses them. The page cache's
+/// limit and `release_memory` are each connection's own, and SQLCipher wipes its keys either
+/// way.
+///
+/// SQLite takes the setting only before its first use in the process. Refused, it works as it
+/// did, only slower, so that is said in the log and no error.
+fn stop_counting_memory() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let off: std::ffi::c_int = 0;
+        // SAFETY: this option takes one int. SQLite must not be in use on another thread
+        // meanwhile: every database is opened through `connect`, which waits here first.
+        let answer =
+            unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, off) };
+        if answer != rusqlite::ffi::SQLITE_OK {
+            eprintln!(
+                "nimbra: SQLite was in use already; it goes on counting its memory ({answer})"
+            );
+        }
+    });
 }
 
 fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
@@ -1236,8 +1277,14 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     // the writer threads may still be committing, and a commit then crashes the process
     // as it ends.
     openssl::init();
+    stop_counting_memory();
     let connection =
         Connection::open_with_flags(path, flags).context("opening the mail database")?;
+    // Plans don't look at the values given to a statement. When they may, a lookup by a
+    // parameter joined to another table (`kept_row`) is compiled again each time it is taken
+    // from the cache: `prepare_cached` clears its parameters, and SQLite takes that for a
+    // value that could call for another plan.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     // Before the first read: a file another connection holds for a moment is waited for,
     // not taken for one that does not open.
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -1258,10 +1305,34 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     )?;
     if writer {
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "cache_size", WRITER_CACHE)?;
+        // Answers with the number it is set to.
+        connection
+            .pragma_update_and_check(None, "wal_autocheckpoint", CHECKPOINT_PAGES, |_| Ok(()))?;
+        connection.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     } else {
         connection.pragma_update(None, "query_only", true)?;
     }
     Ok(connection)
+}
+
+/// Has the search index merge as `SEARCH_AUTOMERGE` says, when the file has it otherwise.
+fn set_automerge(connection: &Connection) -> Result<()> {
+    let kept: Option<i64> = connection
+        .query_row(
+            "SELECT v FROM search_config WHERE k = 'automerge'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // None: never set, FTS5's own.
+    if kept.unwrap_or(4) != SEARCH_AUTOMERGE {
+        connection.execute(
+            "INSERT INTO search (search, rank) VALUES ('automerge', ?1)",
+            [SEARCH_AUTOMERGE],
+        )?;
+    }
+    Ok(())
 }
 
 /// Rebuilds the file without its free pages, then folds the write-ahead log in and
@@ -1408,6 +1479,10 @@ fn migrate(connection: &mut Connection) -> Result<()> {
          );
          CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
+    // Every file is put in the index as its messages are kept: none is from before it.
+    files::mark_settled(&tx)?;
+    lists::mark_settled(&tx)?;
+    set_value(&tx, INBOX_PROOF_READ, &1)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())
@@ -1424,6 +1499,8 @@ fn tidy(connection: &mut Connection) -> Result<()> {
     keep_decrypted(connection)?;
     keep_listed(connection)?;
     keep_message_ids(connection)?;
+    files::keep_files(connection)?;
+    lists::keep_lists(connection)?;
     forget_misnamed(connection)?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
@@ -1694,6 +1771,19 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
     )
 }
 
+/// Set once the inbox's threads kept before the checks on where mail came from were kept
+/// with it (`Header::proof` and `on_list`, core 0.1.134) are read again: the scam checks
+/// (`scam::check`) can't weigh a sender they don't know to be proven or not, so the inbox's
+/// older mail was checked by half. The fill does it last (`backfill::read_inbox_again`), and
+/// what is kept stays until its new copy is here, so nothing is missing offline meanwhile.
+/// The inbox only, where mail waits to be acted on: the rest of what is kept is read again
+/// only as it changes or is opened. A thread none of whose messages has `proof` was kept
+/// before, or its provider wrote no checks down: read again once either way. A new store has
+/// nothing kept from before (`migrate`).
+const INBOX_PROOF_READ: &str = "inbox_proof_read";
+/// How far that is: the oldest thread it looked at (`filling::Place`).
+const INBOX_PROOF_AT: &str = "inbox_proof_at";
+
 /// Set once `threads.decrypted` is filled in from the messages kept before it was: a thread
 /// that does not change is never kept again on its own, so a list would show its encrypted
 /// message's Subject for good. After those let go of above, which are read again.
@@ -1957,7 +2047,7 @@ impl Cursor {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Mailbox {
     name: String,
     view: View,
@@ -2685,10 +2775,64 @@ fn kept_row(db: &Connection, id: &str, view: Option<View>) -> Result<Option<Row>
         .map(|(_, row)| row))
 }
 
+/// Whether `summary` differs from the thread as kept, with its messages, only by its
+/// preview, and those are the very messages it has now: over IMAP a short preview is made
+/// again later (`imap_mail`'s `fill_previews`), and a message never changes under its
+/// Message-ID, but for a draft. Elsewhere, or when any message's id is not known, another
+/// preview may be another text.
+fn previewed_again(tx: &Transaction, summary: &Summary) -> Result<bool> {
+    let ids = |ids: &mut dyn Iterator<Item = &str>| {
+        let mut ids: Vec<_> = ids.map(mail::normal_message_id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let count = summary.message_count;
+    let now = ids(&mut summary.message_ids.iter().map(String::as_str));
+    let mut labels = summary
+        .labels
+        .iter()
+        .chain(summary.message_labels.iter().flatten());
+    let draft = labels.any(|label| label == "DRAFT");
+    if draft || now.len() != count || now.contains(&None) {
+        return Ok(false);
+    }
+    let kept: Option<Vec<u8>> = tx
+        .prepare_cached(
+            "SELECT c.data FROM threads t JOIN contents c ON c.thread = t.rowid
+             WHERE t.id = ?1 AND t.timestamp_ms = ?2 AND c.message_count = ?3
+               AND c.snippet <> ?4",
+        )?
+        .query_row(
+            params![
+                summary.id,
+                summary.timestamp_ms,
+                count as i64,
+                summary.snippet
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(kept) = kept else {
+        return Ok(false);
+    };
+    // Its Done is the Archive folder: an IMAP server's, but Gmail's.
+    if !archive_done(tx)? {
+        return Ok(false);
+    }
+    let Ok(kept) = serde_json::from_slice::<Content>(&kept) else {
+        return Ok(false);
+    };
+    let headers = std::iter::once(&kept.header)
+        .chain(kept.earlier.iter().map(|m| &m.header))
+        .chain(kept.aside.iter().map(|m| &m.header));
+    Ok(ids(&mut headers.map(|h| h.message_id.as_str())) == now)
+}
+
 /// Keeps a thread's row (and, from Sent or Drafts, its recipient's name), and its search
 /// entry. A kept content made for another snippet or message count goes: the thread
 /// changed. So does one of a thread whose date moved with neither (a draft saved again,
-/// or sent). Its rowid.
+/// or sent). One of the same messages under a better preview stays (`previewed_again`).
+/// Its rowid.
 ///
 /// The search entry is made again only when what it is made of changed (`INDEXED`, or a
 /// kept content gone), or the thread has none: making it reads the thread's kept HTML,
@@ -2698,6 +2842,14 @@ fn kept_row(db: &Connection, id: &str, view: Option<View>) -> Result<Option<Row>
 /// `QUOTES_INDEXED` does.
 fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str)>) -> Result<i64> {
     let before = indexed_of(tx, &summary.id)?;
+    let previewed_again = previewed_again(tx, summary)?;
+    if previewed_again {
+        tx.prepare_cached(
+            "UPDATE contents SET snippet = ?2
+             WHERE thread = (SELECT rowid FROM threads WHERE id = ?1)",
+        )?
+        .execute(params![summary.id, summary.snippet])?;
+    }
     // Prepared once and kept, as `place`'s are: a page listed or a selection changed runs
     // them for each of its threads.
     let mut changed = tx
@@ -2707,6 +2859,14 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         )?
         .execute(params![summary.id, summary.timestamp_ms])?
         > 0;
+    // A message of it deleted: its files are not listed, and the others' are again once the
+    // thread is read again.
+    tx.prepare_cached(
+        "DELETE FROM files WHERE thread =
+           (SELECT rowid FROM threads WHERE id = ?1 AND message_count > ?2)",
+    )?
+    .execute(params![summary.id, summary.message_count as i64])?;
+    lists::message_gone(tx, &summary.id, summary.message_count)?;
     let mut put = tx.prepare_cached(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
@@ -2745,7 +2905,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
                OR excluded.message_count <> message_count THEN excluded.arrived_ms
              ELSE coalesce(excluded.arrived_ms, arrived_ms) END,
            decrypted = CASE
-             WHEN excluded.timestamp_ms <> timestamp_ms OR excluded.snippet <> snippet
+             WHEN excluded.timestamp_ms <> timestamp_ms
+               OR (excluded.snippet <> snippet AND NOT ?24)
                OR excluded.message_count <> message_count THEN NULL
              ELSE decrypted END
          RETURNING rowid",
@@ -2780,6 +2941,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
                 .map(|cast| to_json(&cast)),
             summary.received_ms,
             summary.arrived_ms,
+            previewed_again,
         ],
         |row| row.get(0),
     )?;
@@ -2926,141 +3088,168 @@ fn indexed_of(tx: &Transaction, id: &str) -> Result<Option<(String, String, Stri
         .optional()?)
 }
 
-/// What the search index has of a thread: its subject, its people (each message's sender
-/// too, so that a `with:` search finds a thread they wrote to before its last message) and
-/// its text.
+/// Makes a thread's search entry again, from its row and what is kept of its messages.
 fn index(tx: &Transaction, rowid: i64) -> Result<()> {
     #[allow(clippy::type_complexity)]
-    let (subject, people, snippet, data, html): (
-        String,
-        String,
-        String,
-        Option<Vec<u8>>,
-        Option<String>,
-    ) = tx.query_row(
-        &format!(
+    let (row, data, html): ((String, String, String), Option<Vec<u8>>, Option<String>) = tx
+        .prepare_cached(&format!(
             "SELECT {INDEXED}, c.data, c.html
              FROM threads t LEFT JOIN contents c ON c.thread = t.rowid WHERE t.rowid = ?1"
-        ),
-        params![rowid],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    let mut people = people;
-    let mut body = snippet;
-    let mut subject = subject;
-    if let Some(content) = data.and_then(|d| serde_json::from_slice::<Content>(&d).ok()) {
-        content.text_into(&mut people, &mut body, html.as_deref());
-        // Found by the Subject its encryption hid, as it is listed.
-        if let Some(protected) = content.protected_subject() {
-            subject = protected.to_string();
-        }
+        ))?
+        .query_row(params![rowid], |r| {
+            Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?))
+        })?;
+    let words = data
+        .and_then(|data| serde_json::from_slice::<Content>(&data).ok())
+        .map(|content| Words::of(&content, html.as_deref()))
+        .unwrap_or_default();
+    put_entry(tx, rowid, row, &words)
+}
+
+/// What a thread's search entry has of its messages, beside what it has of its row
+/// (`INDEXED`): made before the write that keeps them, as reading every quoted reply in
+/// them takes a while.
+#[derive(Default)]
+struct Words {
+    people: String,
+    text: String,
+    /// The Subject their encryption hid: found by it, as it is listed.
+    subject: Option<String>,
+}
+
+impl Words {
+    fn of(content: &Content, html: Option<&str>) -> Words {
+        let mut words = Words {
+            subject: content.protected_subject().map(String::from),
+            ..Default::default()
+        };
+        content.text_into(&mut words.people, &mut words.text, html);
+        words
     }
-    tx.execute("DELETE FROM search WHERE rowid = ?1", params![rowid])?;
-    tx.execute(
-        "INSERT INTO search (rowid, subject, people, body) VALUES (?1, ?2, ?3, ?4)",
-        params![rowid, subject, people, body],
-    )?;
+}
+
+/// Keeps a thread's search entry, in place of what it had: its subject, its people (each
+/// message's sender too, so that a `with:` search finds a thread they wrote to before its
+/// last message) and its text. `row` is its `INDEXED`.
+fn put_entry(
+    tx: &Transaction,
+    rowid: i64,
+    (subject, mut people, mut text): (String, String, String),
+    words: &Words,
+) -> Result<()> {
+    people.push_str(&words.people);
+    text.push_str(&words.text);
+    let subject = words.subject.as_ref().unwrap_or(&subject);
+    tx.prepare_cached("DELETE FROM search WHERE rowid = ?1")?
+        .execute(params![rowid])?;
+    tx.prepare_cached("INSERT INTO search (rowid, subject, people, body) VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![rowid, subject, people, text])?;
     Ok(())
 }
 
-/// A thread's messages as the fill read them, and what its row said then.
-struct Read {
-    id: String,
+/// A kept row as its messages are put beside it (`put_data`).
+struct Target {
+    rowid: i64,
     snippet: String,
-    message_count: usize,
-    content: Content,
-    /// `content`, as it is kept.
-    data: Vec<u8>,
-    html: Option<crate::listing::Shared<str>>,
+    message_count: i64,
+    timestamp_ms: i64,
+    /// Whether it has messages kept, still current or not.
+    kept: bool,
+    /// Its `INDEXED`.
+    indexed: (String, String, String),
 }
 
-impl Read {
-    /// The messages of `row`, now that it has them (`Row::fill`), as listed in `listed`.
-    fn of(id: String, listed: &Row, row: Row) -> Result<Read> {
-        let content = Content::of(&row);
-        Ok(Read {
-            id,
-            snippet: listed.snippet.clone(),
-            message_count: listed.message_count,
-            data: serde_json::to_vec(&content)?,
-            content,
-            html: row.html,
+/// The row messages kept for thread `id` go beside. None when it is not kept.
+fn target(tx: &Transaction, id: &str) -> Result<Option<Target>> {
+    Ok(tx
+        .prepare_cached(&format!(
+            "SELECT t.rowid, t.message_count, t.timestamp_ms,
+               EXISTS (SELECT 1 FROM contents c WHERE c.thread = t.rowid), t.snippet, {INDEXED}
+             FROM threads t WHERE t.id = ?1"
+        ))?
+        .query_row(params![id], |r| {
+            Ok(Target {
+                rowid: r.get(0)?,
+                message_count: r.get::<_, i64>(1)?.max(0),
+                timestamp_ms: r.get(2)?,
+                kept: r.get(3)?,
+                snippet: r.get(4)?,
+                indexed: (r.get(5)?, r.get(6)?, r.get(7)?),
+            })
         })
-    }
-
-    fn size(&self) -> usize {
-        self.data.len() + self.html.as_ref().map_or(0, |html| html.len())
-    }
-}
-
-fn put_read(tx: &Transaction, read: &Read) -> Result<()> {
-    let as_listed = kept_row(tx, &read.id, None)?.is_some_and(|row| {
-        !row.loaded && row.snippet == read.snippet && row.message_count == read.message_count
-    });
-    if as_listed {
-        put_data(
-            tx,
-            &read.id,
-            &read.content,
-            &read.data,
-            read.html.as_deref(),
-        )?;
-    }
-    Ok(())
+        .optional()?)
 }
 
 fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>) -> Result<bool> {
-    put_data(tx, id, content, &serde_json::to_vec(content)?, html)
+    let Some(target) = target(tx, id)? else {
+        return Ok(false);
+    };
+    let data = serde_json::to_vec(content)?;
+    put_data(
+        tx,
+        id,
+        target,
+        content,
+        &data,
+        html,
+        &Words::of(content, html),
+    )?;
+    Ok(true)
 }
 
+/// Keeps a thread's messages beside its row: `data` is `content` as it is kept.
 fn put_data(
     tx: &Transaction,
     id: &str,
+    target: Target,
     content: &Content,
     data: &[u8],
     html: Option<&str>,
-) -> Result<bool> {
-    let Some(kept) = stored_thread(tx, id)? else {
-        return Ok(false);
-    };
+    words: &Words,
+) -> Result<()> {
+    let rowid = target.rowid;
     let bytes = data.len() + html.map_or(0, str::len);
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO contents (thread, snippet, message_count, data, html, bytes, opened_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (thread) DO UPDATE SET snippet = excluded.snippet,
            message_count = excluded.message_count, data = excluded.data, html = excluded.html,
            bytes = excluded.bytes, opened_ms = excluded.opened_ms",
-        params![
-            kept.rowid,
-            kept.summary.snippet,
-            kept.summary.message_count as i64,
-            data,
-            html,
-            bytes as i64,
-            now_ms()
-        ],
-    )?;
+    )?
+    .execute(params![
+        rowid,
+        target.snippet,
+        target.message_count,
+        data,
+        html,
+        bytes as i64,
+        now_ms()
+    ])?;
     let headers = std::iter::once(&content.header)
         .chain(content.earlier.iter().map(|e| &e.header))
         .chain(content.aside.iter().map(|e| &e.header));
-    put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
-    put_decrypted(tx, kept.rowid, content)?;
+    put_message_ids(tx, rowid, headers.map(|h| h.message_id.as_str()))?;
+    // A message on its own is in its thread too, whose files are listed.
+    if !mail::is_message_row(id) {
+        files::put_files(tx, rowid, content)?;
+        lists::put_lists(tx, rowid, content)?;
+    }
     let (files, invite) = content.attached();
-    tx.execute(
-        "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",
-        params![kept.rowid, files, invite],
-    )?;
-    index(tx, kept.rowid)?;
-    Ok(true)
+    let decrypted = content.decrypted().map(|d| to_json(&d));
+    // Left alone when it says so already: the row is not written again for nothing.
+    tx.prepare_cached(
+        "UPDATE threads SET attachments = ?2, invite = ?3, decrypted = ?4
+         WHERE rowid = ?1
+           AND (attachments IS NOT ?2 OR invite IS NOT ?3 OR decrypted IS NOT ?4)",
+    )?
+    .execute(params![rowid, files, invite, decrypted])?;
+    put_entry(tx, rowid, target.indexed, words)
 }
 
 fn get_value<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
     let text: Option<String> = db
-        .query_row(
-            "SELECT value FROM state WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value FROM state WHERE key = ?1")?
+        .query_row(params![key], |r| r.get(0))
         .optional()?;
     Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
 }
@@ -3392,5 +3581,9 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
     Some((matching, rest))
 }
 
+#[cfg(test)]
+mod fill_tests;
+#[cfg(test)]
+mod overlap_tests;
 #[cfg(test)]
 mod tests;
