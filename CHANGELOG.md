@@ -8,6 +8,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 - `MailStore::subscriptions`: the senders of the newsletters and offers kept, with how many of their messages were opened (`note_opened_soon`, for the messages shown in full, counted from `opens_since`), how to leave them, and what is still in the inbox. `is_list_suspect` says whether the message that tells how is one the reader warns about. Mail kept before is put in its index by the background fill (`settle_lists`). Thanks, [corentinclichy](https://github.com/corentinclichy).
 
+### Fixed
+
+- A list preview built from the message itself (IMAP) stops before the sender's signature: at the `-- ` line in plain text, and at the element that Nimbra, Gmail, Thunderbird, Outlook and Zoho mark it with in HTML. A signature inside a quote cuts nothing, and a message that is only a signature still shows it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.135] - 2026-12-28
 
 ### Breaking
