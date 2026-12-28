@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::backfill::{
-    Budget, Did, Passed, SLOW_STEP, Shared, Teller, keep_fetched, settle, waits,
+    Budget, Did, Passed, SLOW_STEP, Shared, Teller, finish, keep_fetched, waits,
 };
 use super::{MailStore, locked, note_done};
 use crate::listing::Row;
@@ -338,7 +338,8 @@ pub(super) fn keep_all(
         if !plan.none {
             return Err(crate::quota::Held.into());
         }
-        return Ok(Did::of(settle(db)?));
+        let finished = crate::quota::background_unless(&shared.hold, || finish(client, db));
+        return Ok(Did::of(finished?));
     }
     Ok(last)
 }

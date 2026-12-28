@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use super::*;
-use crate::mail::Changes;
+use crate::mail::{Changes, Provider};
 use crate::testing::{Failure, Fake};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -356,4 +356,93 @@ fn a_step_of_threads_all_gone_does_not_end_the_fill() {
     ended(&job);
     assert_eq!(kept(&db, 30), Vec::from_iter(10..30));
     remove(&db);
+}
+
+/// Keeps every thread as a store from before the sender checks has it, and says so: its
+/// messages from "Kept before", with no `proof` but for the thread "proven".
+fn kept_before(fake: &Fake, db: &MailStore, ids: &[String]) {
+    for id in ids {
+        let mut messages = fake.thread(id).unwrap();
+        messages[0].from.name = "Kept before".into();
+        if id == "proven" {
+            messages[0].proof = crate::mail::Proof::Sender;
+        }
+        assert!(db.keep_thread(id, messages).unwrap());
+    }
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![INBOX_PROOF_READ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Those of `ids` that still show what was kept before. None may be without messages.
+fn still_before(db: &MailStore, ids: &[String]) -> Vec<String> {
+    let before = |id: &&String| {
+        let row = db.thread(id).unwrap().unwrap();
+        assert!(row.loaded, "{id} lost its messages");
+        row.header.from.name == "Kept before"
+    };
+    ids.iter().filter(before).cloned().collect()
+}
+
+/// Twelve inbox threads, `t0` the newest, then one with its sender checks and one filed,
+/// all kept with their messages.
+fn inbox_kept() -> (Arc<Fake>, Arc<MailStore>, Vec<String>) {
+    let fake = threads(12, 60_000);
+    fake.fill_threads.store(5, Ordering::SeqCst);
+    let now = now_ms();
+    fake.add(Fake::thread("proven", &["INBOX"], now - 3 * DAY));
+    fake.add(Fake::thread("filed", &["Receipts"], now - 4 * DAY));
+    let db = store();
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    let mut ids: Vec<String> = (0..12).map(|n| format!("t{n}")).collect();
+    ids.extend(["proven".into(), "filed".into()]);
+    (fake, db, ids)
+}
+
+#[test]
+fn inbox_mail_kept_before_its_sender_checks_is_read_again_once_in_place() {
+    let (fake, db, ids) = inbox_kept();
+    // A new store has nothing from before.
+    let read = fake.threads_read().len();
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::Done);
+    assert_eq!(fake.threads_read().len(), read);
+    kept_before(&fake, &db, &ids);
+    // Offline, everything kept stays as it is.
+    fake.offline.store(true, Ordering::SeqCst);
+    assert!(backfill_step(&*fake, &db).is_err());
+    assert_eq!(still_before(&db, &ids), ids);
+    fake.offline.store(false, Ordering::SeqCst);
+    // The newest first, a few at a time.
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    assert_eq!(still_before(&db, &ids), ids[5..]);
+    // One gone from the server meanwhile keeps what it has, and holds up nothing.
+    fake.threads.lock().unwrap().retain(|t| t.id != "t6");
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(still_before(&db, &ids), ["t6", "proven", "filed"]);
+    // Once only, though these messages have no checks written down.
+    let read = fake.threads_read().len();
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::Done);
+    assert_eq!(fake.threads_read().len(), read);
+    remove(&db);
+}
+
+#[test]
+fn every_kind_of_fill_reads_the_inboxs_older_mail_again() {
+    for start in [
+        Backfill::start,
+        Backfill::start_adaptive,
+        Backfill::start_eager,
+    ] {
+        let (fake, db, ids) = inbox_kept();
+        kept_before(&fake, &db, &ids);
+        let job = start(fake.clone(), db.clone(), FAST);
+        ended(&job);
+        assert_eq!(still_before(&db, &ids), ["proven", "filed"]);
+        remove(&db);
+    }
 }

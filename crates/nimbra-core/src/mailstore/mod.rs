@@ -536,6 +536,7 @@ impl MailStore {
                 // Nothing is kept from before the indexes of files and lists.
                 files::mark_settled(tx)?;
                 lists::mark_settled(tx)?;
+                set_value(tx, INBOX_PROOF_READ, &1)?;
                 lists::forget_opens(tx)
             });
             if let Err(error) = cleared {
@@ -1043,13 +1044,14 @@ impl MailStore {
 
 /// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
 /// of an empty store too.
-const ONCE: [&str; 8] = [
+const ONCE: [&str; 9] = [
     LEFT_SPAM_AND_TRASH,
     MESSAGE_IDS_FILLED,
     HTML_LIMITS_RAISED,
     SMIME_READ,
     OPENPGP_MISREAD,
     SIGNED_SENDER,
+    INBOX_PROOF_READ,
     DECRYPTED_KEPT,
     QUOTES_INDEXED,
 ];
@@ -1480,6 +1482,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     // Every file is put in the index as its messages are kept: none is from before it.
     files::mark_settled(&tx)?;
     lists::mark_settled(&tx)?;
+    set_value(&tx, INBOX_PROOF_READ, &1)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())
@@ -1767,6 +1770,19 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
             OR CAST(data AS TEXT) LIKE '%\"encryption\":%'",
     )
 }
+
+/// Set once the inbox's threads kept before the checks on where mail came from were kept
+/// with it (`Header::proof` and `on_list`, core 0.1.134) are read again: the scam checks
+/// (`scam::check`) can't weigh a sender they don't know to be proven or not, so the inbox's
+/// older mail was checked by half. The fill does it last (`backfill::read_inbox_again`), and
+/// what is kept stays until its new copy is here, so nothing is missing offline meanwhile.
+/// The inbox only, where mail waits to be acted on: the rest of what is kept is read again
+/// only as it changes or is opened. A thread none of whose messages has `proof` was kept
+/// before, or its provider wrote no checks down: read again once either way. A new store has
+/// nothing kept from before (`migrate`).
+const INBOX_PROOF_READ: &str = "inbox_proof_read";
+/// How far that is: the oldest thread it looked at (`filling::Place`).
+const INBOX_PROOF_AT: &str = "inbox_proof_at";
 
 /// Set once `threads.decrypted` is filled in from the messages kept before it was: a thread
 /// that does not change is never kept again on its own, so a list would show its encrypted

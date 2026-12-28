@@ -9,8 +9,9 @@ use rusqlite::{Connection, Transaction, params};
 
 use super::lanes::Lane;
 use super::{
-    Asked, Content, MailStore, Target, Words, all_mail_of, backfill, counts_sql, down_to_window,
-    in_transaction, kept_row, mailboxes, put_data, target,
+    Asked, Content, INBOX_PROOF_AT, INBOX_PROOF_READ, MailStore, Target, Words, all_mail_of,
+    backfill, counts_sql, down_to_window, get_value, in_transaction, kept_row, mailboxes, put_data,
+    rows_of, set_value, target,
 };
 use crate::listing::{Row, Shared};
 
@@ -50,15 +51,19 @@ impl Read {
         self.data.len() + self.html.as_ref().map_or(0, |html| html.len())
     }
 
-    /// Whether its messages may still go beside `row`: the thread did not change since they
-    /// were asked for (a draft saved again may change its time alone, `put_thread`), nor
-    /// were its messages kept meanwhile. Asked in the write itself, as any write handed
-    /// over since they were read may have landed before it.
-    fn holds(&self, tx: &Transaction, row: &Target) -> Result<bool> {
-        let as_listed = row.snippet == self.snippet
+    /// Whether the thread did not change since its messages were asked for (a draft saved
+    /// again may change its time alone, `put_thread`). Asked in the write itself, as any
+    /// write handed over since they were read may have landed before it.
+    fn as_listed(&self, row: &Target) -> bool {
+        row.snippet == self.snippet
             && row.message_count == self.message_count as i64
-            && self.newest_ms == Some(row.timestamp_ms);
-        Ok(as_listed
+            && self.newest_ms == Some(row.timestamp_ms)
+    }
+
+    /// Whether its messages may still go beside `row`: the thread did not change
+    /// (`as_listed`), nor were its messages kept meanwhile.
+    fn holds(&self, tx: &Transaction, row: &Target) -> Result<bool> {
+        Ok(self.as_listed(row)
             && !(row.kept && kept_row(tx, &self.id, None)?.is_some_and(|kept| kept.loaded)))
     }
 }
@@ -119,6 +124,22 @@ impl Keeping {
     pub(super) fn wait(self) -> Result<usize> {
         self.0.map_or(Ok(0), Asked::wait)
     }
+}
+
+/// Where a thread is among the kept ones, newest first: its time and `rowid`.
+pub(super) type Place = (i64, i64);
+
+/// The most threads `MailStore::inbox_without_proof` looks at in one go: it reads the
+/// messages of each.
+const LOOKED_AT: usize = 250;
+
+/// The next of the inbox's threads to be read again (`MailStore::inbox_without_proof`).
+pub(super) struct Unproven {
+    pub(super) threads: Vec<(String, Place)>,
+    /// The last thread looked at.
+    pub(super) reached: Option<Place>,
+    /// Nothing older is left to look at.
+    pub(super) last: bool,
 }
 
 /// What of All Mail the fill has listed (`Progress` says what each is): cheap to ask, and
@@ -262,5 +283,90 @@ impl MailStore {
     /// Blocking (disk).
     pub(super) fn fill_counted(&self) -> Result<Counted> {
         self.read(|db| counted_in(&*db.unchecked_transaction()?))
+    }
+
+    /// The next of the inbox's threads kept without the checks on where they came from
+    /// (`INBOX_PROOF_READ`), newest first, up to `most`; none may be among those it looked
+    /// at. `None` once all were read again. Blocking (disk).
+    pub(super) fn inbox_without_proof(&self, most: usize) -> Result<Option<Unproven>> {
+        self.read(|db| {
+            if get_value::<i32>(db, INBOX_PROOF_READ)?.is_some() {
+                return Ok(None);
+            }
+            let (at, rowid): Place = get_value(db, INBOX_PROOF_AT)?.unwrap_or((i64::MAX, i64::MAX));
+            let mut statement = db.prepare_cached(&format!(
+                "SELECT id, timestamp_ms, rowid,
+                   EXISTS (SELECT 1 FROM contents c WHERE c.thread = threads.rowid
+                     AND CAST(c.data AS TEXT) NOT LIKE '%\"proof\":%')
+                 FROM threads
+                 WHERE (timestamp_ms, rowid) < (?1, ?2) AND labels LIKE '%\"INBOX\"%' AND {}
+                 ORDER BY timestamp_ms DESC, rowid DESC",
+                rows_of(false)
+            ))?;
+            let mut rows = statement.query(params![at, rowid])?;
+            let mut next = Unproven {
+                threads: Vec::new(),
+                reached: None,
+                last: false,
+            };
+            for _ in 0..LOOKED_AT {
+                if next.threads.len() >= most {
+                    return Ok(Some(next));
+                }
+                let Some(row) = rows.next()? else {
+                    next.last = true;
+                    return Ok(Some(next));
+                };
+                let place = (row.get(1)?, row.get(2)?);
+                if row.get(3)? {
+                    next.threads.push((row.get(0)?, place));
+                }
+                next.reached = Some(place);
+            }
+            Ok(Some(next))
+        })
+    }
+
+    /// Keeps the messages of threads read again in place of those kept, but for a thread
+    /// that changed since. Behind every other write. Blocking (disk).
+    #[track_caller]
+    pub(super) fn keep_again(&self, read: Vec<Read>) -> Result<()> {
+        if read.is_empty() {
+            return Ok(());
+        }
+        self.ask(Lane::Fill, move |connection| {
+            in_transaction(connection, |tx| {
+                for read in &read {
+                    if let Some(row) = target(tx, &read.id)?
+                        && read.as_listed(&row)
+                    {
+                        let html = read.html.as_deref();
+                        put_data(
+                            tx,
+                            &read.id,
+                            row,
+                            &read.content,
+                            &read.data,
+                            html,
+                            &read.words,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })?
+        .wait()
+    }
+
+    /// Notes how far the inbox was read again, or that all of it was (`done`). Blocking
+    /// (disk).
+    pub(super) fn note_inbox_read_again(&self, reached: Option<Place>, done: bool) -> Result<()> {
+        self.write(move |tx| {
+            if done {
+                tx.execute("DELETE FROM state WHERE key = ?1", params![INBOX_PROOF_AT])?;
+                return set_value(tx, INBOX_PROOF_READ, &1);
+            }
+            reached.map_or(Ok(()), |reached| set_value(tx, INBOX_PROOF_AT, &reached))
+        })
     }
 }

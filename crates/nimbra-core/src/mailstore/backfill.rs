@@ -4,7 +4,8 @@
 //! and search finds the words in them. Resumable (where it is, is All Mail's edge and the
 //! threads without their messages in the store), bounded (a page or a few threads, then a
 //! pause; longer pauses when the server says to slow down) and stopped at the window the
-//! user chose. The app decides when it runs (`Backfill::start`, or `backfill_step` step by
+//! user chose. Last, once, the inbox's mail kept before its sender checks were is read again
+//! (`read_inbox_again`). The app decides when it runs (`Backfill::start`, or `backfill_step` step by
 //! step).
 
 use std::collections::HashMap;
@@ -326,8 +327,8 @@ const KEPT_AT_ONCE: usize = 1024 * 1024;
 pub fn backfill_step(client: &mail::Client, db: &MailStore) -> Result<Step> {
     let did = crate::quota::background(|| step(client, db, &mut Passed::new()))?;
     if did.all_passed {
-        // The next call would ask for the same again. What is kept is settled all the same.
-        return settle(db);
+        // The next call would ask for the same again. The rest is done all the same.
+        return crate::quota::background(|| finish(client, db));
     }
     Ok(did.step)
 }
@@ -410,6 +411,74 @@ pub(super) fn settle(db: &MailStore) -> Result<Step> {
     })
 }
 
+/// What is left once no thread wants its messages: what is kept is settled, then the
+/// inbox's mail kept without its sender checks is read again. Blocking (network).
+pub(super) fn finish(client: &mail::Client, db: &MailStore) -> Result<Step> {
+    Ok(match settle(db)? {
+        Step::Done => read_inbox_again(client, db)?,
+        Step::More => Step::More,
+    })
+}
+
+/// Reads the next few of the inbox's threads kept without the checks on where they came
+/// from again (`super::INBOX_PROOF_READ`), newest first, each in place of what is kept once
+/// it is here. Offline, or held up by the account, it goes on from the same thread later. One
+/// that cannot be had otherwise keeps what it has. Blocking (network).
+fn read_inbox_again(client: &mail::Client, db: &MailStore) -> Result<Step> {
+    let Some(next) = db.inbox_without_proof(client.fill_threads().max(1))? else {
+        return Ok(Step::Done);
+    };
+    let (mut reached, mut done) = (next.reached, next.last);
+    let mut failure = None;
+    if !next.threads.is_empty() {
+        crate::quota::go_on()?;
+        let (ids, places): (Vec<String>, Vec<_>) = next.threads.into_iter().unzip();
+        let before = db.threads(&ids)?;
+        let fetched = client.threads(&ids);
+        let (asked, mut answered, mut at) = (ids.len(), 0, None);
+        let (mut read, mut size) = (Vec::new(), 0);
+        let threads = ids.into_iter().zip(places).zip(before);
+        for (((id, place), before), messages) in threads.zip(fetched) {
+            match messages {
+                Ok(messages) if !messages.is_empty() => {
+                    if let Some(before) = before {
+                        let mut row = before.clone();
+                        row.fill(messages);
+                        let messages = Read::of(id, &before, row)?;
+                        size += messages.size();
+                        read.push(messages);
+                    }
+                }
+                Err(error) if waits(&error) => {
+                    failure = Some(error);
+                    break;
+                }
+                // Gone, or refused: what is kept is all there is.
+                _ => {}
+            }
+            (answered, at) = (answered + 1, Some(place));
+            if size >= KEPT_AT_ONCE {
+                db.keep_again(std::mem::take(&mut read))?;
+                size = 0;
+            }
+        }
+        // Those the provider stopped short of, or that wait, are the next step's.
+        if answered < asked {
+            (reached, done) = (at, false);
+        }
+        if answered == 0 && failure.is_none() {
+            anyhow::bail!("the provider answered for none of the threads asked for");
+        }
+        db.keep_again(read)?;
+    }
+    db.note_inbox_read_again(reached, done)?;
+    match failure {
+        Some(error) => Err(error),
+        None if done => Ok(Step::Done),
+        None => Ok(Step::More),
+    }
+}
+
 /// Fetches and keeps the messages of the newest threads kept without them, as many as the
 /// provider fetches in a step (`Provider::fill_threads`), those in `passed` aside. A
 /// thread that changed while its messages were on their way is left for a later step; one
@@ -421,7 +490,7 @@ fn keep_messages(client: &mail::Client, db: &MailStore, passed: &mut Passed) -> 
     wanted.retain(|id| !passed.contains_key(id));
     wanted.truncate(step);
     if wanted.is_empty() {
-        return Ok(Did::of(settle(db)?));
+        return Ok(Did::of(finish(client, db)?));
     }
     note_done(client, db)?;
     crate::quota::go_on()?;
@@ -437,7 +506,7 @@ fn keep_messages(client: &mail::Client, db: &MailStore, passed: &mut Passed) -> 
             .iter()
             .all(|id| passed.contains_key(id))
     {
-        return Ok(Did::of(settle(db)?));
+        return Ok(Did::of(finish(client, db)?));
     }
     match kept.error {
         Some(error) => Err(error),
