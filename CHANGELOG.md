@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.138] - 2026-12-29
+
 ### Fixed
 
 - **A sync with many changes finishes.** `mailstore::sync` reads and keeps the changed conversations ten at a time, and one cut short goes on where it stopped. It started over each time, so an account with more changes than one check has the time for (a Gmail account opened after hours away, or held back by Gmail's rate limit) never caught up, and its background download waited behind it.
