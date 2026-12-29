@@ -20,6 +20,7 @@
 
 use crate::listing::{self, Listed, Row};
 use crate::mail::{self, Summary, View};
+use crate::screener::Gate;
 use crate::store::Store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -84,13 +85,21 @@ pub fn set(store: &Store, address: &str, on: bool) -> Result<bool> {
         list.senders.retain(|s| *s != address);
         list.unblocked.retain(|s| *s != address);
         if on {
-            list.senders.push(address);
+            list.senders.push(address.clone());
             // Their older threads may be deeper in the inbox than a sweep usually looks.
             list.swept_deep = false;
         } else {
-            list.unblocked.push(address);
+            list.unblocked.push(address.clone());
         }
     })?;
+    // Their mail is wanted: it does not wait in the Screener either.
+    if !on && crate::screener::load(store).on {
+        crate::screener::allow(store, &address)?;
+    }
+    // Blocked, it does not wait for an answer.
+    if on {
+        crate::screener::blocked(store, &address)?;
+    }
     Ok(true)
 }
 
@@ -172,12 +181,14 @@ fn theirs(thread: &Summary) -> Option<&String> {
 
 /// What blocks mail in one account: the Blocked label and the blocked senders. Made from
 /// the store alone (`Screen::load`), so lists are screened without the network.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct Screen {
     /// The Blocked label's id, when the account has one.
     pub label: Option<String>,
     /// Blocked senders: bare addresses, lowercase.
     pub senders: Vec<String>,
+    /// The account's Screener: mail that waits in it is hidden as well, but never moved.
+    pub gate: Gate,
 }
 
 impl Screen {
@@ -187,16 +198,26 @@ impl Screen {
         Screen {
             label: list.label.or_else(|| label_in_meta(store)),
             senders: list.senders,
+            gate: crate::screener::load(store),
         }
     }
 
     /// Whether it blocks nothing (no label known, no sender listed).
     pub fn is_empty(&self) -> bool {
+        self.blocks_nothing() && !self.gate.on
+    }
+
+    fn blocks_nothing(&self) -> bool {
         self.label.is_none() && self.senders.is_empty()
     }
 
-    /// Whether a thread is blocked (`is_blocked`).
+    /// Whether an inbox leaves a thread out: blocked, or waiting in the Screener.
     pub fn hides(&self, thread: &Summary) -> bool {
+        self.blocks(thread) || self.gate.holds(thread)
+    }
+
+    /// Whether a thread is blocked (`is_blocked`).
+    fn blocks(&self, thread: &Summary) -> bool {
         is_blocked(thread, &self.senders, self.label.as_deref())
     }
 
@@ -210,6 +231,7 @@ impl Screen {
                 && self
                     .senders
                     .contains(&mail::address_of(&row.sender_address).to_lowercase()))
+            || self.gate.holds_row(row)
     }
 
     /// Drops blocked threads from a page of `view`, when it is an inbox (one account's, All
@@ -234,14 +256,54 @@ impl Screen {
 /// away in the Blocked label (made when there is none). The label's id and how many threads
 /// went there. Blocking (network: `sweep`, deep).
 pub fn block(client: &mail::Client, store: &Store, address: &str) -> Result<(String, usize)> {
+    block_and_tell(client, store, address).map(|(label, moved)| (label, moved.len()))
+}
+
+/// `block`, with every thread that went to the Blocked label, each as it was before: what an
+/// Undo puts back (`put_back`). Blocking (network).
+pub fn block_and_tell(
+    client: &mail::Client,
+    store: &Store,
+    address: &str,
+) -> Result<(String, Vec<Summary>)> {
     if !set(store, address, true)? {
         anyhow::bail!("That sender has no address to block.");
     }
     // Their other threads in the inbox go too.
     let label = label_id(client)?;
     remember_label(store, Some(&label));
-    let moved = sweep(client, store);
+    let moved = sweep_inbox(client, store);
+    crate::screener::check(client, store);
     Ok((label, moved))
+}
+
+/// Puts threads a block took (`block_and_tell`) back in the inbox, as unread as each was
+/// (`true`): blocking marked them read. One that is gone since is passed over. Blocking
+/// (network).
+pub fn put_back<'a>(
+    client: &mail::Client,
+    store: &Store,
+    threads: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<()> {
+    let label = known_label(store);
+    let leave: Vec<&str> = label.iter().map(String::as_str).collect();
+    for (id, unread) in threads {
+        let back: &[&str] = if unread {
+            &["INBOX", "UNREAD"]
+        } else {
+            &["INBOX"]
+        };
+        match client.relabel(id, back, &leave) {
+            Err(error) if !mail::is_gone(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the thread is there for `address`: its latest message from someone else is theirs.
+pub fn is_from(thread: &Summary, address: &str) -> bool {
+    theirs(thread).is_some_and(|sender| sender == address)
 }
 
 /// Unblocks a sender: off the list, on the list of those the user unblocked (never learnt
@@ -330,20 +392,29 @@ pub fn put_away(client: &mail::Client, thread: &str, label: &str) -> Result<()> 
 }
 
 /// Of the threads that just got new mail in an inbox, the blocked ones (`Screen::hides`)
-/// are put away; the rest are given back, to notify about. Nothing is asked
-/// of the server while the account blocks nothing. Blocking (network: the threads' rows,
-/// Gmail in one batch request, 10 quota units each; one change per thread put away).
+/// are put away; the rest go through the account's filters (`filters::screen`), and those
+/// still worth telling about are given back, to notify about. Nothing is asked of the
+/// server while the account blocks and filters nothing. Blocking (network: the threads'
+/// rows, Gmail in batch requests, 40 quota units each; one change per thread put away).
 pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<String> {
     let screen = Screen::load(store);
-    if screen.is_empty() || fresh.is_empty() {
+    let filters = !crate::filters::list(store).is_empty();
+    if (screen.is_empty() && !filters) || fresh.is_empty() {
         return fresh;
     }
     let Ok(rows) = client.summaries(&fresh, false) else {
         // Unknown, so not hidden: it notifies as any new mail.
         return fresh;
     };
+    let screen = if screen.gate.on {
+        let threads: Vec<Summary> = rows.iter().flatten().cloned().collect();
+        crate::screener::judge(client, store, &threads);
+        Screen::load(store)
+    } else {
+        screen
+    };
     let mut label = screen.label.clone();
-    fresh
+    let left: Vec<(String, Option<Summary>)> = fresh
         .into_iter()
         .zip(rows)
         .filter(|(_, row)| {
@@ -352,6 +423,10 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
             };
             if !screen.hides(thread) {
                 return true;
+            }
+            // Waiting in the Screener: left where it is.
+            if !screen.blocks(thread) {
+                return false;
             }
             if label.is_none() {
                 label = label_id(client).ok();
@@ -365,6 +440,17 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
             }
             false
         })
+        .collect();
+    if !filters {
+        return left.into_iter().map(|(id, _)| id).collect();
+    }
+    let known: Vec<(String, Summary)> = left
+        .iter()
+        .filter_map(|(id, row)| Some((id.clone(), row.clone()?)))
+        .collect();
+    let told = crate::filters::screen(client, store, known);
+    left.into_iter()
+        .filter(|(id, row)| row.is_none() || told.contains(id))
         .map(|(id, _)| id)
         .collect()
 }
@@ -378,8 +464,16 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
 ///
 /// Blocking (network). On Gmail, about 1 + 10 + 10 + 10 quota units when nothing moved
 /// and the rows are known (each list request is 10; each thread whose row changed since it
-/// was last listed, 10 more; each thread moved, 5), and a deep look 20 more.
+/// was last listed, 40 more; each thread moved, 10), and a deep look 20 more.
 pub fn sweep(client: &mail::Client, store: &Store) -> usize {
+    let moved = sweep_inbox(client, store).len();
+    // What came while Nimbra was closed waits in the Screener, when it is on.
+    crate::screener::check(client, store);
+    moved
+}
+
+/// The threads it moved, each as it was before.
+fn sweep_inbox(client: &mail::Client, store: &Store) -> Vec<Summary> {
     let mut list = load(store);
     let label = match find_label(client) {
         Ok(label) => label,
@@ -419,9 +513,10 @@ pub fn sweep(client: &mail::Client, store: &Store) -> usize {
     let screen = Screen {
         label: label.clone(),
         senders: list.senders.clone(),
+        ..Screen::default()
     };
     if screen.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let mut found: Vec<Summary> = Vec::new();
     if let Some(label) = &label
@@ -454,7 +549,7 @@ pub fn sweep(client: &mail::Client, store: &Store) -> usize {
     let mut seen = std::collections::HashSet::new();
     found.retain(|t| seen.insert(t.id.clone()));
     if found.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let label = match label {
         Some(label) => label,
@@ -463,13 +558,11 @@ pub fn sweep(client: &mail::Client, store: &Store) -> usize {
                 remember_label(store, Some(&label));
                 label
             }
-            Err(_) => return 0,
+            Err(_) => return Vec::new(),
         },
     };
+    found.retain(|t| put_away(client, &t.id, &label).is_ok());
     found
-        .iter()
-        .filter(|t| put_away(client, &t.id, &label).is_ok())
-        .count()
 }
 
 /// Keeps the Blocked label's id as found (`None`: the account has none). Blocking (disk).
@@ -523,6 +616,8 @@ mod tests {
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
+            received_ms: None,
+            arrived_ms: None,
             message_count: messages.len(),
             unread: true,
             starred: false,
@@ -708,6 +803,7 @@ mod tests {
         let screen = Screen {
             label: Some("Label_0".into()),
             senders: vec!["spam@ads.example".into()],
+            ..Screen::default()
         };
         let mut threads = vec![
             Fake::thread("labelled", &["INBOX", "Label_0"], 3),

@@ -29,6 +29,10 @@
 //! - `composing`: the HTML sent, a draft's signature, what a reply or forward starts with.
 //! - `notifying`, `watching`: which new mail notifies, the badge, mark-read timing; live
 //!   updates (IMAP IDLE, the check interval).
+//! - `codes`, `quoted`: read from a message's own text on the device, the sign-in code it
+//!   gives and where its quoted history starts. `attachment_words`: whether what was
+//!   written speaks of a file that is not attached.
+//! - `notes`: the user's private notes on conversations, kept encrypted on this device.
 //! - `sending`, `outbox`, `scheduled`, `snooze`, `leaving`: a message from Send until the
 //!   server has it, the offline queue and the decisions about a send, send later, snooze and
 //!   reminders, and what quitting has to finish.
@@ -45,20 +49,25 @@
 //! - `push` (iOS only): new mail pushed the moment it arrives, through Nimbra's push server
 //!   (a Gmail watch, a Microsoft Graph subscription), and what a push is about, read for the
 //!   notification without the store.
+//! - `backup`, `phone_setup`: the settings as a file, and handed to a phone over the local
+//!   network after it scans a code.
 //! - `paths`: where the files go, for a front end other than the Mac app.
 //! - `testing` (with `test-support`): a mail server and a keychain in memory, for tests.
 
 pub mod accounts;
+pub mod attachment_words;
 pub mod avatars;
 pub mod backup;
 pub mod bimi;
 pub mod blocking;
+pub mod codes;
 pub mod composing;
 pub mod contacts;
 pub mod delegated;
 pub mod discover;
 pub mod dns;
 pub mod fetching;
+pub mod filters;
 pub mod gmail;
 mod gmail_batch;
 pub mod graph;
@@ -75,20 +84,25 @@ pub mod mailstore;
 pub mod mailto;
 pub mod microsoft;
 pub mod mime;
+pub mod notes;
 pub mod notifying;
 pub mod oauth;
 pub mod openpgp;
 pub mod outbox;
 pub mod paths;
+pub mod phone_setup;
 pub mod private_net;
 pub mod protection;
 pub mod push;
 pub mod query;
 pub mod quota;
+pub mod quoted;
 pub mod remote_images;
 pub mod rich;
+pub mod scam;
 pub mod scheduled;
 mod scoping;
+pub mod screener;
 pub mod secret_store;
 pub mod sending;
 pub mod servers;
@@ -108,4 +122,5 @@ pub mod system_contacts;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod tls;
+pub mod unsubscribe;
 pub mod watching;

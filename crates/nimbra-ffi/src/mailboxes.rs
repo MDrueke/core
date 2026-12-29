@@ -2,13 +2,14 @@
 //! (`nimbra_core::listing`), so a list opens at once and offline, then catches up.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use nimbra_core::blocking::Screen;
 use nimbra_core::listing::{self, Meta, Row};
 use nimbra_core::mail::View;
-use nimbra_core::snooze;
+use nimbra_core::{screener, snooze};
 
-use crate::engine::{Engine, kind_of};
+use crate::engine::{Engine, Open, kind_of};
 use crate::error::{NimbraError, Result};
 use crate::types::*;
 
@@ -115,15 +116,14 @@ impl Engine {
     pub fn cached_counts(&self, account_id: String) -> Result<Vec<LabelCount>> {
         let open = self.connect(&account_id)?;
         let meta: Meta = open.store.load(listing::META).unwrap_or_default();
-        let mut counts: Vec<LabelCount> = meta
-            .counts
-            .into_iter()
-            .map(|(label_id, (unread, total))| LabelCount {
-                label_id,
-                unread,
-                total,
-            })
-            .collect();
+        let mut counts =
+            open.without_waiting(meta.counts.into_iter().map(|(label_id, (unread, total))| {
+                LabelCount {
+                    label_id,
+                    unread,
+                    total,
+                }
+            }));
         counts.sort_by(|a, b| a.label_id.cmp(&b.label_id));
         Ok(counts)
     }
@@ -151,13 +151,25 @@ impl Engine {
     /// with the changes made. Snoozed and Reminders also have the snoozes kept here.
     /// `next_page` is where the page after those threads starts: hand it to `load_more`;
     /// `None` when the server has no more. An inbox never lists blocked mail (in the
-    /// Blocked label, or from a blocked sender), so it may hold fewer threads than a page,
+    /// Blocked label, or from a blocked sender) nor mail that waits in the Screener
+    /// (`screener_waiting`), so it may hold fewer threads than a page,
     /// even none, with a `next_page` still after them. Nothing is kept when it fails.
     /// Network.
     pub fn refresh_mailbox(&self, account_id: String, mailbox: Mailbox) -> Result<ThreadPage> {
         let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
-        let refreshed = listing::refresh(&*open.client, &open.store, view, label)?;
+        let list = || {
+            self.judged(&open, || {
+                listing::refresh(&*open.client, &open.store, view, label)
+            })
+        };
+        let shown_again = open.shown_again.load(Ordering::SeqCst);
+        let mut refreshed = list()?;
+        // Someone was let in meanwhile, whose mail this listing left out: once more.
+        if listing::inbox_like(view) && open.shown_again.load(Ordering::SeqCst) != shown_again {
+            listing::show_again(&open.store, &[])?;
+            refreshed = list()?;
+        }
         let mut list = refreshed.rows;
         let kept = snooze::list(&open.store);
         // As the Mac lists them: Snoozed has Gmail's own and the ones kept here; Reminders,
@@ -197,7 +209,9 @@ impl Engine {
     ) -> Result<ThreadPage> {
         let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
-        let (fresh, next_page) = listing::more(&*open.client, &open.store, view, label, &page)?;
+        let (fresh, next_page) = self.judged(&open, || {
+            listing::more(&*open.client, &open.store, view, label, &page)
+        })?;
         Ok(ThreadPage {
             threads: self.rows_in(Some(&account_id), view, &fresh),
             next_page,
@@ -274,30 +288,15 @@ impl Engine {
     /// Every account's `mailbox` as kept, newest first, each row with its account: the
     /// accounts of the Space shown (`space_accounts`). The inbox categories leave out the
     /// accounts that have none, and Important the accounts with their own servers. Not for a
-    /// label: labels are each account's own. Disk.
+    /// label: labels are each account's own. With `Preferences::deduplicate_mail` on, the
+    /// same email in several accounts' inboxes is one row (`ThreadRow::copies`), here and in
+    /// `every_mailbox`. Disk.
     pub fn cached_every_mailbox(&self, mailbox: Mailbox) -> Result<Vec<ThreadRow>> {
         let view = every_view(&mailbox)?;
-        let mut all: Vec<Row> = Vec::new();
-        for account in self.listed_accounts() {
-            if !self.lists_in_every(view, &account) {
-                continue;
-            }
-            // One that cannot be opened (signed out, or removed meanwhile) is left out.
-            let Ok(open) = self.connect(&account.id) else {
-                continue;
-            };
-            all.extend(
-                // Each account keeps its own: every account's together is kept nowhere.
-                listing::stored(&open.store, view.base(), None)
-                    .into_iter()
-                    .map(|mut row| {
-                        row.account = Some(account.id.clone());
-                        row
-                    }),
-            );
-        }
-        listing::sort_newest_first(&mut all);
-        Ok(self.rows_in(None, view, &all))
+        let mut accounts = self.listed_accounts();
+        accounts.retain(|account| self.lists_in_every(view, account));
+        let (rows, _) = self.combined(view, self.kept_rows(view.base(), &accounts));
+        Ok(self.shown_rows(None, view, rows))
     }
 
     /// All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -331,11 +330,20 @@ impl Engine {
                     .map(|(id, open)| {
                         let open = open.as_ref().ok().map(Arc::clone);
                         let id = id.clone();
+                        let judge = |open: &Open, rows: &[Row]| {
+                            self.judged(open, || {
+                                screener::judge_first_rows(&*open.client, &open.store, view, rows)
+                            })
+                        };
                         scope.spawn(move || {
                             let result = match open {
                                 Some(open) => {
                                     listing::account_view(&*open.client, &id, view, None, count)
                                         .map(|(mut rows, next, unread)| {
+                                            judge(&open, &rows);
+                                            let unread = unread.saturating_sub(
+                                                screener::load(&open.store).unread(view.base()),
+                                            );
                                             Screen::load(&open.store).drop_rows(view, &mut rows);
                                             (rows, next, unread)
                                         })
@@ -369,10 +377,12 @@ impl Engine {
             })
             .collect();
         unread.sort_by(|a, b| a.label_id.cmp(&b.label_id));
+        let (rows, duplicate_unread) = self.combined(view, all.rows);
         Ok(AllInboxesPage {
-            threads: self.rows_in(None, view, &all.rows),
+            threads: self.shown_rows(None, view, rows),
             unread,
             failed_accounts: all.failed as u32,
+            duplicate_unread,
         })
     }
 
@@ -384,7 +394,8 @@ impl Engine {
         let thread = MailThread {
             id: thread_id.clone(),
             messages: messages.iter().map(MailMessage::from).collect(),
-        };
+        }
+        .named(&*open.client);
         if listing::keep_thread(&open.store, &thread_id, messages).is_err() {
             eprintln!("nimbra: could not keep a thread on the device");
         }
@@ -401,7 +412,13 @@ impl Engine {
         let open = self.connect(&account_id)?;
         Ok(listing::kept_thread(&open.store, &thread_id)
             .as_ref()
-            .map(MailThread::from))
+            .map(|row| {
+                let thread = MailThread {
+                    id: thread_id.clone(),
+                    ..MailThread::from(row)
+                };
+                thread.named(&*open.client)
+            }))
     }
 }
 

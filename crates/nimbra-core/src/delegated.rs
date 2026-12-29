@@ -38,7 +38,8 @@ use crate::mail::{
     OutgoingFile, Photo, Provider, SavedDraft, SearchCount, Summary, View,
 };
 use crate::scoping::{
-    Points, Route, Scoped, Unscoped, each, is_system_label, refs, scoped, split, split_row,
+    Points, Route, Scoped, Unscoped, each, is_system_label, refs, scoped, scoped_row, split,
+    split_row,
 };
 use crate::store::Store;
 
@@ -118,6 +119,39 @@ impl Delegated {
     /// The client of a mailbox: a shared one's, or the account's own (`None`).
     fn client<'a>(&'a self, share: Option<&'a Share>) -> &'a crate::mail::Client {
         share.map_or(&*self.own, |share| &*share.client)
+    }
+
+    /// The account's own labels, then each shared mailbox's, as `list` asks a client for
+    /// them: one that fails gives the labels it had (none, if never listed). Blocking
+    /// (network: a LIST each).
+    fn labels_by(
+        &self,
+        list: impl Fn(&crate::mail::Client) -> Result<Vec<Label>>,
+    ) -> Result<Vec<Label>> {
+        let mut labels = list(&*self.own)?;
+        for share in &self.shares {
+            let theirs = match list(&*share.client) {
+                Ok(theirs) => {
+                    let theirs = theirs.scoped(&share.id);
+                    self.kept_labels
+                        .lock()
+                        .unwrap()
+                        .insert(share.id.clone(), theirs.clone());
+                    theirs
+                }
+                Err(error) => {
+                    skipped(&error);
+                    self.kept_labels
+                        .lock()
+                        .unwrap()
+                        .get(&share.id)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            };
+            labels.extend(theirs);
+        }
+        Ok(labels)
     }
 
     /// Which client a thread's, message row's, message's or draft's id is for: an id with
@@ -571,6 +605,18 @@ impl Provider for Delegated {
         )
     }
 
+    fn message_row_of(&self, thread: &str, key: &str, message_id: &str) -> Option<String> {
+        match self.route(thread) {
+            Route::Own => self.own.message_row_of(thread, key, message_id),
+            Route::Shared(share, thread) => {
+                let key = split(key).map_or(key, |(_, key)| key);
+                let row = share.client.message_row_of(&thread, key, message_id)?;
+                Some(scoped_row(&share.id, &row))
+            }
+            Route::Gone => None,
+        }
+    }
+
     fn message(&self, id: &str) -> Result<Message> {
         self.routed(id, |client, id| client.message(id))
     }
@@ -635,6 +681,57 @@ impl Provider for Delegated {
 
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         self.routed(id, |client, id| client.thread(id))
+    }
+
+    /// Each mailbox's threads together, as its client fetches them. Where one stops short
+    /// (`Provider::threads`), so does the answer, and those after are not asked of the
+    /// mailboxes that follow.
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let mut found: Vec<Option<Result<Vec<Message>>>> = ids.iter().map(|_| None).collect();
+        let mut groups: Vec<(Option<&Share>, Vec<usize>, Vec<String>)> = Vec::new();
+        for (at, id) in ids.iter().enumerate() {
+            let (share, id) = match self.route(id) {
+                Route::Own => (None, id.clone()),
+                Route::Shared(share, id) => (Some(share), id),
+                Route::Gone => {
+                    found[at] = Some(Err(gone("conversation")));
+                    continue;
+                }
+            };
+            let same = |s: &Option<&Share>| s.map(|s| &s.id) == share.map(|s| &s.id);
+            match groups.iter_mut().find(|(s, _, _)| same(s)) {
+                Some((_, places, asked)) => {
+                    places.push(at);
+                    asked.push(id);
+                }
+                None => groups.push((share, vec![at], vec![id])),
+            }
+        }
+        let mut end = ids.len();
+        for (share, places, mut asked) in groups {
+            asked.truncate(places.partition_point(|at| *at < end));
+            if asked.is_empty() {
+                continue;
+            }
+            let theirs = self.client(share).threads(&asked);
+            if theirs.len() < asked.len() {
+                end = places[theirs.len()];
+            }
+            for (at, thread) in places.into_iter().zip(theirs) {
+                found[at] = Some(match share {
+                    Some(share) => thread.map(|thread| thread.scoped(&share.id)),
+                    None => thread,
+                });
+            }
+        }
+        found.truncate(end);
+        found.into_iter().map_while(|thread| thread).collect()
+    }
+
+    /// As the account's own client: Microsoft's are few (`imap_mail`), whose requests it
+    /// limits.
+    fn fill_threads(&self) -> usize {
+        self.own.fill_threads()
     }
 
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
@@ -757,37 +854,19 @@ impl Provider for Delegated {
         self.own.empty_bin(bin)
     }
 
-    /// The account's own, then each shared mailbox's: one that fails gives the labels it
-    /// had (none, if never listed). Blocking (network: a LIST each).
     fn labels(&self) -> Result<Vec<Label>> {
-        let mut labels = self.own.labels()?;
-        for share in &self.shares {
-            let theirs = match share.client.labels() {
-                Ok(theirs) => {
-                    let theirs = theirs.scoped(&share.id);
-                    self.kept_labels
-                        .lock()
-                        .unwrap()
-                        .insert(share.id.clone(), theirs.clone());
-                    theirs
-                }
-                Err(error) => {
-                    skipped(&error);
-                    self.kept_labels
-                        .lock()
-                        .unwrap()
-                        .get(&share.id)
-                        .cloned()
-                        .unwrap_or_default()
-                }
-            };
-            labels.extend(theirs);
-        }
-        Ok(labels)
+        self.labels_by(|client| client.labels())
+    }
+
+    fn fresh_labels(&self) -> Result<Vec<Label>> {
+        self.labels_by(|client| client.fresh_labels())
     }
 
     fn folders_only(&self) -> bool {
         self.own.folders_only()
+    }
+    fn done_is_archive(&self) -> bool {
+        self.own.done_is_archive()
     }
     fn keeps_tags(&self) -> bool {
         self.own.keeps_tags()

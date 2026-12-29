@@ -82,6 +82,11 @@ file of the folder while a database may be open. Clearing kept mail
 - **Reads** use a small pool of read connections (WAL lets them run beside the writer).
   A read waits for the writes handed over before it, so a page read after a sync sees it.
   Reads are blocking: never on the main thread.
+- **The background fill's messages go in a lane of their own** (`lanes.rs`), which the
+  writer takes only while nothing else waits: reads and other writes never wait behind
+  them, but for the one being written. They may land after a write handed over later, so
+  each is checked again as it is written: a thread that changed, went, or was opened since
+  is left (`filling.rs`). `flush` and `close` wait for both lanes.
 - One `MailStore` per account and process: opening it again gives the same one (the
   macOS app often holds an account twice), keyed by its path.
 - `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`,
@@ -288,8 +293,8 @@ change feed, which `mailstore::sync` reads like Gmail's. What changes there:
 `threads_page(View::AllMail, …)`), newest to oldest, from where it last stopped. On an
 IMAP server without an All Mail folder, that is every folder but Trash, Junk and Drafts,
 however many. Once All Mail is kept down to the window, it fetches the messages of every
-thread kept without them, `THREADS_A_STEP` (10) a step, newest first, as opening would
-(`Provider::thread`), and keeps them (`contents`): each thread then opens at once, offline
+thread kept without them, `Provider::fill_threads` a step, newest first
+(`Provider::threads`), and keeps them (`contents`): each thread then opens at once, offline
 too, and search finds the words in its messages.
 
 - **Resumable**: its cursor (All Mail's `next_page` and the oldest date reached) is kept in
@@ -301,29 +306,39 @@ too, and search finds the words in its messages.
   (or cannot give) is passed over until the next run. Offline, signed out or the rate
   limit stop the step, which is tried again as below.
 - **Bounded by Gmail's rate limit** (below): the fill's requests run at background
-  priority, so they wait for quota units and give way to everything else. `Pace::pause`
-  (1 s) only spaces out providers without a limiter (IMAP). Any failure waits twice as
-  long each time, up to `Pace::longest_wait` (10 minutes). A rate-limit answer is no
-  error to show: `progress().error` stays empty while it backs off. Offline or the
-  server not answering is shown ("offline", ...). Signed out stops it.
+  priority, so they wait for quota units and give way to everything else. Any failure
+  waits twice as long each time, up to `Pace::longest_wait` (10 minutes), and
+  `progress().stalled` says why. A pause never cuts a rate limit's wait short. Signed out
+  stops it.
+- **Three paces**, chosen by the app for each account. `Backfill::start` leaves
+  `Pace::pause` (1 s) between two steps. `start_adaptive` leaves as long as the step took,
+  up to that. `start_eager`, for an IMAP host with no limit to keep to, leaves none, and
+  fetches the next steps while the last is written (`overlap.rs`). A step that kept
+  nothing is still followed by a second's wait at least. After a slow-down, a lost
+  connection or no answer it goes as `start` does, until ten minutes passed without.
+- **Many accounts at once** share a few places to prepare and write messages, and a limit
+  on what has come and is not written yet (`overlap.rs`, `Cap`), neither held while
+  waiting for a server.
+- **Counted every 2 s at most** (`progress()`), when it goes from listing to downloading,
+  and at the end. `done` only once a fresh look finds no thread left to read.
 
 ## Gmail's rate limit
 
-Gmail allows a user 250 quota units a second. A thread's metadata (threads.get) costs
-10, a list page 10, the change feed 2, a message 5, a send 100. The fill and scrolling
-together used to pass the limit in bursts (a 50-thread batch is 500 units), and Gmail
-answered "too many requests". `quota.rs` keeps the limit on this side:
+Gmail allows a user 6,000 quota units a minute (since May 2026; it was 250 a second). A
+thread's metadata (threads.get) costs 40, with its messages 120, a list page 10, the change
+feed 2, a message's metadata 20, a send 100. `quota.rs` keeps the limit on this side:
 
-- **One bucket per account**, shared by every connection to it. It fills at 200 units a
-  second (`RATE`, under 250 for headroom) and holds 200 (`CAPACITY`). Every Gmail request
-  takes its cost first (`cost_of`, by method and path; a batch costs the sum of its calls)
-  and waits when the bucket is short. A retry pays again.
+- **One bucket per account**, shared by every connection to it. It holds 2,400 units
+  (`CAPACITY`) and fills at 55 a second (`RATE`): bursts go at once, and no minute goes past
+  5,700. Every Gmail request takes its cost first (`cost_of`, by method, path and `format`; a
+  batch costs the sum of its calls) and waits when the bucket is short. A retry pays again.
 - **Two priorities**, the calling thread's (`quota::background(|| …)` sets it; worker
   threads take their starter's). Foreground (pages, opening a thread, sync, sends and
   changes) takes units as soon as there are enough. Background (the fill) takes them only
-  while no foreground request waits, and never leaves fewer than 100 (`BACKGROUND_FLOOR`).
-- **Batches sized to the bucket**: `summaries` splits into batches of 20 threads (200
-  units) in the foreground and 10 in the background, rather than 50.
+  while no foreground request waits, and never leaves fewer than 1,200 (`BACKGROUND_FLOOR`).
+- **Batches of at most 800 units** in the foreground and 400 in the background: 20 threads'
+  rows or 6 whole threads, and 10 or 3. Each waits for all of its units, so a small one
+  shows what it brings sooner.
 - **When Gmail still says to slow down**, the bucket is emptied and the background stays
   out for 10 s (`COOL_DOWN`). The foreground retries as before (1.5 s, 3 s, 6 s), and
   when Gmail stays busy the error is `mail::RateLimited` (typed, so the app can retry
@@ -332,10 +347,9 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
   requests carry (`quota::background_unless`). One waiting for units gives up its place
   (`quota::Held`), and the step is asked again after `resume`. A request already sent
   finishes. The pause between pages ends at a pause too.
-- Tested on a fake clock: priority, the floor, splitting, the cool-down, and a minute of
-  a page every 2 s beside a running fill. The list never waits more than its own cost takes
-  to come back (about 1.6 s for 310 units from an empty bucket). The fill gets what is
-  left, and the average stays under 200 a second.
+- Tested on a fake clock: priority, the floor, splitting, the cool-down, and five minutes of
+  a page of new rows every 30 s beside a running fill. Alone, the fill downloads about 27
+  threads with their messages a minute: what Gmail's limit leaves room for.
 - **The window** is the store's (below). The fill stops at the page that crosses it. A
   longer window lets it go on from that page. A shorter one prunes at once and the fill
   is done.
