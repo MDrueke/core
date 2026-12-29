@@ -5896,6 +5896,12 @@ impl Client {
             View::Spam => of(Role::Junk),
             // Gmail's servers: Done, All Mail, Starred and search read All Mail, which has
             // every message once.
+            // With a label chosen for Done to add, Done is that label's.
+            View::Done if let Some(label) = self.gmail_archive() => folders
+                .iter()
+                .filter(|f| f.role == Role::Label && f.label() == label)
+                .cloned()
+                .collect(),
             View::Done | View::Starred | View::AllMail | View::Search if all_mail => of(Role::All),
             View::Done => of(Role::Archive),
             // A tag: the folders Starred looks in, where its messages are wherever they are.
@@ -10584,9 +10590,14 @@ impl Provider for Client {
             .collect()
     }
 
-    fn done_is_archive(&self) -> bool {
-        // Gmail's servers list Done from All Mail (`view_folders`).
-        !self.servers.is_gmail()
+    fn done_label(&self) -> Option<String> {
+        // Gmail's servers list Done from All Mail, or the label chosen for it
+        // (`view_folders`).
+        if self.servers.is_gmail() {
+            self.gmail_archive().map(str::to_string)
+        } else {
+            Some("ARCHIVE".to_string())
+        }
     }
 
     fn folders_only(&self) -> bool {
@@ -21279,6 +21290,34 @@ mod tests {
             moves(copy(&kept, 2), "INBOX", &label),
             [(way(&kept, &inbox), vec![2])]
         );
+    }
+
+    /// On Gmail's servers with a label chosen for Archive, Done is that label alone; on
+    /// other servers it is the Archive folder.
+    #[test]
+    fn done_is_the_label_chosen_for_archive_on_gmail() {
+        let client = |servers| {
+            Client::new(
+                String::new(),
+                String::new(),
+                servers,
+                Credential::Password(String::new()),
+            )
+        };
+        let gmail = || client(crate::servers::gmail("ana@gmail.com"));
+        assert_eq!(gmail().done_label(), None);
+        let work = label_id("Work");
+        let chosen = crate::settings::Mailboxes {
+            archive: Some(work.clone()),
+            ..Default::default()
+        };
+        assert_eq!(gmail().with_mailboxes(chosen).done_label(), Some(work));
+        let own = Servers {
+            imap: Server::new("mail.example.com", 993, Security::Tls),
+            smtp: Server::new("mail.example.com", 465, Security::Tls),
+            ..crate::servers::gmail("ana@example.com")
+        };
+        assert_eq!(client(own).done_label().as_deref(), Some("ARCHIVE"));
     }
 
     /// On Gmail with All Mail hidden and no label to move into, Done on mail only in the

@@ -4,9 +4,17 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `mail::Provider::done_is_archive` is now `done_label`, the one label Done is, where it is one, and `mail::View::takes_on` takes that label instead of a `bool`. The Swift and Kotlin APIs are unchanged.
+
 ### Added
 
 - **`mail::AllMailHidden`** is the error for a change Gmail over IMAP can't make while All Mail is hidden from IMAP and no label is chosen to move the mail into. Done looked like it worked, and the mail stayed in the inbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- **With a label chosen for Archive on Gmail, Done lists that label's mail alone**, as it does with a folder chosen on other servers, instead of every archived conversation. Mail archived without the label is still in All Mail. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 
