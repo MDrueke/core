@@ -88,6 +88,8 @@ pub fn message(
             header_raw(&parsed, "List-Id"),
             header_raw(&parsed, "List-Post"),
         ),
+        list: header_raw(&parsed, "List-Id").map(|v| v.trim().to_string()),
+        size: Some(raw.len() as u64 + own_parts(&parsed).filter_map(|p| left_out(&p)).sum::<u64>()),
         // The backend says: Gmail by its labels, IMAP by the mailbox it is in.
         own_copy: false,
         draft: false,
@@ -1041,21 +1043,18 @@ fn inline_images(html: &mut String, parsed: &Parsed) {
         else {
             continue;
         };
-        let mime = mime_of(&part, "");
-        if !matches!(
-            mime.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
-            continue;
-        }
         if !html.contains(&format!("cid:{cid}")) {
             continue;
         }
         if !matches!(part.kind(), PartKind::Binary | PartKind::InlineBinary) {
             continue;
         }
+        let bytes = part.decoded();
+        let Some(mime) = crate::mail::picture_type(&mime_of(&part, ""), &bytes) else {
+            continue;
+        };
         // One image too large for what is left skips it, not the smaller ones after it.
-        let _ = inline_image(html, &cid, &mime, &part.decoded(), &mut budget);
+        let _ = inline_image(html, &cid, mime, &bytes, &mut budget);
     }
 }
 
@@ -1542,6 +1541,55 @@ mod tests {
         .unwrap();
         assert!(m.html.unwrap().contains("<p>end</p>"));
         assert!(!m.blocks.is_empty(), "the start is still read natively");
+    }
+
+    /// As a biller's mail has them: GIFs labelled as files of no type. What is no picture
+    /// stays out, whatever the HTML asks for.
+    #[test]
+    fn an_embedded_image_labelled_as_a_file_is_shown() {
+        let raw = crlf(
+            "From: billing@example.com\n\
+             Content-Type: multipart/related; boundary=\"rel\"\n\
+             \n\
+             --rel\n\
+             Content-Type: text/html; charset=utf-8\n\
+             \n\
+             <IMG src=\"cid:header\"><img src=\"cid:page\"><img src=\"cid:drawing\">\n\
+             --rel\n\
+             Content-Type: application/octet-stream; name=\"header.gif\"\n\
+             Content-Transfer-Encoding: base64\n\
+             Content-ID: <header>\n\
+             Content-Disposition: inline; filename=\"header.gif\"\n\
+             \n\
+             R0lGODlhAQABAAAAACw=\n\
+             --rel\n\
+             Content-Type: application/octet-stream; name=\"page.html\"\n\
+             Content-Transfer-Encoding: base64\n\
+             Content-ID: <page>\n\
+             Content-Disposition: inline; filename=\"page.html\"\n\
+             \n\
+             PHNjcmlwdD4=\n\
+             --rel\n\
+             Content-Type: image/svg+xml; name=\"drawing.svg\"\n\
+             Content-Transfer-Encoding: base64\n\
+             Content-ID: <drawing>\n\
+             Content-Disposition: inline; filename=\"drawing.svg\"\n\
+             \n\
+             PHN2Zz48L3N2Zz4=\n\
+             --rel--\n",
+        );
+        let html = message(
+            &raw,
+            "uid-1",
+            &crate::mail::Receiver::Nobody,
+            &crate::smime::Keys::none(),
+        )
+        .unwrap()
+        .html
+        .unwrap();
+        assert!(html.contains("<IMG src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\">"));
+        assert!(html.contains("cid:page") && html.contains("cid:drawing"));
+        assert_eq!(html.matches("data:").count(), 1);
     }
 
     #[test]

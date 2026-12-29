@@ -6,7 +6,8 @@
 //!   is one message with two labels, as Gmail is over IMAP. Taking the last label off a
 //!   message moves it to Archive, which is what Done is.
 //! - \Seen and \Flagged are UNREAD and STARRED.
-//! - Threads are built here, from Message-ID, In-Reply-To and References.
+//! - Threads are built here, from Message-ID, In-Reply-To and References; on Gmail's
+//!   servers they are Gmail's own (X-GM-THRID).
 //! - A local index (the newest few hundred messages of each folder, more as the list is
 //!   scrolled) is kept in the account's encrypted store, and comparing it with the server
 //!   is the change feed: each difference found moves its position on by one.
@@ -102,11 +103,13 @@ const OLDER_REPLIES: usize = 50;
 /// How long a search's total stands for its count (`SearchTotals`).
 const SEARCH_TOTAL_FRESH: Duration = Duration::from_secs(2 * 60);
 /// The connections a search uses side by side: the account's own, and spare ones kept
-/// for searches (servers allow ten or more per account; IDLE has one more).
+/// for searches and draft saves (servers allow ten or more per account; IDLE has one more).
 const SEARCH_CONNECTIONS: usize = 3;
 /// A spare connection unused this long is opened anew: servers end idle ones (after 30
 /// minutes at the least, RFC 3501 5.4).
 const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// A draft save that takes this long says in the log where the time went.
+const SLOW_SAVE: Duration = Duration::from_secs(3);
 /// After the server refused a spare connection, none is opened for this long.
 const SPARE_REFUSED_FOR: Duration = Duration::from_secs(15 * 60);
 /// Changes kept in the feed: older positions answer `HistoryExpired`.
@@ -415,6 +418,10 @@ struct Entry {
     /// read are not taken up (`INDEX_FORMAT`).
     #[serde(default)]
     authenticity: crate::mail::Authenticity,
+    /// How far the provider proves its sender (`mail::proof`), for the history of senders.
+    /// `None` for one indexed before it was read, until `reprove` reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<crate::mail::Proof>,
     /// Whether files are attached (`has_attachment`). `None` for an entry indexed before
     /// they were looked at, until `recheck_attachments` does.
     #[serde(default)]
@@ -446,6 +453,9 @@ struct Entry {
     /// one indexed before it was kept, until the fill asks for it (`Client::threads`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size: Option<u32>,
+    /// Gmail's conversation (X-GM-THRID), on its servers, once read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gmail_thread: Option<u64>,
 }
 
 /// What `fill_previews` needs of a row it asks the server's preview of.
@@ -486,6 +496,23 @@ impl Entry {
         self.has_attachments = Some(has_attachment(structure));
         self.invite = Some(has_invite(structure));
         shown(self) != before
+    }
+
+    /// Sets how far the provider proves its sender, and when it arrived where that was not
+    /// kept (`reprove`), and says whether the history of senders has something new to learn
+    /// from it (`scam::teaches`): mail that passed DMARC was learnt from already, unless when
+    /// it arrived was not known.
+    fn prove(&mut self, proof: crate::mail::Proof, arrived_ms: Option<i64>) -> bool {
+        use crate::mail::{Authenticity, Proof};
+        let undated = self.arrived_ms.is_none();
+        self.proof = Some(proof);
+        self.arrived_ms = self.arrived_ms.or(arrived_ms);
+        proof == Proof::Sender
+            && match self.authenticity() {
+                Authenticity::Pass => undated && self.arrived_ms.is_some(),
+                Authenticity::Unknown => true,
+                Authenticity::Fail => false,
+            }
     }
 
     /// Whether files are attached, an invitation's calendar counting as one (as
@@ -545,6 +572,10 @@ struct Indexed {
     /// would otherwise ask only for what changed since).
     #[serde(default)]
     keywords_read: bool,
+    /// Gmail's conversation numbers were read for its messages: false in an index kept before
+    /// they were, whose next look reads them all and groups again (`State::regroup`).
+    #[serde(default)]
+    gmail_threads_read: bool,
 }
 
 impl Indexed {
@@ -875,7 +906,19 @@ struct State {
     /// `tell_apart` goes by. `None` until it is first needed.
     #[serde(skip)]
     sent_at: Option<HashMap<u64, u32>>,
-    /// Conversations joined into another (`join_replies`), by the id each had, with the one
+    /// The thread id each Gmail conversation has. `None` until first needed.
+    #[serde(skip)]
+    gmail_ids: Option<GmailIds>,
+    /// Where the messages `regroup` took out of a conversation went, by the id it had: each
+    /// one's hash (`message_hash`) with its thread's id. A change asked by the old id is made
+    /// to these alone (`asked_of`), never to the rest of the conversation they are in now.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    moved: HashMap<String, BTreeSet<(String, String)>>,
+    /// Gmail's conversations whose id is made from their number (`number_id`): they have it
+    /// again when they are indexed afresh, as snoozes and notes go by it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    numbered: BTreeSet<u64>,
+    /// Conversations joined into another (`join_replies`, `regroup`), by the id each had, with the one
     /// it is in now and when it was joined (`seq`). What was kept by the old id still finds
     /// it (`now`): a snooze, a change made offline, a row on the screen. Up to
     /// `JOINED_KEEP`, the oldest dropped first.
@@ -887,6 +930,18 @@ struct State {
     /// What the lists were given of it (`Told`).
     #[serde(skip)]
     told: Told,
+}
+
+/// Which thread id each X-GM-THRID has, and back: one each.
+#[derive(Clone, Default)]
+struct GmailIds {
+    ids: HashMap<u64, String>,
+    numbers: HashMap<String, u64>,
+    /// The conversations with messages whose number was not read yet (`thread_key`).
+    waiting: Option<HashSet<u64, ByThread>>,
+    /// The numbers whose conversation got another id in this run (`State::regroup`): rows
+    /// read before are put right as they are kept (`State::renumbered`).
+    renamed: HashSet<u64>,
 }
 
 /// What an IMAP server said it can do (its CAPABILITY), upper case: `before` signing in
@@ -954,6 +1009,9 @@ impl Default for State {
             keywords_ok: None,
             shared_ids: HashMap::new(),
             sent_at: None,
+            gmail_ids: None,
+            moved: HashMap::new(),
+            numbered: BTreeSet::new(),
             joined: HashMap::new(),
             split_joined: true,
             told: Told {
@@ -1018,6 +1076,11 @@ impl State {
             rejoin(&mut known, |thread| {
                 self.joined.get(thread).map(|(to, _)| to)
             });
+        }
+        for entry in known.messages.values_mut() {
+            if let Some(id) = self.renumbered(entry) {
+                entry.thread = id;
+            }
         }
         if gmail && folder.role == Role::Inbox && !removed.is_empty() {
             let mut gone: HashSet<(&str, &str)> = removed
@@ -1088,6 +1151,8 @@ impl State {
             namespaces: saved.namespaces,
             shared_ids: saved.shared_ids,
             joined: saved.joined,
+            moved: saved.moved,
+            numbered: saved.numbered,
             // The lists kept with it were given their rows.
             told: Told::default(),
             ..State::default()
@@ -1307,6 +1372,9 @@ impl State {
             if self.joined.contains_key(&entry.thread) {
                 entry.thread = self.now(&entry.thread).to_string();
             }
+            if let Some(id) = self.renumbered(entry) {
+                entry.thread = id;
+            }
         }
         let Some(known) = self.folder_for_read(folder, validity, generation) else {
             return false;
@@ -1365,7 +1433,7 @@ impl State {
     /// one is indexed in another; and a conversation named after one of them in its own. A
     /// reply that names only the message it answers (In-Reply-To alone, or References that
     /// do not go back to the first message), or that came before it, is then not a
-    /// conversation of its own.
+    /// conversation of its own. Rows Gmail numbered are left as they are (`State::gmail_id`).
     fn join_replies(
         &mut self,
         group: Option<&str>,
@@ -1373,7 +1441,7 @@ impl State {
         roots: &HashMap<u32, String>,
     ) {
         for (_, entry) in rows.iter_mut() {
-            if !self.joined.contains_key(&entry.thread) {
+            if entry.gmail_thread.is_some() || !self.joined.contains_key(&entry.thread) {
                 continue;
             }
             if thread_in(group, &entry.message_id) == entry.thread {
@@ -1389,6 +1457,7 @@ impl State {
         let wanted: HashSet<&str> = roots.values().map(String::as_str).collect();
         let named: HashMap<String, &str> = rows
             .iter()
+            .filter(|(_, entry)| entry.gmail_thread.is_none())
             .map(|(_, entry)| (thread_in(group, &entry.message_id), entry.thread.as_str()))
             .filter(|(own, thread)| own != thread)
             .collect();
@@ -1496,6 +1565,9 @@ impl State {
             .map(|entry| entry.thread.clone())
             .collect();
         renames.retain(|from, _| !firsts.contains(from));
+        // Gmail's conversations stay as it has them.
+        let gmail = self.gmail_ids();
+        renames.retain(|from, _| !gmail.numbers.contains_key(from));
         // Joined to one that is joined in turn: to where that one went. None in a loop.
         let ends: HashMap<String, String> = renames
             .keys()
@@ -1547,13 +1619,376 @@ impl State {
             self.joined.remove(&to);
             self.joined.insert(from, (to, self.seq));
         }
+        self.trim_joined();
+    }
+
+    /// Keeps at most `JOINED_KEEP` of `joined`.
+    fn trim_joined(&mut self) {
         if self.joined.len() > JOINED_KEEP {
             let mut at: Vec<u64> = self.joined.values().map(|(_, at)| *at).collect();
             at.sort_unstable();
             // Some more than need to, so as not to do this at each join after.
             let from = at[at.len() - JOINED_KEEP * 3 / 4];
-            self.joined.retain(|_, (_, at)| *at >= from);
+            let moved = &mut self.moved;
+            self.joined.retain(|id, (_, at)| {
+                let kept = *at >= from;
+                if !kept {
+                    moved.remove(id);
+                }
+                kept
+            });
         }
+    }
+
+    /// `gmail_ids`, built from the entries the first time.
+    fn gmail_ids(&mut self) -> &mut GmailIds {
+        let folders = &self.folders;
+        self.gmail_ids.get_or_insert_with(|| {
+            let mut gmail = GmailIds::default();
+            for entry in folders.values().flat_map(|k| k.messages.values()) {
+                if let Some(number) = entry.gmail_thread {
+                    gmail.ids.insert(number, entry.thread.clone());
+                    gmail.numbers.insert(entry.thread.clone(), number);
+                }
+            }
+            gmail
+        })
+    }
+
+    /// The id this row has now, when its Gmail conversation got another since it was read.
+    fn renumbered(&self, entry: &Entry) -> Option<String> {
+        let gmail = self.gmail_ids.as_ref().filter(|g| !g.renamed.is_empty())?;
+        let number = entry.gmail_thread.filter(|n| gmail.renamed.contains(n))?;
+        gmail
+            .ids
+            .get(&number)
+            .filter(|id| **id != entry.thread)
+            .cloned()
+    }
+
+    /// Whether messages of the conversation `thread` still wait for their number.
+    fn waits(&mut self, thread: &str) -> bool {
+        self.gmail_ids();
+        let folders = &self.folders;
+        let Some(gmail) = &mut self.gmail_ids else {
+            return false;
+        };
+        let waiting = gmail.waiting.get_or_insert_with(|| {
+            let entries = folders.values().flat_map(|k| k.messages.values());
+            entries
+                .filter(|entry| entry.gmail_thread.is_none())
+                .map(|entry| thread_key(&entry.thread))
+                .collect()
+        });
+        waiting.contains(&thread_key(thread))
+    }
+
+    /// The thread id of Gmail's conversation `number`, for a message of it just found. A new
+    /// one takes `thread`, the id the message's headers give, unless that is another
+    /// conversation's, or may be: messages of it wait for their number, and this one only
+    /// names it.
+    fn gmail_id(
+        &mut self,
+        group: Option<&str>,
+        number: u64,
+        thread: &str,
+        message_id: &str,
+    ) -> String {
+        if let Some(id) = self.gmail_ids().ids.get(&number) {
+            return id.clone();
+        }
+        let own = self.now(thread).to_string();
+        let taken = self.numbered.contains(&number)
+            || self.gmail_ids().numbers.contains_key(&own)
+            || (own != thread_in(group, message_id) && self.waits(&own));
+        let id = if taken {
+            self.numbered.insert(number);
+            number_id(group, number)
+        } else {
+            own
+        };
+        self.give_gmail_id(number, &id);
+        id
+    }
+
+    /// Gmail's conversation `number` has this thread id from now on.
+    fn give_gmail_id(&mut self, number: u64, id: &str) {
+        let gmail = self.gmail_ids();
+        if let Some(had) = gmail.ids.insert(number, id.to_string())
+            && had != id
+        {
+            gmail.numbers.remove(&had);
+            gmail.renamed.insert(number);
+        }
+        gmail.numbers.insert(id.to_string(), number);
+    }
+
+    /// Groups `folder`, kept before Gmail's `numbers` were read (by UID), `known` being its
+    /// index, with the copies of its messages in the other folders. Conversations Gmail has
+    /// as one get an id of their own (`number_id`): each id they had then names only the
+    /// messages it had (`moved`), so a change still to be made by it, one of them trashed
+    /// say, never reaches the others. Of one Gmail has as several, the newest message's
+    /// keeps the id. A conversation left with no message is joined to the one they went to
+    /// (`joined`). Whether any message moved.
+    fn regroup(
+        &mut self,
+        folder: &str,
+        group: Option<&str>,
+        known: &mut Indexed,
+        numbers: &HashMap<u32, u64>,
+    ) -> bool {
+        // The ids the messages of each number have, the newest message's first.
+        let mut order: Vec<u64> = Vec::new();
+        let mut had: HashMap<u64, HashSet<String>> = HashMap::new();
+        for (uid, entry) in known.messages.iter().rev() {
+            if let Some(&number) = numbers.get(uid) {
+                let ids = had.entry(number).or_insert_with(|| {
+                    order.push(number);
+                    HashSet::new()
+                });
+                if !ids.contains(&entry.thread) {
+                    ids.insert(entry.thread.clone());
+                }
+            }
+        }
+        // The ids of conversations that get another, with it; and the ids made here.
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        let mut fresh: HashSet<String> = HashSet::new();
+        for number in order {
+            let had = &had[&number];
+            let only = had.iter().next().filter(|_| had.len() == 1);
+            let gmail = self.gmail_ids();
+            let id = match (gmail.ids.get(&number), only) {
+                (Some(id), Some(only)) if id == only => continue,
+                (None, Some(only)) if !gmail.numbers.contains_key(only) => only.clone(),
+                (has, _) => {
+                    let id = number_id(group, number);
+                    if has.is_none_or(|has| *has != id) {
+                        if let Some(has) = has {
+                            renamed.insert(has.clone(), id.clone());
+                        }
+                        fresh.insert(id.clone());
+                    }
+                    self.numbered.insert(number);
+                    id
+                }
+            };
+            self.give_gmail_id(number, &id);
+        }
+        // By the id they had, where each message (by Message-ID) goes: None for two ways.
+        let mut moves: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
+        for (uid, entry) in &mut known.messages {
+            let Some(&number) = numbers.get(uid) else {
+                continue;
+            };
+            let id = self.gmail_ids().ids[&number].clone();
+            if entry.thread != id {
+                self.goes(&mut moves, entry, &id);
+                entry.thread = id;
+            }
+            entry.gmail_thread = Some(number);
+        }
+        if !renamed.is_empty() {
+            let mut folders = std::mem::take(&mut self.folders);
+            for entry in folders.values_mut().flat_map(|k| k.messages.values_mut()) {
+                if renamed.contains_key(&entry.thread)
+                    && let Some(id) = self.renumbered(entry)
+                {
+                    self.goes(&mut moves, entry, &id);
+                    entry.thread = id;
+                }
+            }
+            self.folders = folders;
+        }
+        self.reshaped += 1;
+        if moves.is_empty() {
+            return false;
+        }
+        // The rest of a conversation waits for its own numbers: Gmail may have it elsewhere.
+        let mut left: HashSet<String> = known
+            .messages
+            .values()
+            .filter(|entry| entry.gmail_thread.is_none() && moves.contains_key(&entry.thread))
+            .map(|entry| entry.thread.clone())
+            .collect();
+        for (name, other) in &mut self.folders {
+            if other.group.as_deref() != group {
+                continue;
+            }
+            for entry in other.messages.values_mut() {
+                let Some(moved) = moves.get(&entry.thread) else {
+                    continue;
+                };
+                match moved.get(&entry.message_id) {
+                    Some(Some(to)) if entry.gmail_thread.is_none() => entry.thread = to.clone(),
+                    _ if name != folder => {
+                        left.insert(entry.thread.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A conversation that got another id: what went to it by the one before follows.
+        for went in self.moved.values_mut() {
+            if went.iter().any(|(_, to)| renamed.contains_key(to)) {
+                *went = std::mem::take(went)
+                    .into_iter()
+                    .map(|(message, to)| (message, renamed.get(&to).cloned().unwrap_or(to)))
+                    .collect();
+            }
+        }
+        let mut told: HashSet<String> = HashSet::new();
+        let mut merged: HashMap<&String, String> = HashMap::new();
+        for (from, moved) in &moves {
+            let went = self.moved.get(from).into_iter().flatten();
+            let went: HashSet<String> = went.map(|(_, to)| to.clone()).collect();
+            for to in &went {
+                if self.given(from) || (!fresh.contains(to) && self.given(to)) {
+                    told.extend([from.clone(), to.clone()]);
+                }
+                // Where they were before Trash or Spam, as a whole (kept so before).
+                if let Some(before) = self.origins.get(from).cloned() {
+                    self.origins.entry(to.clone()).or_insert(before);
+                }
+            }
+            if let Some(kept) = self.kept_from.remove(from) {
+                for (message, before) in kept {
+                    let to = moved.get(&message).and_then(Option::as_ref);
+                    let to = to.unwrap_or(from).clone();
+                    self.kept_from
+                        .entry(to)
+                        .or_default()
+                        .insert(message, before);
+                }
+            }
+            let empty = !left.contains(from) && !self.gmail_ids().numbers.contains_key(from);
+            if let (true, 1, Some(to)) = (empty, went.len(), went.iter().next()) {
+                merged.insert(from, to.clone());
+            }
+        }
+        for (to, _) in self.joined.values_mut() {
+            if let Some(end) = merged.get(to).or_else(|| renamed.get(to)) {
+                *to = end.clone();
+            }
+        }
+        for (from, to) in merged {
+            self.origins.remove(from);
+            if let Some(kept) = self.kept_from.remove(from) {
+                self.kept_from.entry(to.clone()).or_default().extend(kept);
+            }
+            self.joined.insert(from.clone(), (to, self.seq));
+        }
+        self.trim_joined();
+        for id in fresh.difference(&told) {
+            self.told.ungiven.insert(thread_key(id));
+        }
+        for id in told {
+            self.note(&id, Arrival::No);
+        }
+        true
+    }
+
+    /// Notes in `moves` and `moved` that a message goes from its thread to `to` (`regroup`).
+    fn goes(
+        &mut self,
+        moves: &mut HashMap<String, HashMap<String, Option<String>>>,
+        entry: &Entry,
+        to: &str,
+    ) {
+        let went = self.moved.entry(entry.thread.clone()).or_default();
+        went.insert((message_hash(&entry.message_id), to.to_string()));
+        moves
+            .entry(entry.thread.clone())
+            .or_default()
+            .entry(entry.message_id.clone())
+            .and_modify(|had| *had = had.take().filter(|had| had == to))
+            .or_insert_with(|| Some(to.to_string()));
+    }
+
+    /// The rows a change asked of each of `ids` (threads' or message rows') is made to, on
+    /// Gmail's servers: the messages an old id had (`moved`), each as a row of its own, and
+    /// for the rest the row itself.
+    fn asked_of(&mut self, ids: &[String]) -> Vec<Vec<String>> {
+        use crate::mail::message_row_id;
+        let mut missing: HashSet<&str> = HashSet::new();
+        self.gmail_ids();
+        let numbers = self.gmail_ids.as_ref().map(|gmail| &gmail.numbers);
+        let owned = |id: &str| numbers.is_some_and(|numbers| numbers.contains_key(id));
+        let mut asked: Vec<Vec<String>> = ids
+            .iter()
+            .map(|id| {
+                let Ok((thread, message)) = row_parts(id) else {
+                    return vec![id.clone()];
+                };
+                let went = self.moved.get(thread).into_iter().flatten();
+                let row = |(m, to): &(String, String)| message_row_id(self.now(to), m);
+                if let Some(message) = message {
+                    let mut went = went.filter(|(m, _)| m == message);
+                    return vec![went.next().map_or_else(|| id.clone(), row)];
+                }
+                if owned(thread) {
+                    return vec![id.clone()];
+                }
+                let mut rows: Vec<String> = went.map(row).collect();
+                if !self.joined.contains_key(thread) {
+                    // Some of its messages may still be there.
+                    rows.push(id.clone());
+                    if rows.len() == 1 {
+                        missing.insert(thread);
+                    }
+                } else if rows.is_empty() {
+                    // Joined by a reply (`join_replies`): the whole conversation.
+                    rows.push(id.clone());
+                }
+                rows
+            })
+            .collect();
+        let found = self.by_message(missing);
+        for (id, rows) in ids.iter().zip(&mut asked) {
+            if let Some(to) = found.get(id) {
+                *rows = vec![message_row_id(to, id)];
+            }
+        }
+        asked
+    }
+
+    /// The conversation Gmail has the message in that each of `missing` was named after, for
+    /// those no message is under: indexed afresh, a conversation may be named after another
+    /// of its messages.
+    fn by_message(&self, mut missing: HashSet<&str>) -> HashMap<String, String> {
+        let entries = || self.folders.values().flat_map(|k| k.messages.values());
+        if !missing.is_empty() {
+            for entry in entries() {
+                missing.remove(entry.thread.as_str());
+            }
+        }
+        let mut found = HashMap::new();
+        if missing.is_empty() {
+            return found;
+        }
+        for entry in entries().filter(|entry| entry.gmail_thread.is_some()) {
+            let own = message_hash(&entry.message_id);
+            if missing.contains(own.as_str()) {
+                found.insert(own, entry.thread.clone());
+            }
+        }
+        found
+    }
+
+    /// The ids of `threads` that are another now, with it: joined to one (`joined`), or
+    /// named after another message since (`by_message`).
+    fn now_of<'a>(&mut self, threads: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+        let mut now = HashMap::new();
+        let mut missing = HashSet::new();
+        for thread in threads {
+            if let Some((to, _)) = self.joined.get(thread) {
+                now.insert(thread.to_string(), to.clone());
+            } else if !self.gmail_ids().numbers.contains_key(thread) {
+                missing.insert(thread);
+            }
+        }
+        now.extend(self.by_message(missing));
+        now
     }
 
     /// Where the index is: its feed's position and `reshaped`, which a save that is due
@@ -1784,6 +2219,67 @@ fn reshape(
     Ok(())
 }
 
+/// What `reprove` reads of a message: its header, and when the server took it in, which
+/// an index kept before 0.1.131 lacks (`Entry::arrived_ms`) and the history goes by.
+const PROOF_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER])";
+
+/// How many messages one look reads the proof of (`reprove`): one FETCH, as each is a whole
+/// header, and a folder's new mail is kept only after it.
+const REPROVE: usize = 100;
+
+/// Reads how far the provider proves the sender (`Entry::proof`) of up to `REPROVE` of the
+/// newest messages indexed before it was read, from their header, so the history of
+/// senders learns from mail kept before (`scam::teaches`). A thread it has something new to
+/// learn from goes into the feed, for its row to be; nothing else shows it.
+fn reprove(
+    client: &Client,
+    connection: &mut Connection,
+    folder: &str,
+    known: &mut Indexed,
+    touched: &mut Vec<(String, bool)>,
+) -> Result<()> {
+    let uids: Vec<u32> = known
+        .messages
+        .iter()
+        .rev()
+        .filter(|(_, entry)| entry.proof.is_none())
+        .map(|(uid, _)| *uid)
+        .take(REPROVE)
+        .collect();
+    let receiver = client.receiver();
+    client.fetch_readable(
+        connection,
+        folder,
+        &uids,
+        PROOF_FETCH,
+        None,
+        &[],
+        &mut |_, fetched| {
+            for fetch in fetched.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let Some(headers) = fetch.header().and_then(crate::mime::headers) else {
+                    continue;
+                };
+                let arrived_ms = fetch.internal_date().map(|d| d.timestamp_millis());
+                let results = crate::mail::provider_results(&headers.authentication, &receiver);
+                let proof = crate::mail::proof(&results, &headers.from.address, &receiver);
+                if let Some(entry) = known.messages.get_mut(&uid)
+                    && entry.prove(proof, arrived_ms)
+                {
+                    touched.push((entry.thread.clone(), false));
+                }
+            }
+        },
+    )?;
+    // One whose header could not be read (or that went meanwhile) is not asked again.
+    for uid in uids {
+        if let Some(entry) = known.messages.get_mut(&uid) {
+            entry.proof.get_or_insert_default();
+        }
+    }
+    Ok(())
+}
+
 /// Whether a message carries a calendar invitation, from its BODYSTRUCTURE: a part named
 /// `.ics`, or a nameless calendar (`text/calendar`, `application/ics`) as Outlook sends one
 /// beside the text (`mail::is_invite_file`).
@@ -1988,6 +2484,45 @@ fn previews(reply: &[u8]) -> Vec<(u32, String)> {
     found
 }
 
+/// The conversations (X-GM-THRID) in a reply to `UID FETCH … (UID X-GM-THRID)`, by UID.
+fn gmail_thread_ids(reply: &[u8]) -> HashMap<u32, u64> {
+    use imap_proto::{AttributeValue, Response};
+    let mut found = HashMap::new();
+    let mut rest = reply;
+    while !rest.is_empty() {
+        let Ok((next, response)) = imap_proto::parser::parse_response(rest) else {
+            // Past a line that can't be read: the others still count.
+            let end = rest.iter().position(|b| *b == b'\n');
+            rest = end.map_or(&[], |end| &rest[end + 1..]);
+            continue;
+        };
+        rest = next;
+        let Response::Fetch(_, attributes) = response else {
+            continue;
+        };
+        let uid = attributes.iter().find_map(|a| match a {
+            AttributeValue::Uid(uid) => Some(*uid),
+            _ => None,
+        });
+        let number = attributes.iter().find_map(|a| match a {
+            AttributeValue::GmailThrId(number) => Some(*number),
+            _ => None,
+        });
+        if let (Some(uid), Some(number)) = (uid, number) {
+            found.insert(uid, number);
+        }
+    }
+    found
+}
+
+/// Gmail's conversation of each of these messages of the folder open (the `imap` crate's
+/// `Fetch` does not give it). One the server leaves out is not in the map.
+fn gmail_threads(connection: &mut Connection, set: &str) -> Result<HashMap<u32, u64>> {
+    let command = format!("UID FETCH {set} (UID X-GM-THRID)");
+    let (reply, done) = connection.session.run(command)?;
+    Ok(gmail_thread_ids(reply.get(..done).unwrap_or_default()))
+}
+
 /// Whether a message has versions of its text side by side (multipart/alternative).
 fn has_alternative(structure: &imap_proto::BodyStructure) -> bool {
     match structure {
@@ -2020,6 +2555,15 @@ fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
         && known.keywords_read
         && !known.messages.values().any(|entry| entry.unlooked())
         && unchanged(known, now)
+}
+
+/// Indexed before its messages' proof was read (`reprove`): looked at though nothing moved.
+/// Not the user's own mail, nor Trash and Junk: no sender is learnt from there.
+fn unproven(folder: &Folder, known: &Indexed) -> bool {
+    !matches!(
+        folder.role_in_place(),
+        Role::Sent | Role::Drafts | Role::Trash | Role::Junk
+    ) && known.messages.values().any(|entry| entry.proof.is_none())
 }
 
 /// Every folder's STATUS `items` in one LIST-STATUS (RFC 5819), by folder name, where the
@@ -2807,8 +3351,8 @@ pub struct Client {
     /// One lock per folder, held while its index is brought up to date or extended: two
     /// connections never index the same folder at once (one would undo the other's work).
     folder_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Spare connections a search keeps, to search folders side by side, and when each
-    /// was last used.
+    /// Spare connections a search keeps, to search folders side by side, and a draft save
+    /// while the connection is busy (`with_beside`); and when each was last used.
     spares: Mutex<Vec<(Connection, Instant)>>,
     /// When the server last refused one (`open_spare`).
     spare_refused: Mutex<Option<Instant>>,
@@ -3268,6 +3812,11 @@ impl Client {
         }
     }
 
+    /// Whether the folder was kept before Gmail's conversation numbers were read.
+    fn to_number(&self, known: &Indexed) -> bool {
+        self.servers.is_gmail() && !known.gmail_threads_read
+    }
+
     /// Whether the folder is an inbox to read the shapes of (`unshaped`), its categories on.
     fn to_shape(&self, folder: &Folder, known: &Indexed) -> bool {
         self.split.load(Ordering::Relaxed) && unshaped(folder, known)
@@ -3379,6 +3928,44 @@ impl Client {
             Ok(mut slot) => self.run_on(&mut slot, true, work),
             Err(_) => self.run_on(&mut self.reader.lock().unwrap(), true, work),
         }
+    }
+
+    /// `with`, for filing a message (a draft, a copy in Sent): while the connection is busy
+    /// (a look at every folder can hold it for tens of seconds), on a spare one instead. Not
+    /// on the reader connection: a draft with large files would keep a message from opening
+    /// for as long as it uploads. Without a spare to be had, it waits as `with` does.
+    fn with_beside<R>(
+        &self,
+        again: bool,
+        work: impl FnMut(&mut Connection) -> Result<R>,
+    ) -> Result<R> {
+        // A shared mailbox has its one connection alone (`shared_mailbox`), and work in the
+        // background its own.
+        if self.delegate.is_some() || crate::quota::current() == crate::quota::Priority::Background
+        {
+            return self.with(again, work);
+        }
+        if let Ok(mut slot) = self.connection.try_lock() {
+            return self.run_on(&mut slot, again, work);
+        }
+        let kept = {
+            let mut spares = self.spares.lock().unwrap();
+            spares.retain(|(_, used)| used.elapsed() < SPARE_IDLE);
+            spares.pop().map(|(spare, _)| spare)
+        };
+        let resets = self.watch.resets();
+        let spare = kept
+            .and_then(|mut spare| spare.alive(resets).then_some(spare))
+            .or_else(|| self.open_spare());
+        let Some(spare) = spare else {
+            return self.with(again, work);
+        };
+        let mut slot = Some(spare);
+        let done = self.run_on(&mut slot, again, work);
+        if let Some(spare) = slot {
+            self.spares.lock().unwrap().push((spare, Instant::now()));
+        }
+        done
     }
 
     /// `with` on this connection slot. Work given up on while it waited for the slot, or
@@ -4250,7 +4837,12 @@ impl Client {
             .unwrap()
             .folders
             .get(&folder.name)
-            .is_some_and(|known| stands(known, validity, now) && !self.to_shape(folder, known));
+            .is_some_and(|known| {
+                stands(known, validity, now)
+                    && !self.to_shape(folder, known)
+                    && !self.to_number(known)
+                    && !unproven(folder, known)
+            });
         if still {
             self.looked_at(&folder.name);
         }
@@ -4306,7 +4898,9 @@ impl Client {
         };
         let sweep = sweep && now.mod_seq.is_some();
         let unshaped = self.to_shape(folder, &known);
-        if !sweep && !unshaped && stands(&known, validity, now) {
+        let unnumbered = self.to_number(&known);
+        let unproven = unproven(folder, &known);
+        if !sweep && !unshaped && !unnumbered && !unproven && stands(&known, validity, now) {
             self.looked_at(&folder.name);
             return Ok(Some(false));
         }
@@ -4321,6 +4915,7 @@ impl Client {
         let first_look = known.uid_next == 0 && known.messages.is_empty();
         let mut max_found: Option<u32> = None;
         let mut came = 0;
+        let mut regrouped = false;
         if fresh {
             // First look, or the server numbered the folder anew: index its newest.
             for entry in known.messages.values() {
@@ -4330,6 +4925,7 @@ impl Client {
                 uid_validity: validity,
                 group: folder.group().map(str::to_string),
                 keywords_read: true,
+                gmail_threads_read: true,
                 ..Default::default()
             };
             let (uids, whole) = newest_uids(&mut connection.session, mailbox.exists, next, FIRST)?;
@@ -4357,6 +4953,19 @@ impl Client {
                 .max(1);
             known.exists = Some(now.exists);
         } else {
+            // Before anything new is placed among them.
+            if unnumbered && known.oldest > 0 && !known.messages.is_empty() {
+                let numbers = gmail_threads(connection, &known.looked_at())?;
+                if connection.validity != validity {
+                    return Ok(None);
+                }
+                // Without a single number it is asked again at the next look.
+                known.gmail_threads_read = !numbers.is_empty();
+                let mut state = self.state.lock().unwrap();
+                regrouped = state.regroup(&folder.name, folder.group(), &mut known, &numbers);
+            } else {
+                known.gmail_threads_read = true;
+            }
             if next > known.uid_next || (next == 0 && now.exists > 0) {
                 let uids: Vec<u32> = connection
                     .session
@@ -4473,6 +5082,14 @@ impl Client {
             if unshaped {
                 reshape(self, connection, &folder.name, &mut known, &mut touched)?;
             }
+            // Cut short, it goes on at the next look, and what this one found is kept: new
+            // mail never waits for it. A broken connection fails the next command.
+            if unproven
+                && let Err(error) =
+                    reprove(self, connection, &folder.name, &mut known, &mut touched)
+            {
+                eprintln!("nimbra: older mail's senders were not all read ({error})");
+            }
             if connection.validity != validity {
                 return Ok(None);
             }
@@ -4488,7 +5105,7 @@ impl Client {
         }
         known.mod_seq = now.mod_seq;
         known.synced = Some(now_secs());
-        let changed = fresh || came > 0 || !touched.is_empty();
+        let changed = fresh || came > 0 || regrouped || !touched.is_empty();
         if self.servers.is_gmail() && folder.role == Role::Inbox && !removed.is_empty() {
             // A failed search counts as a match (`confirmed_inbox_removals`), so it never
             // stops the Inbox's sync.
@@ -4999,6 +5616,7 @@ impl Client {
         if connection.selected.as_deref() != Some(name) {
             Self::select(connection, name)?;
         }
+        let validity = connection.validity;
         let mut rows = Vec::new();
         // Shown at when they came in, which not every copy has the same.
         let mut undated = HashSet::new();
@@ -5037,6 +5655,7 @@ impl Client {
                     crate::mail::dmarc_domain(&results, &headers.from.address, &receiver);
                 let authenticity =
                     crate::mail::authenticity(&results, &headers.from.address, &receiver);
+                let proof = crate::mail::proof(&results, &headers.from.address, &receiver);
                 let root = thread_root_of(
                     &headers.references,
                     headers.in_reply_to.as_deref(),
@@ -5052,6 +5671,7 @@ impl Client {
                         message_id,
                         dmarc_domain,
                         authenticity,
+                        proof: Some(proof),
                         has_attachments: fetch.bodystructure().map(has_attachment),
                         invite: fetch.bodystructure().map(has_invite),
                         labels: fetch.gmail_labels().map(gmail_labels),
@@ -5077,6 +5697,7 @@ impl Client {
                         },
                         shape: Some(headers.shape),
                         size: fetch.size,
+                        gmail_thread: None,
                     },
                 ));
             }
@@ -5093,9 +5714,27 @@ impl Client {
         for batch in uids.chunks(at_once) {
             self.fetch_part(connection, name, batch, query, Some(plain), alone, take)?;
         }
+        let mut numbers = HashMap::new();
+        if self.servers.is_gmail() {
+            for batch in uids.chunks(at_once) {
+                numbers.extend(gmail_threads(connection, &uid_set(batch))?);
+            }
+        }
+        // Numbered anew on the way: the caller drops these rows, so they name no conversation.
+        if connection.validity != validity {
+            numbers.clear();
+        }
         let dated = rows.iter_mut().filter(|(uid, _)| !undated.contains(uid));
         let mut state = self.state.lock().unwrap();
         state.tell_apart(folder.role_in_place(), dated.map(|(_, entry)| entry));
+        // Gmail says which conversation these are in: its headers do not join them.
+        for (uid, entry) in &mut rows {
+            if let Some(&number) = numbers.get(uid) {
+                entry.thread = state.gmail_id(group, number, &entry.thread, &entry.message_id);
+                entry.gmail_thread = Some(number);
+                roots.remove(uid);
+            }
+        }
         state.join_replies(group, &mut rows, &roots);
         Ok(rows)
     }
@@ -5297,6 +5936,12 @@ impl Client {
             View::Spam => of(Role::Junk),
             // Gmail's servers: Done, All Mail, Starred and search read All Mail, which has
             // every message once.
+            // With a label chosen for Done to add, Done is that label's.
+            View::Done if let Some(label) = self.gmail_archive() => folders
+                .iter()
+                .filter(|f| f.role == Role::Label && f.label() == label)
+                .cloned()
+                .collect(),
             View::Done | View::Starred | View::AllMail | View::Search if all_mail => of(Role::All),
             View::Done => of(Role::Archive),
             // A tag: the folders Starred looks in, where its messages are wherever they are.
@@ -6898,12 +7543,138 @@ impl Client {
 
     // ---------------------------------------------------------------- changes
 
+    /// `change_many`, for the rows it is made to (`each_asked`).
+    fn change_rows(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        let parts: Vec<Result<(&str, Option<&str>)>> = ids.iter().map(|id| row_parts(id)).collect();
+        let threads: Vec<&str> = parts.iter().flatten().map(|(thread, _)| *thread).collect();
+        // Done with a label to add: whether each thread has it already (`gmail_archive`).
+        let labelled = change == Change::Archive && self.gmail_archive().is_some();
+        let copies = if matches!(change, Change::Trash | Change::Spam) || labelled {
+            let looked = self.with(true, |connection| {
+                let folders = self.folders(connection)?;
+                Ok(self.copies_of(&folders, threads.iter().copied()))
+            });
+            match looked {
+                Ok(copies) => copies,
+                Err(error) => {
+                    let mut errors = Errors::new(error);
+                    return ids.iter().map(|_| Err(errors.next())).collect();
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+        let items: Vec<Relabel> = ids
+            .iter()
+            .zip(&parts)
+            .map(|(id, parts)| match parts {
+                Ok((thread, message)) => {
+                    let copies = copies.get(*thread).map_or(&[][..], Vec::as_slice);
+                    let copies = copies_in_place(of_message(copies, *message));
+                    self.relabel_for(thread, *message, change, &copies)
+                }
+                // Refused as it is (`plan_relabel`).
+                Err(_) => Relabel::of(id, &[], &[]),
+            })
+            .collect();
+        self.relabel_all(&items)
+    }
+
+    /// `delete_thread`, for a row it is made to (`each_asked`).
+    fn delete_row(&self, id: &str) -> Result<()> {
+        let (id, message) = row_parts(id)?;
+        let mut touched = HashSet::new();
+        self.with(false, |connection| {
+            let folders = self.folders(connection)?;
+            // As indexed; then, with none in a bin or a bin numbered anew, as the server has
+            // them now.
+            for looked in [false, true] {
+                if looked {
+                    for folder in folders.iter().filter(|f| in_bin(f)) {
+                        self.sync_folder(connection, folder)?;
+                        // Older than the index reaches, as in `reach_back`.
+                        let mut reached = 0;
+                        while reached < REACH_BACK
+                            && binned(&of_message(&self.copies_in(&folders, id), message))
+                                .next()
+                                .is_none()
+                            && self.extend_folder(connection, folder)?
+                        {
+                            reached += MORE;
+                        }
+                    }
+                }
+                let mut held = Held {
+                    numbered: self.numbered(),
+                    ..Default::default()
+                };
+                let copies = of_message(&self.copies_in(&folders, id), message);
+                for copy in binned(&copies) {
+                    held.delete(copy);
+                }
+                if held.deletes.is_empty() {
+                    continue;
+                }
+                match held.send(connection) {
+                    Err(error) if !looked && error.is::<Stale>() => continue,
+                    sent => sent?,
+                }
+                // Every folder it had a copy in: a label's copy goes with it (Bridge).
+                touched.extend(copies.into_iter().map(|c| c.0.name));
+                return Ok(());
+            }
+            bail!(crate::mail::Answered::gone(match message {
+                Some(_) => "That message is not here any more.",
+                None => "That conversation is not here any more.",
+            }))
+        })?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.after_change(id, &touched)
+    }
+
     /// Applies label changes to every message of a thread, as Gmail does: adding a folder
     /// label copies (or moves) the message there, taking one off removes that copy, and a
-    /// message left in no folder goes to Archive. UNREAD and STARRED are flags.
+    /// message left in no folder goes to Archive. UNREAD and STARRED are flags. The user's
+    /// own messages stay in Sent and Drafts, beside other people's (`plan_relabel`).
     /// A message row's id (`mail::message_row_id`) relabels that message's copies alone.
     fn relabel_thread(&self, thread: &str, add: &[&str], remove: &[&str]) -> Result<()> {
-        self.relabel_back(thread, add, remove, None)
+        self.each_asked(&[thread.to_string()], |rows| {
+            rows.iter()
+                .map(|row| self.relabel_back(row, add, remove, None))
+                .collect()
+        })
+        .pop()
+        .expect("one result for one thread")
+    }
+
+    /// Makes a change to `ids` with `change`, which gives one result for each row it is
+    /// given: on Gmail's servers an id from before its conversations were grouped as Gmail
+    /// has them stands for the messages it had (`State::asked_of`), with one result for all.
+    fn each_asked(
+        &self,
+        ids: &[String],
+        change: impl FnOnce(&[String]) -> Vec<Result<()>>,
+    ) -> Vec<Result<()>> {
+        if !self.servers.is_gmail() {
+            return change(ids);
+        }
+        let asked = self.state.lock().unwrap().asked_of(ids);
+        let mut results = change(&asked.concat()).into_iter();
+        asked
+            .iter()
+            .map(|rows| one_result(results.by_ref().take(rows.len())))
+            .collect()
+    }
+
+    /// The id to read a thread by: the one it has now, where that is another.
+    fn read_as(&self, thread: &str) -> String {
+        let mut state = self.state.lock().unwrap();
+        let now = if self.servers.is_gmail() {
+            state.now_of(std::iter::once(thread)).remove(thread)
+        } else {
+            None
+        };
+        now.unwrap_or_else(|| state.now(thread).to_string())
     }
 
     /// `relabel_thread`, with where each message goes back to (Restore, Not spam): a
@@ -7537,29 +8308,54 @@ impl Client {
                 }
                 // Into the inbox (back from Done or from a snooze), as Gmail does: what was
                 // archived moves back, and the user's own messages stay in Sent rather than
-                // being copied in, unless they are all the thread has.
+                // being copied in, unless they are all the thread has. Nor are they copied into
+                // a label's folder: the thread is listed there by its other messages, with
+                // these from Sent. One of them is in Sent or Drafts, wherever else there is a
+                // copy of it (earlier versions put one in the label's folder); one that arrived
+                // as well (sent to oneself) is in the inbox or Archive, or is addressed to the
+                // account.
+                // Where each message is in one folder, filing copies nothing out of Sent: a
+                // copy anywhere else is one that arrived (from a mailing list, say).
+                let apart = one_folder;
                 let own = |copies: &[&(Folder, u32, Entry)]| {
-                    copies
-                        .iter()
-                        .all(|c| matches!(c.0.role, Role::Sent | Role::Drafts))
+                    if apart {
+                        return (copies.iter())
+                            .all(|c| matches!(c.0.role, Role::Sent | Role::Drafts));
+                    }
+                    let among = |roles: &[Role]| copies.iter().any(|c| roles.contains(&c.0.role));
+                    let to_me = copies.iter().any(|c| {
+                        let to = c.2.to.iter().chain(&c.2.cc);
+                        to.into_iter()
+                            .any(|person| person.address.eq_ignore_ascii_case(&self.email))
+                    });
+                    among(&[Role::Sent, Role::Drafts])
+                        && !among(&[Role::Inbox, Role::Archive])
+                        && !to_me
                 };
                 let others = by_message.values().any(|copies| !own(copies));
                 let binned = |copies: &[&(Folder, u32, Entry)]| copies.iter().all(|c| in_bin(&c.0));
                 let some_kept = by_message.values().any(|copies| !binned(copies));
+                let leaves = |copies: &[&(Folder, u32, Entry)], folders: &[Folder]| {
+                    copies
+                        .iter()
+                        .any(|c| folders.iter().any(|f| f.name == c.0.name))
+                };
+                // Deleted before the rest of its conversation is changed: it stays deleted,
+                // rather than being copied to where the rest goes.
+                let stays_deleted = |copies: &[&(Folder, u32, Entry)]| {
+                    some_kept && binned(copies) && !leaves(copies, &remove_folders)
+                };
+                // Whether a label's folder gets a message that is not the user's own: without
+                // one the thread would not be there at all.
+                let others_filed =
+                    (by_message.values()).any(|copies| !own(copies) && !stays_deleted(copies));
                 for ((message_id, _), copies) in &by_message {
                     let in_folder = |f: &Folder| copies.iter().any(|c| c.0.name == f.name);
-                    let leaves = |folders: &[Folder]| {
-                        copies
-                            .iter()
-                            .any(|c| folders.iter().any(|f| f.name == c.0.name))
-                    };
-                    if back.is_some() && !leaves(&remove_folders) {
+                    if back.is_some() && !leaves(copies, &remove_folders) {
                         // Not in the bin it comes back from: it stays where it is.
                         continue;
                     }
-                    if some_kept && binned(copies) && !leaves(&remove_folders) {
-                        // Deleted before the rest of its conversation is changed: it stays
-                        // deleted, rather than being copied to where the rest goes.
+                    if stays_deleted(copies) {
                         continue;
                     }
                     // Where it was, or what the thread is given.
@@ -7580,7 +8376,16 @@ impl Client {
                         .iter()
                         .filter(|f| !in_folder(f))
                         .filter(|f| {
-                            has_own_way || !(f.role == Role::Inbox && others && own(copies))
+                            let stays = match f.role {
+                                // Nor into Archive: there it would count as one that arrived.
+                                Role::Inbox | Role::Archive => others && own(copies),
+                                // A copy that leaves its folder still moves to the next one.
+                                Role::Label => {
+                                    others_filed && own(copies) && !leaves(copies, &remove_here)
+                                }
+                                _ => false,
+                            };
+                            has_own_way || !stays
                         })
                         .collect();
                     let leaving: Vec<&(Folder, u32, Entry)> = copies
@@ -7745,38 +8550,72 @@ impl Client {
         if adding.is_empty() && removing.is_empty() {
             return Ok(());
         }
-        let mut one: BTreeMap<&str, &(Folder, u32, Entry)> = BTreeMap::new();
-        for copy in copies
-            .iter()
-            .filter(|c| !matches!(c.0.role, Role::Trash | Role::Junk))
-        {
-            let kept = one.entry(&copy.2.message_id).or_insert(copy);
-            if copy.0.role == Role::All {
-                *kept = copy;
-            }
-        }
-        let chosen: Vec<(Folder, u32, Entry)> = one.values().map(|c| (*c).clone()).collect();
-        let list = |named: &[(String, String)]| {
+        // A folder of a label added (the inbox, for Undo), to move a copy into where its own
+        // folder's label comes off (`gmail_copies`).
+        let into = adding.iter().find_map(|(id, _)| {
+            folders
+                .iter()
+                .find(|f| matches!(f.role, Role::Label | Role::Inbox) && f.label() == *id)
+        });
+        let removed: Vec<String> = removing.iter().map(|(id, _)| id.clone()).collect();
+        let list = |named: &[(String, String)], but: &str| {
             named
                 .iter()
+                .filter(|(id, _)| id != but)
                 .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        for (folder, uids) in group(&chosen) {
+        let picked = gmail_copies(copies, &removed, into.is_some());
+        // With All Mail hidden, a copy that keeps its folder's label has nowhere to go.
+        let hidden = !folders.iter().any(|f| f.role == Role::All);
+        let stuck =
+            |c: &(Folder, u32, Entry)| c.0.role != Role::All && removed.contains(&c.0.label());
+        if hidden && picked.iter().any(|(c, moves)| !moves && stuck(c)) {
+            bail!(crate::mail::AllMailHidden);
+        }
+        let changed: HashSet<&str> = picked
+            .iter()
+            .map(|(c, _)| c.2.message_id.as_str())
+            .collect();
+        let mut one = Vec::new();
+        for (copy, moves) in picked {
+            if !moves {
+                one.push(copy.clone());
+                continue;
+            }
+            // Gmail takes the label of the folder a copy is read in off only by moving it:
+            // into the added label's folder, its other changes first.
+            let into = into.expect("a folder to move into");
+            let (adds, removes) = (
+                list(&adding, &into.label()),
+                list(&removing, &copy.0.label()),
+            );
+            if !adds.is_empty() {
+                held.store(&copy.0.name, &[copy.1], format!("+X-GM-LABELS ({adds})"));
+            }
+            if !removes.is_empty() {
+                held.store(&copy.0.name, &[copy.1], format!("-X-GM-LABELS ({removes})"));
+            }
+            held.move_to(copy, &into.name);
+        }
+        for (folder, uids) in group(&one) {
             if !adding.is_empty() {
-                held.store(&folder, &uids, format!("+X-GM-LABELS ({})", list(&adding)));
+                held.store(
+                    &folder,
+                    &uids,
+                    format!("+X-GM-LABELS ({})", list(&adding, "")),
+                );
             }
             if !removing.is_empty() {
                 held.store(
                     &folder,
                     &uids,
-                    format!("-X-GM-LABELS ({})", list(&removing)),
+                    format!("-X-GM-LABELS ({})", list(&removing, "")),
                 );
             }
         }
         // The messages' labels, in every copy indexed.
-        let changed: HashSet<&str> = one.keys().copied().collect();
         let mut state = self.state.lock().unwrap();
         for (folder, uid, entry) in copies {
             if !changed.contains(entry.message_id.as_str()) {
@@ -7804,7 +8643,7 @@ impl Client {
     /// IDLE listens, the feed looks at Drafts only every `SLOW_SYNC`, so a draft sent or
     /// discarded stayed in Nimbra's Drafts for up to five minutes after the server let it go.
     fn drafts_changed(&self) {
-        let _ = self.with(true, |connection| {
+        let _ = self.with_beside(true, |connection| {
             if let Some(drafts) = self.folder(connection, Role::Drafts)? {
                 self.sync_folder(connection, &drafts)?;
             }
@@ -7951,7 +8790,7 @@ impl Client {
     fn remove_draft_now(&self, id: &str) -> Result<()> {
         let (folder, validity, uid) = parse_key(id)?;
         let message_id = self.draft_message_id(id);
-        self.with(false, |connection| {
+        self.with_beside(false, |connection| {
             #[cfg(test)]
             Self::cut_by(&self.cut_removal, connection)?;
             let mailbox = Self::select(connection, &folder)?;
@@ -8398,14 +9237,17 @@ impl Client {
     }
 
     /// Puts a message in a folder; its key there (when the server says, or it is found).
+    /// `began` is set once it has a connection to do it on.
     fn append(
         &self,
         role: Role,
         raw: &[u8],
         message_id: &str,
         flags: &[::imap::types::Flag<'static>],
+        began: &std::cell::Cell<Instant>,
     ) -> Result<Option<String>> {
-        self.with(false, |connection| {
+        self.with_beside(false, |connection| {
+            began.set(Instant::now());
             let Some(folder) = self.folder(connection, role)? else {
                 bail!(
                     "This account has no {} folder.",
@@ -8786,6 +9628,8 @@ impl Provider for Client {
             *state = State {
                 reshaped,
                 told: Told::default(),
+                // Snoozes and notes stay, and go by these conversations' ids.
+                numbered: std::mem::take(&mut state.numbered),
                 ..State::default()
             };
         }
@@ -8886,6 +9730,10 @@ impl Provider for Client {
         self.fill_previews();
         self.save_due();
         let mut state = self.state.lock().unwrap();
+        // More changed in this look than the feed holds (`LOG_KEEP`): its first were dropped.
+        if start < state.floor() {
+            return Err(HistoryExpired.into());
+        }
         let mut changes = Changes {
             latest: state.point().to_string(),
             ..Default::default()
@@ -9194,7 +10042,7 @@ impl Provider for Client {
         // Before they are read: what is found after is told in the feed.
         let given = thread_key(id);
         self.state.lock().unwrap().told.ungiven.remove(&given);
-        let copies = self.copies_in(&folders, id);
+        let copies = self.copies_in(&folders, &self.read_as(id));
         if copies.is_empty() {
             bail!(crate::mail::Answered::gone(
                 "That conversation is not here any more."
@@ -9241,6 +10089,7 @@ impl Provider for Client {
         if !is_thread_id(id) {
             bail!("unexpected thread id");
         }
+        let id = &*self.read_as(id);
         let ((copies, numbers), found) = self.with_free(|connection| {
             // A thread's replies are in Sent and Drafts, which the first page did not wait
             // for: indexed now when the feed has not yet.
@@ -9456,39 +10305,20 @@ impl Provider for Client {
 
     /// A message row's id (`mail::message_row_id`) changes that message's copies alone.
     fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
-        let parts: Vec<Result<(&str, Option<&str>)>> = ids.iter().map(|id| row_parts(id)).collect();
-        let threads: Vec<&str> = parts.iter().flatten().map(|(thread, _)| *thread).collect();
-        // Done with a label to add: whether each thread has it already (`gmail_archive`).
-        let labelled = change == Change::Archive && self.gmail_archive().is_some();
-        let copies = if matches!(change, Change::Trash | Change::Spam) || labelled {
-            let looked = self.with(true, |connection| {
-                let folders = self.folders(connection)?;
-                Ok(self.copies_of(&folders, threads.iter().copied()))
-            });
-            match looked {
-                Ok(copies) => copies,
-                Err(error) => {
-                    let mut errors = Errors::new(error);
-                    return ids.iter().map(|_| Err(errors.next())).collect();
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-        let items: Vec<Relabel> = ids
-            .iter()
-            .zip(&parts)
-            .map(|(id, parts)| match parts {
-                Ok((thread, message)) => {
-                    let copies = copies.get(*thread).map_or(&[][..], Vec::as_slice);
-                    let copies = copies_in_place(of_message(copies, *message));
-                    self.relabel_for(thread, *message, change, &copies)
-                }
-                // Refused as it is (`plan_relabel`).
-                Err(_) => Relabel::of(id, &[], &[]),
-            })
-            .collect();
-        self.relabel_all(&items)
+        self.each_asked(ids, |rows| self.change_rows(rows, change))
+    }
+
+    fn threads_now(&self, ids: &[String]) -> HashMap<String, String> {
+        if !self.servers.is_gmail() {
+            let state = self.state.lock().unwrap();
+            let now = ids.iter().map(|id| (id, state.now(id)));
+            return now
+                .filter(|(id, now)| id != now)
+                .map(|(id, now)| (id.clone(), now.to_string()))
+                .collect();
+        }
+        let mut state = self.state.lock().unwrap();
+        state.now_of(ids.iter().map(String::as_str))
     }
 
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
@@ -9550,15 +10380,19 @@ impl Provider for Client {
     }
 
     fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        let asked = Instant::now();
         let extra = self.kept_files(id, outgoing)?;
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
+        let built = Instant::now();
+        let connected = std::cell::Cell::new(built);
         let appended = self.append(
             Role::Drafts,
             &raw,
             &message_id,
             &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
+            &connected,
         );
         let key = match appended {
             // The connection broke or timed out once the draft may have reached the server.
@@ -9571,13 +10405,29 @@ impl Provider for Client {
             saved.truncate(SAVED_DRAFTS_KEPT - 1);
             saved.push_front((key.clone(), message_id.clone()));
         }
+        let stored = Instant::now();
+        crate::mail::stored();
         if let Some(old) = id {
             let _ = self.remove_draft(old);
         }
         self.take_out_left();
         self.take_out_unconfirmed(id, outgoing);
         self.writes.fetch_add(1, Ordering::Relaxed);
+        let removed = Instant::now();
         self.drafts_changed();
+        if asked.elapsed() >= SLOW_SAVE {
+            let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis();
+            eprintln!(
+                "nimbra: a slow draft save ({} KB): its files {} ms, a connection {} ms, \
+                 storing it {} ms, taking the earlier one out {} ms, reading Drafts {} ms",
+                raw.len() / 1024,
+                ms(asked, built),
+                ms(built, connected.get()),
+                ms(connected.get(), stored),
+                ms(stored, removed),
+                removed.elapsed().as_millis(),
+            );
+        }
         let thread_id = parse_key(&key)
             .ok()
             .and_then(|(folder, _, uid)| self.thread_of(&folder, uid))
@@ -9699,54 +10549,11 @@ impl Provider for Client {
 
     /// A message row's id (`mail::message_row_id`) deletes that message's copies alone.
     fn delete_thread(&self, id: &str) -> Result<()> {
-        let (id, message) = row_parts(id)?;
-        let mut touched = HashSet::new();
-        self.with(false, |connection| {
-            let folders = self.folders(connection)?;
-            // As indexed; then, with none in a bin or a bin numbered anew, as the server has
-            // them now.
-            for looked in [false, true] {
-                if looked {
-                    for folder in folders.iter().filter(|f| in_bin(f)) {
-                        self.sync_folder(connection, folder)?;
-                        // Older than the index reaches, as in `reach_back`.
-                        let mut reached = 0;
-                        while reached < REACH_BACK
-                            && binned(&of_message(&self.copies_in(&folders, id), message))
-                                .next()
-                                .is_none()
-                            && self.extend_folder(connection, folder)?
-                        {
-                            reached += MORE;
-                        }
-                    }
-                }
-                let mut held = Held {
-                    numbered: self.numbered(),
-                    ..Default::default()
-                };
-                let copies = of_message(&self.copies_in(&folders, id), message);
-                for copy in binned(&copies) {
-                    held.delete(copy);
-                }
-                if held.deletes.is_empty() {
-                    continue;
-                }
-                match held.send(connection) {
-                    Err(error) if !looked && error.is::<Stale>() => continue,
-                    sent => sent?,
-                }
-                // Every folder it had a copy in: a label's copy goes with it (Bridge).
-                touched.extend(copies.into_iter().map(|c| c.0.name));
-                return Ok(());
-            }
-            bail!(crate::mail::Answered::gone(match message {
-                Some(_) => "That message is not here any more.",
-                None => "That conversation is not here any more.",
-            }))
-        })?;
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.after_change(id, &touched)
+        self.each_asked(&[id.to_string()], |rows| {
+            rows.iter().map(|row| self.delete_row(row)).collect()
+        })
+        .pop()
+        .expect("one result for one thread")
     }
 
     /// From the folders as listed, for `FOLDERS_FRESH`: a folder made, renamed or deleted
@@ -9846,9 +10653,14 @@ impl Provider for Client {
             .collect()
     }
 
-    fn done_is_archive(&self) -> bool {
-        // Gmail's servers list Done from All Mail (`view_folders`).
-        !self.servers.is_gmail()
+    fn done_label(&self) -> Option<String> {
+        // Gmail's servers list Done from All Mail, or the label chosen for it
+        // (`view_folders`).
+        if self.servers.is_gmail() {
+            self.gmail_archive().map(str::to_string)
+        } else {
+            Some("ARCHIVE".to_string())
+        }
     }
 
     fn folders_only(&self) -> bool {
@@ -10000,18 +10812,20 @@ impl Provider for Client {
     }
 
     fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
-        let items: Vec<Relabel> = ids
-            .iter()
-            .map(|id| match row_parts(id) {
-                Ok((thread, message)) => Relabel {
-                    message: message.map(str::to_string),
-                    ..Relabel::of(&self.thread_now(thread), add, remove)
-                },
-                // Refused as it is (`plan_relabel`).
-                Err(_) => Relabel::of(id, add, remove),
-            })
-            .collect();
-        self.relabel_all(&items)
+        self.each_asked(ids, |rows| {
+            let items: Vec<Relabel> = rows
+                .iter()
+                .map(|id| match row_parts(id) {
+                    Ok((thread, message)) => Relabel {
+                        message: message.map(str::to_string),
+                        ..Relabel::of(&self.thread_now(thread), add, remove)
+                    },
+                    // Refused as it is (`plan_relabel`).
+                    Err(_) => Relabel::of(id, add, remove),
+                })
+                .collect();
+            self.relabel_all(&items)
+        })
     }
 
     /// Each folder's STATUS (MESSAGES UNSEEN) (`folder_by_folder`).
@@ -11003,8 +11817,16 @@ impl SlimPart {
             Some(common) => {
                 let kind = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
                 // A picture the message shows (`cid:`), while it fits what the reader
-                // inlines.
-                let picture = kind.starts_with("image/") && other.id.is_some() && size <= *pictures;
+                // inlines. One labelled as a file of no type may be one too, unless it is
+                // attached: Outlook gives its files a Content-ID as well.
+                let attached = common
+                    .disposition
+                    .as_ref()
+                    .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+                let picture = crate::mail::may_be_picture(&kind)
+                    && (kind.starts_with("image/") || !attached)
+                    && other.id.is_some()
+                    && size <= *pictures;
                 if picture {
                     *pictures -= size;
                 }
@@ -11399,6 +12221,37 @@ fn unquoted(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(plain)
+}
+
+/// On Gmail's servers, the copy of each message that `gmail_relabel` changes, out of Trash
+/// and Spam: All Mail's where it is indexed, else one in a folder whose label stays, else
+/// any. With it, whether it is to be moved: Gmail leaves the label of the folder a copy
+/// is read in where a STORE takes it off (the inbox's, with All Mail hidden from IMAP), so
+/// such a copy moves into a folder of a label added (`moves_into`), where there is one.
+fn gmail_copies<'a>(
+    copies: &'a [(Folder, u32, Entry)],
+    removed: &[String],
+    moves_into: bool,
+) -> Vec<(&'a (Folder, u32, Entry), bool)> {
+    let stuck = |c: &(Folder, u32, Entry)| c.0.role != Role::All && removed.contains(&c.0.label());
+    let rank = |c: &(Folder, u32, Entry)| match c.0.role {
+        Role::All => 2,
+        _ if !stuck(c) => 1,
+        _ => 0,
+    };
+    let mut one: BTreeMap<&str, &(Folder, u32, Entry)> = BTreeMap::new();
+    for copy in copies
+        .iter()
+        .filter(|c| !matches!(c.0.role, Role::Trash | Role::Junk))
+    {
+        let kept = one.entry(&copy.2.message_id).or_insert(copy);
+        if rank(copy) > rank(kept) {
+            *kept = copy;
+        }
+    }
+    one.into_values()
+        .map(|copy| (copy, moves_into && stuck(copy)))
+        .collect()
 }
 
 /// A label as X-GM-LABELS takes it in a STORE: `\Inbox` for INBOX, a label by its
@@ -12024,6 +12877,23 @@ fn uid_set(uids: &[u32]) -> String {
     parts.join(",")
 }
 
+/// One result for the rows a change to one id was made to (`Client::each_asked`): what went
+/// wrong, if anything did; that it is gone, only when all of them are.
+fn one_result(results: impl Iterator<Item = Result<()>>) -> Result<()> {
+    let (mut done, mut gone) = (false, None);
+    for result in results {
+        match result {
+            Ok(()) => done = true,
+            Err(error) if crate::mail::is_gone(&error) => gone = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    match gone {
+        Some(error) if !done => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `folder` is its mailbox's Trash or Spam.
 fn in_bin(folder: &Folder) -> bool {
     matches!(folder.role_in_place(), Role::Trash | Role::Junk)
@@ -12212,6 +13082,10 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
     let authenticity = latest
         .filter(|_| !recipient)
         .map_or_else(Default::default, Entry::authenticity);
+    let proof = latest
+        .filter(|_| !recipient)
+        .and_then(|m| m.proof)
+        .unwrap_or_default();
     // Each message from whichever copy has been looked at: any with files is enough; none
     // only once every message has been looked at.
     let looked = |of: fn(&Entry) -> Option<bool>| {
@@ -12230,6 +13104,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         sender_address,
         brand_domain,
         authenticity,
+        proof,
         subject: messages
             .first()
             .map(|m| m.subject.clone())
@@ -12312,7 +13187,8 @@ fn real_message_id(message_id: &str) -> Option<String> {
 /// The id of the thread a message is in, as the listing names it: its first References,
 /// else its In-Reply-To, else its own Message-ID (each as `mime::headers` reads them) is the
 /// thread's root (`thread_id`). For a message read elsewhere than over IMAP (Microsoft
-/// Graph, for push) to name the same thread. Memory only.
+/// Graph, for push) to name the same thread. Memory only. (On Gmail's servers the index
+/// groups by X-GM-THRID instead: `State::gmail_id`.)
 pub fn thread_id_for(references: &[String], in_reply_to: Option<&str>, message_id: &str) -> String {
     thread_id(thread_root_of(references, in_reply_to, message_id))
 }
@@ -12350,6 +13226,12 @@ fn thread_in(group: Option<&str>, root: &str) -> String {
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The id of Gmail's conversation `number` when no message gives it one (`State::gmail_id`):
+/// no Message-ID reads like it.
+fn number_id(group: Option<&str>, number: u64) -> String {
+    thread_in(group, &format!("X-GM-THRID {number}"))
 }
 
 fn is_thread_id(id: &str) -> bool {
@@ -13931,12 +14813,27 @@ fn imap_criteria(
                 .map(|day| format!("{key} {}", day.format("%-d-%b-%Y")))
         };
         Ok(Some(match what {
-            What::Text(text) => format!("TEXT {}", search_text(text)?),
+            // A word whole is one the server finds anyway, with more.
+            What::Text(text) | What::Word(text) => format!("TEXT {}", search_text(text)?),
             What::From(v) => format!("FROM {}", search_text(v)?),
             What::To(v) => format!("TO {}", search_text(v)?),
             What::Cc(v) => format!("CC {}", search_text(v)?),
             What::Bcc(v) => format!("BCC {}", search_text(v)?),
             What::Subject(v) => format!("SUBJECT {}", search_text(v)?),
+            What::List(v) => {
+                let dotted = search_text(&v.replace('@', "."))?;
+                match search_text(v)? {
+                    typed if typed == dotted => format!("HEADER List-Id {typed}"),
+                    typed => format!("OR HEADER List-Id {typed} HEADER List-Id {dotted}"),
+                }
+            }
+            What::DeliveredTo(v) => {
+                let v = search_text(v)?;
+                format!("OR HEADER Delivered-To {v} HEADER X-Original-To {v}")
+            }
+            // IMAP's numbers go no higher than 32 bits.
+            What::Larger(n) => format!("LARGER {}", n.min(&u64::from(u32::MAX))),
+            What::Smaller(n) => format!("SMALLER {}", n.min(&u64::from(u32::MAX))),
             // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
             What::With(address) => {
                 let address = search_text(address)?;
@@ -14084,6 +14981,7 @@ fn with_word(what: &What, word: &str) -> Option<What> {
     let word = word.to_string();
     Some(match what {
         What::Text(_) => What::Text(word),
+        What::Word(_) => What::Word(word),
         What::From(_) => What::From(word),
         What::To(_) => What::To(word),
         What::Cc(_) => What::Cc(word),
@@ -14125,7 +15023,20 @@ fn entry_matches(
             What::To(word) => to(word),
             What::Cc(word) => cc(word),
             What::With(word) => from(word) || to(word) || cc(word),
+            What::Word(word) => {
+                let word = word.to_lowercase();
+                let has = |text: &str| crate::query::has_word(&text.to_lowercase(), &word);
+                let who = |p: &Person| has(&p.name) || has(&p.address);
+                has(&entry.subject)
+                    || has(&entry.snippet)
+                    || std::iter::once(&entry.from)
+                        .chain(&entry.to)
+                        .chain(&entry.cc)
+                        .any(who)
+            }
             What::Subject(word) => has(&entry.subject, word),
+            What::Larger(n) => entry.size.is_some_and(|size| u64::from(size) > *n),
+            What::Smaller(n) => entry.size.is_some_and(|size| u64::from(size) < *n),
             // Never known here.
             What::Bcc(_) | What::Filename(_) => false,
             What::Is(Flag::Unread) => !entry.seen,
@@ -14135,9 +15046,19 @@ fn entry_matches(
             What::Since(when) => day? >= when.day(today)?,
             What::Before(when) => day? < when.day(today)?,
             What::In(Place::Named(name)) => entry.keywords.contains(tags.get(name)?),
-            What::In(_) | What::Gmail(_) => return None,
+            // List and delivery: never reached (`unsure`).
+            What::In(_) | What::List(_) | What::DeliveredTo(_) | What::Gmail(_) => return None,
         })
     };
+    // What only the message's headers or a size not read yet tell: the server's to find.
+    let unsure = |what: &What| match what {
+        What::List(_) | What::DeliveredTo(_) => true,
+        What::Larger(_) | What::Smaller(_) => entry.size.is_none(),
+        _ => false,
+    };
+    if query.terms().any(|t| unsure(&t.what)) {
+        return false;
+    }
     query.groups.iter().all(|group| {
         let answers: Option<Vec<bool>> = group
             .0
@@ -14314,16 +15235,25 @@ impl From<SignedOut> for MayHaveArrived {
 mod dove;
 
 #[cfg(test)]
+mod proof_tests;
+
+#[cfg(test)]
 mod exchange_tests;
 
 #[cfg(test)]
 mod fill_tests;
 
 #[cfg(test)]
+mod gmail_thread_tests;
+
+#[cfg(test)]
 mod keyword_tests;
 
 #[cfg(test)]
 mod step_tests;
+
+#[cfg(test)]
+mod own_tests;
 
 #[cfg(test)]
 mod mail_safety;
@@ -14522,6 +15452,12 @@ mod tests {
                 &tags,
             )
         };
+        assert!(!matches("tesla list:news.example.com"));
+        assert!(!matches("tesla larger:1"));
+        let mut sized = mail.clone();
+        sized.size = Some(5000);
+        let query = Query::parse("tesla larger:1K smaller:5K").unwrap();
+        assert!(entry_matches(&query, &sized, crate::query::today(), &tags));
         for found in [
             "tesla",
             "召回",
@@ -15726,6 +16662,7 @@ mod tests {
     #[test]
     fn unread_messages_count_as_their_threads() {
         let entry = |thread: &str| Entry {
+            gmail_thread: None,
             size: None,
             message_id: format!("<{thread}@x>"),
             thread: thread.into(),
@@ -15740,6 +16677,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: None,
             invite: None,
             labels: None,
@@ -15837,6 +16775,7 @@ mod tests {
     fn what_vanished_leaves_the_index_and_is_in_the_feed() {
         use ::imap::types::UnsolicitedResponse as U;
         let entry = |thread: &str| Entry {
+            gmail_thread: None,
             size: None,
             message_id: format!("<{thread}@x>"),
             thread: thread.into(),
@@ -15851,6 +16790,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: None,
             invite: None,
             labels: None,
@@ -16180,6 +17120,30 @@ mod tests {
         assert!(!is_thread_id("../../etc"));
     }
 
+    #[test]
+    fn list_size_delivered_brackets_are_imap_criteria() {
+        let c = |t: &str| search_criteria(t).unwrap().unwrap();
+        assert_eq!(
+            c("list:news.example.com"),
+            "HEADER List-Id \"news.example.com\""
+        );
+        assert_eq!(
+            c("list:news@example.com"),
+            "OR HEADER List-Id \"news@example.com\" HEADER List-Id \"news.example.com\""
+        );
+        assert_eq!(
+            c("deliveredto:me@x.test"),
+            "OR HEADER Delivered-To \"me@x.test\" HEADER X-Original-To \"me@x.test\""
+        );
+        assert_eq!(c("larger:1M smaller:2M"), "LARGER 1048576 SMALLER 2097152");
+        assert_eq!(c("larger:9G"), "LARGER 4294967295");
+        assert_eq!(c("+cat"), "TEXT \"cat\"");
+        assert_eq!(
+            c("subject:(a b) {c d}"),
+            "SUBJECT \"a\" SUBJECT \"b\" OR TEXT \"c\" TEXT \"d\""
+        );
+    }
+
     /// The criteria for what was typed (`imap_criteria`).
     fn search_criteria_on(text: &str, today: chrono::NaiveDate) -> Result<Option<String>> {
         imap_criteria(&Query::parse(text)?, today, &|_| None)
@@ -16425,7 +17389,7 @@ mod tests {
         // Nothing IMAP can search for: no criteria at all, rather than every message.
         assert_eq!(criteria("category:promotions"), None);
         // A folder named: everything in it (`search_places`).
-        assert_eq!(criteria("label:a larger:5M").as_deref(), Some("ALL"));
+        assert_eq!(criteria("label:a category:social").as_deref(), Some("ALL"));
         // Other words with a colon are still words.
         assert_eq!(criteria("re:").as_deref(), Some("TEXT \"re:\""));
         assert_eq!(
@@ -18318,6 +19282,7 @@ mod tests {
     pub(super) fn entry(id: &str, thread: &str, at: i64, seen: bool) -> Entry {
         Entry {
             size: None,
+            gmail_thread: None,
             message_id: id.into(),
             thread: thread.into(),
             from: Person {
@@ -18334,6 +19299,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: Some(false),
             invite: Some(false),
             labels: None,
@@ -20322,6 +21288,128 @@ mod tests {
         assert!(!row.unread);
     }
 
+    /// On Gmail with All Mail hidden from IMAP, a message only in the inbox is moved into the
+    /// label Done adds: a STORE there leaves `\\Inbox` on it. A copy elsewhere is changed in
+    /// place, as before.
+    #[test]
+    fn gmail_done_moves_an_inbox_copy_when_all_mail_is_hidden() {
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+            shared: None,
+        };
+        let (inbox, kept, all) = (
+            folder("INBOX", Role::Inbox),
+            folder("Google Archive", Role::Label),
+            folder("[Gmail]/All Mail", Role::All),
+        );
+        let copy =
+            |f: &Folder, uid: u32| (f.clone(), uid, entry("<a@x>", "t", i64::from(uid), true));
+        let inbox_only = [copy(&inbox, 1)];
+        let removed = ["INBOX".to_string()];
+        let picked = |copies: &[(Folder, u32, Entry)], into| {
+            gmail_copies(copies, &removed, into)
+                .into_iter()
+                .map(|(c, moves)| (c.0.name.clone(), moves))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picked(&inbox_only, true), [("INBOX".to_string(), true)]);
+        // Nowhere to move it: changed in place, as before.
+        assert_eq!(picked(&inbox_only, false), [("INBOX".to_string(), false)]);
+        // Another copy whose label stays, or All Mail's, is changed instead.
+        let labelled = [copy(&inbox, 1), copy(&kept, 2)];
+        assert_eq!(
+            picked(&labelled, true),
+            [("Google Archive".to_string(), false)]
+        );
+        let shown = [copy(&inbox, 1), copy(&kept, 2), copy(&all, 3)];
+        assert_eq!(
+            picked(&shown, true),
+            [("[Gmail]/All Mail".to_string(), false)]
+        );
+        // Undo: out of the label's folder, back into the inbox.
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        );
+        let moves = |copy: (Folder, u32, Entry), add: &str, remove: &str| {
+            let mut held = Held::default();
+            let folders = [inbox.clone(), kept.clone()];
+            client
+                .gmail_relabel(&mut held, &folders, &[copy], &[add], &[remove])
+                .unwrap();
+            assert!(held.stores.is_empty(), "a move alone does it");
+            held.moves
+        };
+        let way = |from: &Folder, to: &Folder| (from.name.clone(), to.name.clone());
+        let label = kept.label();
+        assert_eq!(
+            moves(copy(&inbox, 1), &label, "INBOX"),
+            [(way(&inbox, &kept), vec![1])]
+        );
+        assert_eq!(
+            moves(copy(&kept, 2), "INBOX", &label),
+            [(way(&kept, &inbox), vec![2])]
+        );
+    }
+
+    /// On Gmail's servers with a label chosen for Archive, Done is that label alone; on
+    /// other servers it is the Archive folder.
+    #[test]
+    fn done_is_the_label_chosen_for_archive_on_gmail() {
+        let client = |servers| {
+            Client::new(
+                String::new(),
+                String::new(),
+                servers,
+                Credential::Password(String::new()),
+            )
+        };
+        let gmail = || client(crate::servers::gmail("ana@gmail.com"));
+        assert_eq!(gmail().done_label(), None);
+        let work = label_id("Work");
+        let chosen = crate::settings::Mailboxes {
+            archive: Some(work.clone()),
+            ..Default::default()
+        };
+        assert_eq!(gmail().with_mailboxes(chosen).done_label(), Some(work));
+        let own = Servers {
+            imap: Server::new("mail.example.com", 993, Security::Tls),
+            smtp: Server::new("mail.example.com", 465, Security::Tls),
+            ..crate::servers::gmail("ana@example.com")
+        };
+        assert_eq!(client(own).done_label().as_deref(), Some("ARCHIVE"));
+    }
+
+    /// On Gmail with All Mail hidden and no label to move into, Done on mail only in the
+    /// inbox says why it can't, rather than seeming to work.
+    #[test]
+    fn gmail_done_with_all_mail_hidden_and_nowhere_to_move_says_so() {
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        );
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+            shared: None,
+        };
+        let inbox = folder("INBOX", Role::Inbox);
+        let copies = [(inbox.clone(), 1, entry("<a@x>", "t", 1, true))];
+        let done = |folders: &[Folder]| {
+            let mut held = Held::default();
+            client.gmail_relabel(&mut held, folders, &copies, &[], &["INBOX"])
+        };
+        let error = done(std::slice::from_ref(&inbox)).unwrap_err();
+        assert!(error.is::<crate::mail::AllMailHidden>());
+        // All Mail shown (its copy not indexed yet): changed as before.
+        assert!(done(&[inbox.clone(), folder("[Gmail]/All Mail", Role::All)]).is_ok());
+    }
+
     /// On Gmail's servers, Done adds the label chosen for Archive; Undo takes it off only
     /// where Done added it.
     #[test]
@@ -20542,6 +21630,48 @@ mod tests {
         reply.has_attachments = Some(false);
         let copies = [(&inbox, &a), (&work, &a_copy), (&inbox, &reply)];
         assert_eq!(summary("t", &copies, false).has_attachments, Some(false));
+    }
+
+    /// Mail indexed before its proof was read goes into the feed only when there is
+    /// something new to learn from it: not all that passed DMARC, learnt from before.
+    #[test]
+    fn older_mail_is_told_of_only_when_its_sender_is_newly_learnt() {
+        use crate::mail::{Authenticity, Proof};
+        let told = |authenticity, proof, arrived_ms| {
+            let mut entry = entry("<a@x>", "t", 1, true);
+            (entry.authenticity, entry.proof) = (authenticity, None);
+            entry.arrived_ms = arrived_ms;
+            let told = entry.prove(proof, Some(9));
+            assert_eq!(entry.proof, Some(proof));
+            assert_eq!(entry.arrived_ms, arrived_ms.or(Some(9)));
+            told
+        };
+        assert!(told(Authenticity::Unknown, Proof::Sender, Some(5)));
+        assert!(!told(Authenticity::Unknown, Proof::Elsewhere, Some(5)));
+        assert!(!told(Authenticity::Pass, Proof::Sender, Some(5)));
+        assert!(told(Authenticity::Pass, Proof::Sender, None));
+        assert!(!told(Authenticity::Fail, Proof::Sender, None));
+    }
+
+    #[test]
+    fn a_rows_proof_is_its_latest_messages_and_never_a_recipients() {
+        use crate::mail::Proof;
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+            shared: None,
+        };
+        let mut first = entry("<a@x>", "t", 1, true);
+        first.proof = Some(Proof::Nothing);
+        let mut latest = entry("<b@x>", "t", 2, true);
+        latest.proof = Some(Proof::Sender);
+        let copies = [(&inbox, &first), (&inbox, &latest)];
+        assert_eq!(summary("t", &copies, false).proof, Proof::Sender);
+        assert_eq!(summary("t", &copies, true).proof, Proof::Unread);
+        // Indexed before it was read: not known until `reprove` reads it.
+        latest.proof = None;
+        let copies = [(&inbox, &first), (&inbox, &latest)];
+        assert_eq!(summary("t", &copies, false).proof, Proof::Unread);
     }
 
     /// Whether the parts' outline of one FETCH answer, as the server sends it, has files.
@@ -23136,6 +24266,56 @@ mod live {
         assert_eq!(c.draft(&second.id).unwrap().subject, "Second");
     }
 
+    /// A draft saves while the connection is busy, without waiting, and is said to be stored
+    /// before the earlier save is taken out.
+    #[test]
+    #[ignore]
+    fn live_xdraft_saves_while_the_connection_is_busy() {
+        let user = format!("xbusy{}@example.org", std::process::id());
+        let c = client(&user);
+        let out = |s: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: s.into(),
+            body: "x".into(),
+            ..Default::default()
+        };
+        let first = c.save_draft(None, &out("First")).unwrap();
+        let other = client(&user);
+        let (told, in_drafts) = std::sync::mpsc::channel();
+        let busy = Duration::from_secs(5);
+        let (asked, saved) = std::thread::scope(|scope| {
+            let (held, holding) = std::sync::mpsc::channel();
+            let c = &c;
+            scope.spawn(move || {
+                c.with(true, |_| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(busy);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            holding.recv().unwrap();
+            let asked = Instant::now();
+            let stored = move || {
+                let count = other.with(true, |x| {
+                    Client::select(x, "Drafts")?;
+                    Ok(x.session.uid_search("ALL")?.len())
+                });
+                told.send(count.unwrap()).unwrap();
+            };
+            let saved =
+                crate::mail::when_stored(stored, || c.save_draft(Some(&first.id), &out("Second")));
+            (asked.elapsed(), saved.unwrap())
+        });
+        assert!(asked < busy, "waited {asked:?}");
+        assert_eq!(in_drafts.try_iter().collect::<Vec<_>>(), [2]);
+        assert!(!saved.thread_id.is_empty());
+        let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        let subjects: Vec<_> = rows.iter().map(|r| r.subject.as_str()).collect();
+        assert_eq!(subjects, ["Second"]);
+        assert_eq!(c.spares.lock().unwrap().len(), 1, "the spare is kept");
+    }
+
     /// Saving while IDLE listens.
     #[test]
     #[ignore]
@@ -24419,6 +25599,46 @@ mod live {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sender_address, user);
+    }
+
+    /// Gmail's list:, deliveredto:, larger:, smaller: and brackets, asked of any server.
+    #[test]
+    #[ignore]
+    fn live_list_delivery_size_and_brackets_are_found() {
+        let user = format!("words{}@example.org", std::process::id());
+        let c = client(&user);
+        let list = "List-Id: Weekly News <news.example.com>\r\n";
+        put(&c, "INBOX", &mail("<w1@x>", "News", list, "Hi"), true);
+        let delivered = "Delivered-To: me+shop@example.org\r\n";
+        put(&c, "INBOX", &mail("<w2@x>", "Order", delivered, "Hi"), true);
+        put(
+            &c,
+            "INBOX",
+            &mail("<w3@x>", "Big", "", &"x".repeat(5000)),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<w4@x>", "Category", "", "a category"),
+            true,
+        );
+        c.threads_page(View::Inbox, None, 20, None).unwrap();
+        let found = |query: &str| {
+            let (rows, _) = c.threads_page(View::Search, Some(query), 20, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(found("list:news@example.com"), ["News"]);
+        assert_eq!(found("deliveredto:me+shop@example.org"), ["Order"]);
+        assert_eq!(found("larger:4K"), ["Big"]);
+        assert_eq!(found("smaller:4K -subject:{news order}"), ["Category"]);
+        assert_eq!(found("subject:(big OR news)"), ["Big", "News"]);
+        assert_eq!(
+            found("{list:news.example.com deliveredto:shop}"),
+            ["News", "Order"]
+        );
     }
 
     /// `has:attachment` as the reader lists files, not as the server's guess at them

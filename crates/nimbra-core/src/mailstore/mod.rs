@@ -281,6 +281,7 @@ impl MailStore {
         refetch_smime(&mut connection)?;
         refetch_openpgp_misread(&mut connection)?;
         refetch_signed_sender(&mut connection)?;
+        refetch_mislabelled_pictures(&mut connection)?;
         tidy(&mut connection)?;
         set_automerge(&connection)?;
         for file in files_of(path) {
@@ -1044,13 +1045,14 @@ impl MailStore {
 
 /// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
 /// of an empty store too.
-const ONCE: [&str; 9] = [
+const ONCE: [&str; 10] = [
     LEFT_SPAM_AND_TRASH,
     MESSAGE_IDS_FILLED,
     HTML_LIMITS_RAISED,
     SMIME_READ,
     OPENPGP_MISREAD,
     SIGNED_SENDER,
+    PICTURES_BY_BYTES,
     INBOX_PROOF_READ,
     DECRYPTED_KEPT,
     QUOTES_INDEXED,
@@ -1546,12 +1548,12 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 /// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
 /// NULL when not known), `message_id` (the latest message's Message-ID, from
 /// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON),
-/// `decrypted` (`Decrypted`, as JSON), `received_ms` (`Summary::received_ms`) and
-/// `arrived_ms` (`Summary::arrived_ms`).
+/// `decrypted` (`Decrypted`, as JSON), `received_ms` (`Summary::received_ms`),
+/// `arrived_ms` (`Summary::arrived_ms`) and `proof` (`Summary::proof`, `proof_text`).
 /// Columns older versions do not name, so the database still opens in them. Rows kept
 /// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know; the Message-ID and people until the row is
-/// listed again. What was decrypted is filled in at once (`keep_decrypted`).
+/// listed again, and the proof until then too. What was decrypted is filled in at once (`keep_decrypted`).
 fn keep_columns(connection: &mut Connection) -> Result<()> {
     for (column, kind) in [
         ("attachments", "INTEGER"),
@@ -1561,6 +1563,7 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
         ("decrypted", "TEXT"),
         ("received_ms", "INTEGER"),
         ("arrived_ms", "INTEGER"),
+        ("proof", "TEXT"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -1771,6 +1774,20 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
     )
 }
 
+/// Set once the threads kept with an embedded picture left out for its label
+/// (`application/octet-stream`, `image/jpg`) are let go: their `cid:` link is still in the
+/// HTML. They are read again, the picture told by its bytes (`mail::picture_type`).
+const PICTURES_BY_BYTES: &str = "refetch_mislabelled_pictures";
+
+fn refetch_mislabelled_pictures(connection: &mut Connection) -> Result<()> {
+    once(
+        connection,
+        PICTURES_BY_BYTES,
+        "DELETE FROM contents
+         WHERE html LIKE '%cid:%' OR CAST(data AS TEXT) LIKE '%cid:%'",
+    )
+}
+
 /// Set once the inbox's threads kept before the checks on where mail came from were kept
 /// with it (`Header::proof` and `on_list`, core 0.1.134) are read again: the scam checks
 /// (`scam::check`) can't weigh a sender they don't know to be proven or not, so the inbox's
@@ -1934,6 +1951,10 @@ const MESSAGES_DUE: &str = "messages_due";
 /// done, and the kept mailboxes still to list. A relist cut short goes on from it.
 const RELIST_DUE: &str = "relist_due";
 
+/// The state key of a sync under way (`network::SyncDue`): the changed threads it has read
+/// so far. One cut short goes on from it.
+const SYNC_DUE: &str = "sync_due";
+
 /// The mailbox a view's messages are kept under when listed one by one
 /// (`Provider::messages_page`), beside its conversations' (`stored_name`): both lists are
 /// kept, each its own rows. `None` where the view is not kept.
@@ -2062,16 +2083,16 @@ struct Mailbox {
     /// It lists messages one by one (`stored_messages_name`): only message rows go in it,
     /// and only conversations' in the others.
     messages: bool,
-    /// Done is the account's Archive folder alone (`DONE_IS_ARCHIVE`).
-    archive_done: bool,
+    /// The one label Done is, where it is one (`DONE_LABEL`).
+    done_label: Option<String>,
 }
 
 impl Mailbox {
     /// A mailbox not kept yet: nothing of it known.
-    fn new(name: &str, view: View, label_id: Option<&str>, archive_done: bool) -> Self {
+    fn new(name: &str, view: View, label_id: Option<&str>, done_label: Option<String>) -> Self {
         Mailbox {
             messages: lists_messages(name),
-            archive_done,
+            done_label,
             name: name.to_string(),
             view,
             label_id: label_id.map(String::from),
@@ -2085,32 +2106,56 @@ impl Mailbox {
 
     fn takes(&self, summary: &Summary) -> bool {
         mail::is_message_row(&summary.id) == self.messages
-            && self
-                .view
-                .takes_on(summary, self.label_id.as_deref(), self.archive_done)
+            && self.view.takes_on(
+                summary,
+                self.label_id.as_deref(),
+                self.done_label.as_deref(),
+            )
     }
 }
 
-/// Set while the account's Done is its Archive folder alone (`Provider::done_is_archive`),
-/// as the connection last said (`note_done`): its kept Done takes no mail filed elsewhere.
+/// The one label the account's Done is, where it is one (`Provider::done_label`), as the
+/// connection last said (`note_done`): its kept Done takes no mail filed elsewhere.
+const DONE_LABEL: &str = "done_label";
+/// What an older version kept instead: whether Done was the Archive folder alone.
 const DONE_IS_ARCHIVE: &str = "done_is_archive";
 
-fn archive_done(db: &Connection) -> Result<bool> {
-    Ok(get_value(db, DONE_IS_ARCHIVE)?.unwrap_or(false))
+fn done_label(db: &Connection) -> Result<Option<String>> {
+    if let Some(label) = get_value::<Option<String>>(db, DONE_LABEL)? {
+        return Ok(label);
+    }
+    let archive = get_value(db, DONE_IS_ARCHIVE)?.unwrap_or(false);
+    Ok(archive.then(|| "ARCHIVE".to_string()))
 }
 
-/// Keeps what the account's Done is (`Provider::done_is_archive`), before anything is
+/// Keeps what the account's Done is (`Provider::done_label`), before anything is
 /// listed in it. When that is new, the kept Done is listed again from the threads kept: a
-/// store kept before took mail filed in any folder. Blocking (disk, only when new).
+/// store kept before took mail filed in any folder. How far down it goes, and the server's
+/// next page, were the other list's: the next `sync` lists it afresh (`RELIST_DUE`).
+/// Blocking (disk, only when new).
 pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
-    let now = client.done_is_archive();
-    if db.read(archive_done)? == now {
+    let now = client.done_label();
+    if db.read(done_label)? == now {
         return Ok(());
     }
     db.write(move |tx| {
-        set_value(tx, DONE_IS_ARCHIVE, &now)?;
+        set_value(tx, DONE_LABEL, &now)?;
+        let mut names = std::collections::BTreeSet::new();
         for kept in mailboxes(tx)?.iter().filter(|m| m.view == View::Done) {
             place_in(tx, kept, &kept_for(tx, kept, None)?)?;
+            set_edge(tx, &kept.name, kept.edge, None, false, false)?;
+            names.insert(kept.name.clone());
+        }
+        // Without a point in the feed, the next sync lists every mailbox again anyway.
+        if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
+            let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
+                network::RelistDue {
+                    point,
+                    names: Default::default(),
+                }
+            });
+            due.names.append(&mut names);
+            set_value(tx, RELIST_DUE, &due)?;
         }
         Ok(())
     })
@@ -2121,7 +2166,7 @@ fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
         "SELECT name, view, label_id, edge_ms, edge_id, next_page, complete, stale, at_window
          FROM mailboxes",
     )?;
-    let archive_done = archive_done(db)?;
+    let done_label = done_label(db)?;
     let all = statement
         .query_map([], |row| {
             let edge = match (row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?) {
@@ -2142,7 +2187,7 @@ fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
                 complete: row.get(6)?,
                 stale: row.get(7)?,
                 at_window: row.get(8)?,
-                archive_done,
+                done_label: done_label.clone(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2183,7 +2228,7 @@ fn insert_mailbox(
         "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
         params![name, view.number() as i64, label_id, now_ms()],
     )?;
-    Ok(Mailbox::new(name, view, label_id, archive_done(tx)?))
+    Ok(Mailbox::new(name, view, label_id, done_label(tx)?))
 }
 
 /// The kept threads a mailbox may take (each still to be asked, `Mailbox::takes`): of its
@@ -2262,7 +2307,7 @@ fn adoption(
     }
     let seen_ms: Option<i64> =
         db.query_row("SELECT max(fetched_ms) FROM threads", [], |r| r.get(0))?;
-    let wanted = Mailbox::new(name, view, label_id, archive_done(db)?);
+    let wanted = Mailbox::new(name, view, label_id, done_label(db)?);
     let members = kept_for(db, &wanted, None)?
         .into_iter()
         .filter(|kept| wanted.takes(&kept.summary))
@@ -2541,7 +2586,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
     t.message_id, t.people, t.decrypted,
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
-    t.received_ms, t.arrived_ms";
+    t.received_ms, t.arrived_ms, t.proof";
 
 /// What `MailStore::kept` asks: how many conversations, their messages, the oldest's time.
 fn kept_sql() -> String {
@@ -2645,6 +2690,25 @@ fn authenticity_of(text: Option<String>) -> mail::Authenticity {
     }
 }
 
+/// How `threads.proof` keeps it (NULL, for rows kept before it was, is `Unread`).
+fn proof_text(proof: mail::Proof) -> Option<&'static str> {
+    match proof {
+        mail::Proof::Sender => Some("sender"),
+        mail::Proof::Elsewhere => Some("elsewhere"),
+        mail::Proof::Nothing => Some("nothing"),
+        mail::Proof::Unread => None,
+    }
+}
+
+fn proof_of(text: Option<String>) -> mail::Proof {
+    match text.as_deref() {
+        Some("sender") => mail::Proof::Sender,
+        Some("elsewhere") => mail::Proof::Elsewhere,
+        Some("nothing") => mail::Proof::Nothing,
+        _ => mail::Proof::Unread,
+    }
+}
+
 /// A thread as kept: its row's summary, and its recipient's name for Sent and Drafts.
 struct Kept {
     rowid: i64,
@@ -2673,6 +2737,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             sender_address: row.get(3)?,
             brand_domain: row.get(4)?,
             authenticity: authenticity_of(row.get(21)?),
+            proof: proof_of(row.get(30)?),
             subject: row.get(7)?,
             snippet: row.get(8)?,
             timestamp_ms: row.get(9)?,
@@ -2738,6 +2803,7 @@ fn read_row(
         listed.sender_address = address;
         listed.brand_domain = None;
         listed.authenticity = mail::Authenticity::Unknown;
+        listed.proof = mail::Proof::Unread;
     }
     if let Some((snippet, count, data, html)) = content
         && snippet == kept.summary.snippet
@@ -2816,7 +2882,7 @@ fn previewed_again(tx: &Transaction, summary: &Summary) -> Result<bool> {
         return Ok(false);
     };
     // Its Done is the Archive folder: an IMAP server's, but Gmail's.
-    if !archive_done(tx)? {
+    if done_label(tx)?.as_deref() != Some("ARCHIVE") {
         return Ok(false);
     }
     let Ok(kept) = serde_json::from_slice::<Content>(&kept) else {
@@ -2871,12 +2937,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite, message_id, people, received_ms, arrived_ms)
+           invite, message_id, people, received_ms, arrived_ms, proof)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19, ?20, ?21, ?22, ?23)
+           ?19, ?20, ?21, ?22, ?23, ?25)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
+           proof = excluded.proof,
            recipient = coalesce(excluded.recipient, recipient),
            recipient_address = coalesce(excluded.recipient_address, recipient_address),
            subject = excluded.subject, snippet = excluded.snippet,
@@ -2942,6 +3009,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             summary.received_ms,
             summary.arrived_ms,
             previewed_again,
+            proof_text(summary.proof),
         ],
         |row| row.get(0),
     )?;
@@ -3506,7 +3574,7 @@ fn kept_query(query: &Query) -> Option<(Found, Query)> {
             })?;
     let words = query
         .terms()
-        .any(|term| matches!(term.what, What::Text(_) | What::With(_)));
+        .any(|term| matches!(term.what, What::Text(_) | What::Word(_) | What::With(_)));
     (!words && query.groups.len() <= SEARCH_WORDS).then(|| {
         let mut rest = query.clone();
         rest.groups.remove(at);
@@ -3531,6 +3599,8 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
     let word = |term: &Term| match &term.what {
         What::Text(text) if !term.not => Some(format!("{}*", quoted(text))),
+        // That word whole: not one it starts.
+        What::Word(text) if !term.not => Some(quoted(text)),
         What::With(address) if !term.not => Some(format!("people : {}", quoted(address))),
         _ => None,
     };
@@ -3559,6 +3629,15 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
                 left_out.push(format!("{}*", quoted(text)));
                 continue;
             }
+            [
+                Term {
+                    not: true,
+                    what: What::Word(text),
+                },
+            ] => {
+                left_out.push(quoted(text));
+                continue;
+            }
             [Term { not: false, what }] => match what {
                 What::From(v) | What::To(v) | What::Cc(v) => {
                     all.push(format!("people : {}*", quoted(v)));
@@ -3566,7 +3645,13 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
                 What::Subject(v) => all.push(format!("subject : {}*", quoted(v))),
                 _ => {}
             },
-            terms if terms.iter().any(|t| matches!(t.what, What::Text(_))) => return None,
+            terms
+                if terms
+                    .iter()
+                    .any(|t| matches!(t.what, What::Text(_) | What::Word(_))) =>
+            {
+                return None;
+            }
             _ => {}
         }
         rest.groups.push(group.clone());

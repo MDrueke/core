@@ -689,6 +689,14 @@ impl Client {
         }
     }
 
+    /// A mailbox's `Scope`: with an archive label chosen, Done is that label's.
+    fn scope(&self, view: View, label_id: Option<&str>) -> Result<Option<Scope>> {
+        match (view.base(), self.archive_label.as_deref()) {
+            (View::Done, Some(label)) => Scope::of(View::Label(0), Some(label)),
+            _ => Scope::of(view, label_id),
+        }
+    }
+
     /// Before Done with an archive label goes out: the threads (by row id, a message's
     /// row standing for its thread) whose listed rows do not have the label yet, for Undo
     /// to take it off them alone. One not listed is taken as without it.
@@ -1787,7 +1795,7 @@ impl Client {
             request = request.query("pageToken", page);
         }
         // Kept on this Mac only.
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok(Listing::default());
         };
         self.send(scope.apply(request, None), None)
@@ -1890,7 +1898,7 @@ impl Client {
         {
             bail!("unexpected thread id");
         }
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok(vec![None; page.len()]);
         };
         let (list, fields) = if messages {
@@ -2049,7 +2057,7 @@ impl Client {
             }
             request = request.query("pageToken", page);
         }
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok((Vec::new(), None));
         };
         let listing: Ids = self.send(scope.apply(request, None), None)?;
@@ -2272,11 +2280,7 @@ impl Client {
             else {
                 continue;
             };
-            let mime = part.mime_type.to_ascii_lowercase();
-            if !matches!(
-                mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            ) {
+            if !crate::mail::may_be_picture(&part.mime_type) {
                 continue;
             }
             if !html.contains(&format!("cid:{cid}")) {
@@ -2291,8 +2295,11 @@ impl Client {
                     .and_then(|att| self.download(message_id, att).ok()),
             };
             let Some(bytes) = bytes else { continue };
+            let Some(mime) = crate::mail::picture_type(&part.mime_type, &bytes) else {
+                continue;
+            };
             // One image too large for what is left skips it, not the smaller ones after it.
-            let _ = crate::mail::inline_image(html, &cid, &mime, &bytes, &mut budget);
+            let _ = crate::mail::inline_image(html, &cid, mime, &bytes, &mut budget);
         }
     }
 
@@ -3390,6 +3397,9 @@ fn send_as_aliases(listing: SendAsListing) -> Vec<Alias> {
 
 /// The app reaches Gmail through the provider interface; each call is the method above.
 impl Provider for Client {
+    fn done_label(&self) -> Option<String> {
+        self.archive_label.clone()
+    }
     fn profile(&self) -> Result<(String, String)> {
         Client::profile(self)
     }
@@ -4630,6 +4640,15 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
                     &crate::mail::Receiver::Gmail,
                 )
             }),
+        proof: last
+            .filter(|_| !recipient)
+            .map_or_else(Default::default, |m| {
+                crate::mail::proof(
+                    m.header("Authentication-Results"),
+                    &address_of(m.header("From")),
+                    &crate::mail::Receiver::Gmail,
+                )
+            }),
         subject: first
             .map(|m| m.header("Subject").trim().to_string())
             .filter(|s| !s.is_empty())
@@ -4975,6 +4994,9 @@ struct RawMessage {
     label_ids: Vec<String>,
     #[serde(default)]
     internal_date: String,
+    /// Its size in bytes, roughly.
+    #[serde(default)]
+    size_estimate: u64,
     payload: Option<Part>,
 }
 
@@ -5029,6 +5051,10 @@ fn message_of(m: &RawMessage) -> Message {
             &crate::mail::Receiver::Gmail,
         ),
         on_list: crate::mail::on_list(Some(m.header("List-Id")), Some(m.header("List-Post"))),
+        list: Some(m.header("List-Id").trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        size: (m.size_estimate > 0).then_some(m.size_estimate),
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),
@@ -6174,6 +6200,22 @@ mod tests {
     }
 
     #[test]
+    fn with_an_archive_label_chosen_done_lists_that_label_alone() {
+        let labels = |client: &Client| {
+            let scope = client.scope(View::Done, None).unwrap().unwrap();
+            (scope.labels, scope.words)
+        };
+        let plain = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into());
+        assert_eq!(labels(&plain).0, Vec::<String>::new());
+        assert!(plain.done_label().is_none());
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some("Label_7"));
+        let client = plain.with_mailboxes(&chosen);
+        assert_eq!(labels(&client), (vec!["Label_7".to_string()], None));
+        assert_eq!(client.done_label().as_deref(), Some("Label_7"));
+    }
+
+    #[test]
     fn done_adds_the_chosen_archive_label_and_undo_takes_it_off() {
         let mut chosen = crate::settings::Mailboxes::default();
         chosen.set(crate::mail::Role::Archive, Some("Label_7"));
@@ -6546,6 +6588,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
@@ -6735,6 +6778,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
@@ -7646,7 +7690,9 @@ mod tests {
         );
         let png = b"\x89PNG\r\n\x1a\npicture";
         let html_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(b"<p>Look</p><img src=\"cid:img1@nimbra\">");
+            .encode(b"<p>Look</p><img src=\"cid:img1@nimbra\"><img src=\"cid:header\">");
+        let gif_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"GIF89a, labelled a file");
         let img_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(png);
         let draft_reply = serde_json::json!({
             "id": "r1234",
@@ -7668,6 +7714,15 @@ mod tests {
                                 {"name": "Content-Disposition", "value": "inline"}
                             ],
                             "body": {"data": img_b64}
+                        },
+                        {
+                            "mimeType": "application/octet-stream",
+                            "filename": "header.gif",
+                            "headers": [
+                                {"name": "Content-ID", "value": "<header>"},
+                                {"name": "Content-Disposition", "value": "inline; filename=\"header.gif\""}
+                            ],
+                            "body": {"data": gif_b64}
                         }
                     ]
                 }
@@ -7684,6 +7739,7 @@ mod tests {
         let html = draft.html.expect("draft html");
         let expected = base64::engine::general_purpose::STANDARD.encode(png);
         assert!(html.contains(&format!("data:image/png;base64,{expected}")));
+        assert!(html.contains("data:image/gif;base64,R0lGODlh"));
         assert!(!html.contains("cid:"));
         assert!(draft.attachments.is_empty());
     }

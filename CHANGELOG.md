@@ -9,14 +9,75 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 - **`Settings::composer_editor`, the editor that writes messages in the desktop app's composer** ([desktop#1068](https://github.com/nimbra-mail/desktop/discussions/1068)). A new public field, like `html_renderer`: `ComposerEditor::Default` (the default, and what an unknown name reads as) leaves the editor to the app; `WebView` (an editing page in the platform's web view) and `Native` (the app's own editor, with no web view) are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out.
 
+## [0.1.141] - 2026-12-29
+
+### Breaking
+
+- `mail::Provider::done_is_archive` is now `done_label`, the one label Done is, where it is one, and `mail::View::takes_on` takes that label instead of a `bool`. The Swift and Kotlin APIs are unchanged.
+
 ### Added
 
+- **`mail::AllMailHidden`** is the error for a change Gmail over IMAP can't make while All Mail is hidden from IMAP and no label is chosen to move the mail into. Done looked like it worked, and the mail stayed in the inbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`mail::when_stored`** calls back as soon as the server has a draft being saved, before an IMAP account takes the earlier save out and reads Drafts again, so an app can say it is saved. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Changed
+
+- **With a label chosen for Archive on Gmail, Done lists that label's mail alone**, as it does with a folder chosen on other servers, instead of every archived conversation. Mail archived without the label is still in All Mail. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **Done on Gmail over IMAP takes mail out of the inbox when All Mail is hidden from IMAP**, where a label is chosen for Archive. Gmail ignored the change and only added the label; the message is now moved into the label's folder, and Undo moves it back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A draft on an IMAP account saves while the account is being checked.** It waited for the check to end, which can take tens of seconds on a slow server; it now goes on a spare connection. A save of 3 seconds or more says in the log where the time went. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Sign-in codes with letters are found.** `codes` (`sign_in_code` in the Swift and Kotlin APIs) took only digits, so a message with "Código de acesso: 4F7A92C1" gave no code. It now also takes 6 to 8 capital letters and digits, some of each, in a sentence or on a line of their own, when they are named as a code to sign in with. Discount, booking, order and parcel codes are left out ([desktop#1602](https://github.com/nimbra-mail/desktop/issues/1602)). Thanks, [alexandrmartins](https://github.com/alexandrmartins), for the report.
+
+## [0.1.140] - 2026-12-29
+
+### Breaking
+
+- `query::What` has `Word`, `List`, `DeliveredTo`, `Larger` and `Smaller`, so an exhaustive `match` on it must take them in, and `mail::Message` has `list` (its List-Id) and `size`, so code that builds a `Message` must fill them.
+
+### Added
+
+- **Brackets in searches and filters.** `( )` keeps words together and `{ }` finds any of them, and a key or a `-` before either goes to each word in it: `subject:(a b)`, `-{a b}`. A search that comes to more than 64 groups is an error. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`list:`, `deliveredto:`, `larger:` (or `size:`), `smaller:` and `+word` on every account**, not only Gmail, and in filters. `+word` is that word whole in kept mail and filters; IMAP and JMAP servers also find words that start with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **Pictures embedded in an email show when their sender labels them wrongly.** A picture inside the message (`cid:`) showed only when it was labelled PNG, JPEG, GIF or WebP, so a biller's logo sent as `application/octet-stream`, or a photo as `image/jpg`, was missing. It is now told by its bytes. Kept mail with a picture left out is fetched again once. Thanks, El_Duderito (Discord), for the report.
+
+## [0.1.139] - 2026-12-29
+
+### Breaking
+
+- `mail::Summary` and `listing::Row` have `proof` (`mail::Proof`, the latest message's), and `scam::teaches` takes it, so code that builds a `Summary` or calls `teaches` must take it in. The Swift and Kotlin APIs are unchanged.
+
+### Fixed
+
+- **Your own replies stay in Sent when you file a conversation (IMAP).** Moving a conversation to a folder, or giving it a label, also put a copy of each reply you had sent in it, and of a draft, into that folder. Only the mail you received goes there now, and the folder still lists the conversation with your replies. Your own message is still filed when it is all that would be: a conversation of nothing else, or one message acted on alone. A copy an earlier version left in a folder stays with its conversation when it moves to another ([desktop#1561](https://github.com/nimbra-mail/desktop/issues/1561)). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Your own replies stay in Sent when a conversation comes back to the inbox (IMAP).** Once a conversation had been moved to a folder or given a label, undoing the move, or bringing it back from Done or a snooze, also put a copy of each reply you had sent in it into the inbox. A message counted as your own only while all its copies were in Sent or Drafts, and the copy in the folder ended that. It now counts as yours with a copy in Sent or Drafts, unless it also arrived: it is in the inbox or Archive, or is addressed to the account. Your own replies are no longer copied into Archive either when a change names it. Thanks, [kurrat](https://github.com/kurrat).
+- **Senders become familiar where the provider writes no DMARC result.** The history of senders (`scam::teaches`) learnt only from mail that passed DMARC, so on a server that records DKIM and SPF but not DMARC, no sender was ever known, and a shop that had written for years still got "You don't usually get email from". Mail that didn't fail now also counts when the account's own provider says DKIM or SPF passed for the From address's organisation (`Proof::Sender`), as DMARC asks. It is not marked verified anywhere else. Over IMAP, mail indexed before is read again once, newest first, a hundred messages of a folder at a look, but not in Sent, Drafts, Trash and Junk ([#422](https://github.com/nimbra-mail/core/issues/422)). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A reply begun in Zoho Mail keeps its signature over the quote.** A draft another app wrote, whose quote has no block of a known kind, was taken as all the user's own words, so a signature went under the quoted message. `composing::draft_parts` now splits it where the reader folds it: what was written, its signature, then the quote. Zoho's "---- On … wrote ----" is folded in the reader too. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Fewer notifications among the newsletters (IMAP, JMAP).** A service that sends its notices as it sends its offers, in bulk, had them all filed in Newsletters. A subject about a transfer, an address to confirm, a sign-in link, a contract signed, a deposit or new terms now puts the message in Notifications, as an order or a receipt does. So does a sender's address made for notices (`notifications@`, `alerts@`, `billing@`, `security@`), which are filed with a list's mail, so they are not Important. A subject that sells still keeps the message in Newsletters. Mail already in the inbox is sorted again once. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.138] - 2026-12-29
+
+### Fixed
+
+- **A sync with many changes finishes.** `mailstore::sync` reads and keeps the changed conversations ten at a time, and one cut short goes on where it stopped. It started over each time, so an account with more changes than one check has the time for (a Gmail account opened after hours away, or held back by Gmail's rate limit) never caught up, and its background download waited behind it.
+
+## [0.1.137] - 2026-12-29
+
+### Added
+
+- **Notes follow their conversations.** `notes::follow` moves the private notes on conversations that have another id now (`Provider::threads_now`, over IMAP) to it, so they stay on their rows. The Swift and Kotlin engines do it at each mailbox refresh; a Rust app calls it after a check.
 - `mail::TooLarge` says that a message is larger than the engine reads, where it was `MayHaveArrived` ("check your connection"). Asking again gives the same.
 
 ### Fixed
 
 - **Gmail conversations over 10 MB open.** They failed as if the connection had, each time. A conversation is now read in one answer up to 32 MB, and past that one message at a time. The background download keeps them too.
 - **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. Once everything else is kept, the fill reads those inbox conversations again, once, newest first. What is kept stays until its new copy is here, so nothing is missing offline meanwhile. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Gmail over IMAP groups conversations as Gmail does**, by its own conversation number (`X-GM-THRID`). They were grouped by the messages' headers, so mail Gmail keeps together, such as notifications with the same subject, was listed as separate conversations, and some it keeps apart as one. Mail indexed before is grouped again once, at the next check. A conversation made of several opens by any id they had, and a change still waiting under one of those ids is made only to the messages it had. Thanks, [quer3q](https://github.com/quer3q).
+- **A look at an IMAP account that changes more than its feed holds** (5000) now expires the feed (`HistoryExpired`), so the lists are read afresh. Its first changes were left out without a word.
 
 ## [0.1.136] - 2026-12-28
 

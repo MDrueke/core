@@ -135,8 +135,14 @@ pub struct Fake {
     pub feed_read: Mutex<Vec<Instant>>,
     /// Reading the change feed fails so while the rest is answered.
     pub feed_fails: Mutex<Option<Failure>>,
+    /// What the change feed says from a point, once, in place of `changes`.
+    pub changes_since: Mutex<HashMap<String, Changes>>,
     /// Reading a thread's row fails (`Busy`) while the rest is answered.
     pub summaries_fail: AtomicBool,
+    /// Reading a thread's row fails (`Busy`) once this many more were read.
+    pub summaries_left: AtomicUsize,
+    /// Every thread whose row was read, in order.
+    pub summaries_read: Mutex<Vec<String>>,
     /// Everything fails as the server saying to slow down (`RateLimited`).
     pub rate_limited: AtomicBool,
     /// Bytes "downloaded" (`Provider::downloaded`): a thousand for each thread read.
@@ -162,8 +168,11 @@ pub struct Fake {
     /// server answers the rest.
     pub busy: AtomicBool,
     /// Done is the Archive folder alone, as on an IMAP server that keeps mail in folders
-    /// (`Provider::done_is_archive`).
+    /// (`Provider::done_label`).
     pub done_is_archive: AtomicBool,
+    /// Done is this label alone, as on Gmail with one chosen for Archive
+    /// (`Provider::done_label`).
+    pub done_label: Mutex<Option<String>>,
     /// The server refuses every message sent (`550`) while it answers the rest.
     pub refuses_sending: AtomicBool,
     /// The server refuses every save of a draft while it answers the rest.
@@ -241,7 +250,10 @@ impl Fake {
             searches_fail: AtomicBool::new(false),
             feed_read: Mutex::new(Vec::new()),
             feed_fails: Mutex::new(None),
+            changes_since: Mutex::new(HashMap::new()),
             summaries_fail: AtomicBool::new(false),
+            summaries_left: AtomicUsize::new(usize::MAX),
+            summaries_read: Mutex::new(Vec::new()),
             rate_limited: AtomicBool::new(false),
             downloaded: AtomicU64::new(0),
             refuses_sending: AtomicBool::new(false),
@@ -258,6 +270,7 @@ impl Fake {
             send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             done_is_archive: AtomicBool::new(false),
+            done_label: Mutex::new(None),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
             keeps_tags: AtomicBool::new(false),
@@ -287,6 +300,7 @@ impl Fake {
             sender_address: format!("{id}@example.com"),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: format!("Subject {id}"),
             snippet: format!("Snippet {id}"),
             timestamp_ms: at,
@@ -546,7 +560,7 @@ impl Fake {
             .filter(|t| match view {
                 View::Search => label_id.is_some_and(|q| self.finds(t, q)),
                 View::Snoozed | View::Reminders | View::Scheduled | View::Screener => false,
-                view => view.takes_on(t, label_id, self.done_is_archive()),
+                view => view.takes_on(t, label_id, self.done_label().as_deref()),
             })
             .cloned()
             .collect();
@@ -595,6 +609,8 @@ impl Fake {
             enforced: false,
             proof: crate::mail::Proof::Unread,
             on_list: false,
+            list: None,
+            size: None,
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
             draft: crate::mail::is_unsent(&summary.labels),
             unread: false,
@@ -620,8 +636,11 @@ fn relabelled(row: &mut Summary, add: &[&str], remove: &[&str]) {
 }
 
 impl Provider for Fake {
-    fn done_is_archive(&self) -> bool {
-        self.done_is_archive.load(Ordering::SeqCst)
+    fn done_label(&self) -> Option<String> {
+        let archive = self.done_is_archive.load(Ordering::SeqCst);
+        locked(&self.done_label)
+            .clone()
+            .or_else(|| archive.then(|| "ARCHIVE".to_string()))
     }
     fn profile(&self) -> Result<(String, String)> {
         self.online()?;
@@ -657,7 +676,8 @@ impl Provider for Fake {
         if start == EXPIRED {
             return Err(HistoryExpired.into());
         }
-        let changes = std::mem::take(&mut *locked(&self.changes));
+        let since = locked(&self.changes_since).remove(start);
+        let changes = since.unwrap_or_else(|| std::mem::take(&mut *locked(&self.changes)));
         let latest = if changes.latest.is_empty() {
             locked(&self.latest).clone()
         } else {
@@ -791,6 +811,12 @@ impl Provider for Fake {
         if self.summaries_fail.load(Ordering::SeqCst) {
             return Err(Busy.into());
         }
+        let left = self.summaries_left.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(Busy.into());
+        }
+        self.summaries_left.store(left - 1, Ordering::SeqCst);
+        locked(&self.summaries_read).push(id.to_string());
         locked(&self.threads)
             .iter()
             .find(|t| t.id == id)

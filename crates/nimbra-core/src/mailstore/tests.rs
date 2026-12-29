@@ -334,6 +334,90 @@ fn a_change_reaches_every_kept_mailbox() {
     remove_db(&db);
 }
 
+/// More changed than one check has the time for: each goes on where the one before stopped,
+/// reading again only what changed since.
+#[test]
+fn a_sync_cut_short_goes_on_where_it_stopped() {
+    let db = MailStore::temp();
+    let fake = inbox(25);
+    page(&*fake, &db, View::Inbox, None, None, 50).unwrap();
+    let all: Vec<String> = (0..25).map(|n| format!("t{n}")).collect();
+    let say = |text: &str| {
+        for thread in fake.threads.lock().unwrap().iter_mut() {
+            thread.snippet = text.into();
+        }
+    };
+    let feed = |latest: &str| {
+        *fake.changes.lock().unwrap() = Changes {
+            latest: latest.into(),
+            threads: all.clone(),
+            new_unread_inbox: vec!["t0".into()],
+            ..Default::default()
+        };
+        fake.summaries_read.lock().unwrap().clear();
+    };
+    let kept = |id: &str| db.thread(id).unwrap().unwrap().preview().to_string();
+    let due = || db.value::<network::SyncDue>(SYNC_DUE).unwrap();
+    say("second");
+    feed("2");
+    fake.summaries_left
+        .store(network::SYNC_STEP + 3, Ordering::SeqCst);
+    assert!(sync(&*fake, &db, &[]).is_err());
+    // The first step is kept, and the feed's point is not moved.
+    assert_eq!(kept("t3"), "second");
+    assert_ne!(kept("t12"), "second");
+    assert_eq!(db.history().unwrap().as_deref(), Some("1"));
+    let left = due().unwrap();
+    assert_eq!((left.read_to.as_str(), left.read.len()), ("2", 10));
+
+    // t3 changed again since, and t4 is gone.
+    say("third");
+    fake.threads.lock().unwrap().retain(|t| t.id != "t4");
+    feed("3");
+    let since = Changes {
+        latest: "4".into(),
+        threads: vec!["t3".into(), "t4".into()],
+        ..Default::default()
+    };
+    fake.changes_since.lock().unwrap().insert("2".into(), since);
+    fake.summaries_left.store(usize::MAX, Ordering::SeqCst);
+    let synced = sync(&*fake, &db, &[]).unwrap();
+    let read = fake.summaries_read.lock().unwrap().clone();
+    let mut again = vec!["t3".to_string(), "t4".to_string()];
+    again.extend(all[10..].iter().cloned());
+    assert_eq!(read, again);
+    assert_eq!((kept("t3"), kept("t24")), ("third".into(), "third".into()));
+    assert_eq!(kept("t0"), "second", "not said to have changed since");
+    assert!(db.thread("t4").unwrap().is_none());
+    // The app is told of all of it, once.
+    assert_eq!((synced.changed.len(), synced.gone), (24, vec!["t4".into()]));
+    assert_eq!(synced.new_unread_inbox, ["t0"]);
+    assert_eq!(db.history().unwrap().as_deref(), Some("4"));
+    assert!(due().is_none());
+    remove_db(&db);
+}
+
+/// The feed cannot say what changed since the cut: all of it is read again.
+#[test]
+fn a_sync_cut_short_reads_all_again_when_its_point_expired() {
+    let db = MailStore::temp();
+    let fake = inbox(12);
+    page(&*fake, &db, View::Inbox, None, None, 50).unwrap();
+    let due = network::SyncDue {
+        point: "1".into(),
+        read_to: EXPIRED.into(),
+        read: [("t0".to_string(), false)].into(),
+    };
+    db.write(move |tx| set_value(tx, SYNC_DUE, &due)).unwrap();
+    changed(&fake, &["t0", "t1"]);
+    let synced = sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(synced.changed, ["t0", "t1"]);
+    assert_eq!(*fake.summaries_read.lock().unwrap(), ["t0", "t1"]);
+    assert!(!synced.relisted);
+    assert_eq!(db.history().unwrap().as_deref(), Some("2"));
+    remove_db(&db);
+}
+
 #[test]
 fn the_sidebar_is_counted_once_a_session_when_the_feed_brings_nothing() {
     let db = MailStore::temp();
@@ -889,6 +973,39 @@ fn messages_kept_under_the_old_html_limits_are_fetched_again_once() {
     drop(db);
     let db = reopen();
     assert!(loaded(&db, "plain"));
+    remove_db(&db);
+}
+
+#[test]
+fn mail_kept_with_a_picture_left_out_is_fetched_again_once() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("plain", &["INBOX"], 1_000), ("cid", &["INBOX"], 2_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    keep_with(&db, &fake, "plain", None);
+    keep_with(&db, &fake, "cid", Some("<img src=\"cid:header\">"));
+    // Kept before the mark, as by an earlier version.
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![PICTURES_BY_BYTES],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let reopen = || MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    let db = reopen();
+    assert!(loaded(&db, "plain"));
+    assert!(!loaded(&db, "cid"));
+    // Once only: one whose picture can't be shown stays kept.
+    keep_with(&db, &fake, "cid", Some("<img src=\"cid:header\">"));
+    db.close();
+    drop(db);
+    let db = reopen();
+    assert!(loaded(&db, "cid"));
     remove_db(&db);
 }
 
@@ -2673,6 +2790,7 @@ fn a_threads_authenticity_is_kept_and_read_back() {
         let mut threads = fake.threads.lock().unwrap();
         threads[0].authenticity = Authenticity::Pass;
         threads[0].brand_domain = Some("example.com".into());
+        threads[0].proof = crate::mail::Proof::Sender;
         threads[1].authenticity = Authenticity::Fail;
     }
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
@@ -2690,6 +2808,14 @@ fn a_threads_authenticity_is_kept_and_read_back() {
         want
     );
     assert_eq!(read(&db.typed("Subject", 10).unwrap()), want);
+    let proofs =
+        |rows: &[Row]| -> Vec<crate::mail::Proof> { rows.iter().map(|r| r.proof).collect() };
+    use crate::mail::Proof;
+    let want_proofs = [Proof::Sender, Proof::Unread, Proof::Unread];
+    assert_eq!(
+        proofs(&db.page(View::Inbox, None, None, 10).unwrap().rows),
+        want_proofs
+    );
     // A row changed through the feed keeps what the server now says.
     fake.offline.store(false, Ordering::SeqCst);
     fake.threads.lock().unwrap()[1].authenticity = Authenticity::Pass;
@@ -2702,9 +2828,11 @@ fn a_threads_authenticity_is_kept_and_read_back() {
     page(&*fake, &db, View::Sent, None, None, 10).unwrap();
     let sent = db.page(View::Sent, None, None, 10).unwrap();
     assert_eq!(sent.rows[0].authenticity, Authenticity::Unknown);
+    assert_eq!(sent.rows[0].proof, Proof::Unread);
     assert_eq!(sent.rows[0].brand_domain, None);
     let inbox = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(inbox.rows[0].authenticity, Authenticity::Pass);
+    assert_eq!(inbox.rows[0].proof, Proof::Sender);
     assert_eq!(inbox.rows[0].brand_domain.as_deref(), Some("example.com"));
     remove_db(&db);
 }
@@ -3954,6 +4082,58 @@ fn mail_filed_in_a_folder_never_joins_a_done_that_is_the_archive_folder() {
     changed(&fake, &["filed", "moved"]);
     sync(&*fake, &db, &[]).unwrap();
     assert_eq!(done(&db), ["arch"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_is_a_chosen_label_takes_only_mail_with_that_label() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("filed", &["Label_7"], 3_000),
+        ("archived", &[], 2_000),
+        ("both", &["Label_1", "Label_7"], 1_000),
+    ]);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    *fake.done_label.lock().unwrap() = Some("Label_7".into());
+    sync(&*fake, &db, &[]).unwrap();
+    let done = |db: &MailStore| ids(&db.page(View::Done, None, None, 10).unwrap().rows);
+    assert_eq!(done(&db), ["filed", "both"]);
+    // Elsewhere, the label comes off one: it leaves Done.
+    fake.relabel("both", &[], &["Label_7"]).unwrap();
+    changed(&fake, &["both"]);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(done(&db), ["filed"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_was_a_chosen_label_lists_all_archived_mail_once_none_is_chosen() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("filed", &["Label_7"], 3_000),
+        ("other", &["Label_1"], 2_000),
+        ("archived", &[], 1_000),
+    ]);
+    let choose = |label: Option<&str>| {
+        *fake.done_label.lock().unwrap() = label.map(String::from);
+        sync(&*fake, &db, &[]).unwrap();
+        ids(&page(&*fake, &db, View::Done, None, None, 10).unwrap().rows)
+    };
+    // The whole of it is kept, and it is one conversation: the others were never listed.
+    assert_eq!(choose(Some("Label_7")), ["filed"]);
+    assert_eq!(choose(Some("Label_1")), ["other"]);
+    assert_eq!(choose(None), ["filed", "other", "archived"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_store_from_an_older_version_knows_its_done_was_the_archive_folder() {
+    let db = MailStore::temp();
+    let label = |db: &MailStore| db.read(super::done_label).unwrap();
+    assert_eq!(label(&db), None);
+    db.write(|tx| super::set_value(tx, super::DONE_IS_ARCHIVE, &true))
+        .unwrap();
+    assert_eq!(label(&db).as_deref(), Some("ARCHIVE"));
     remove_db(&db);
 }
 

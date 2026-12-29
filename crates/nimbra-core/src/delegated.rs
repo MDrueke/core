@@ -581,6 +581,10 @@ impl Provider for Delegated {
         self.own.downloaded()
     }
 
+    fn threads_now(&self, ids: &[String]) -> HashMap<String, String> {
+        self.own.threads_now(ids)
+    }
+
     fn messages_page(
         &self,
         view: View,
@@ -865,8 +869,8 @@ impl Provider for Delegated {
     fn folders_only(&self) -> bool {
         self.own.folders_only()
     }
-    fn done_is_archive(&self) -> bool {
-        self.own.done_is_archive()
+    fn done_label(&self) -> Option<String> {
+        self.own.done_label()
     }
     fn keeps_tags(&self) -> bool {
         self.own.keeps_tags()
