@@ -485,6 +485,23 @@ impl std::fmt::Display for OtherMailbox {
 
 impl std::error::Error for OtherMailbox {}
 
+/// On Gmail over IMAP with All Mail hidden from IMAP: a label can't come off mail whose
+/// only copy is in that label's own folder (the inbox's, for Done), as Gmail ignores that,
+/// and there is no folder to move it into. Not made; nothing was changed.
+#[derive(Debug)]
+pub struct AllMailHidden;
+
+impl std::fmt::Display for AllMailHidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Gmail can't take mail out of a mailbox while All Mail is hidden from IMAP. In \
+             Gmail's settings, under Labels, turn on Show in IMAP for All Mail.",
+        )
+    }
+}
+
+impl std::error::Error for AllMailHidden {}
+
 /// Not made, and worth making again later by itself: the server could not be reached
 /// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
 pub fn retry_later(error: &anyhow::Error) -> bool {

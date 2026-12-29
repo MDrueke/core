@@ -8521,6 +8521,13 @@ impl Client {
                 .join(" ")
         };
         let picked = gmail_copies(copies, &removed, into.is_some());
+        // With All Mail hidden, a copy that keeps its folder's label has nowhere to go.
+        let hidden = !folders.iter().any(|f| f.role == Role::All);
+        let stuck =
+            |c: &(Folder, u32, Entry)| c.0.role != Role::All && removed.contains(&c.0.label());
+        if hidden && picked.iter().any(|(c, moves)| !moves && stuck(c)) {
+            bail!(crate::mail::AllMailHidden);
+        }
         let changed: HashSet<&str> = picked
             .iter()
             .map(|(c, _)| c.2.message_id.as_str())
@@ -21272,6 +21279,33 @@ mod tests {
             moves(copy(&kept, 2), "INBOX", &label),
             [(way(&kept, &inbox), vec![2])]
         );
+    }
+
+    /// On Gmail with All Mail hidden and no label to move into, Done on mail only in the
+    /// inbox says why it can't, rather than seeming to work.
+    #[test]
+    fn gmail_done_with_all_mail_hidden_and_nowhere_to_move_says_so() {
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        );
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+            shared: None,
+        };
+        let inbox = folder("INBOX", Role::Inbox);
+        let copies = [(inbox.clone(), 1, entry("<a@x>", "t", 1, true))];
+        let done = |folders: &[Folder]| {
+            let mut held = Held::default();
+            client.gmail_relabel(&mut held, folders, &copies, &[], &["INBOX"])
+        };
+        let error = done(std::slice::from_ref(&inbox)).unwrap_err();
+        assert!(error.is::<crate::mail::AllMailHidden>());
+        // All Mail shown (its copy not indexed yet): changed as before.
+        assert!(done(&[inbox.clone(), folder("[Gmail]/All Mail", Role::All)]).is_ok());
     }
 
     /// On Gmail's servers, Done adds the label chosen for Archive; Undo takes it off only
