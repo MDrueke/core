@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.140] - 2026-12-29
+
 ### Breaking
 
 - `query::What` has `Word`, `List`, `DeliveredTo`, `Larger` and `Smaller`, so an exhaustive `match` on it must take them in, and `mail::Message` has `list` (its List-Id) and `size`, so code that builds a `Message` must fill them.
