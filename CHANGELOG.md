@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.139] - 2026-12-29
+
 ### Breaking
 
 - `mail::Summary` and `listing::Row` have `proof` (`mail::Proof`, the latest message's), and `scam::teaches` takes it, so code that builds a `Summary` or calls `teaches` must take it in. The Swift and Kotlin APIs are unchanged.
