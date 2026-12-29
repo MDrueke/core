@@ -8504,38 +8504,65 @@ impl Client {
         if adding.is_empty() && removing.is_empty() {
             return Ok(());
         }
-        let mut one: BTreeMap<&str, &(Folder, u32, Entry)> = BTreeMap::new();
-        for copy in copies
-            .iter()
-            .filter(|c| !matches!(c.0.role, Role::Trash | Role::Junk))
-        {
-            let kept = one.entry(&copy.2.message_id).or_insert(copy);
-            if copy.0.role == Role::All {
-                *kept = copy;
-            }
-        }
-        let chosen: Vec<(Folder, u32, Entry)> = one.values().map(|c| (*c).clone()).collect();
-        let list = |named: &[(String, String)]| {
+        // A folder of a label added (the inbox, for Undo), to move a copy into where its own
+        // folder's label comes off (`gmail_copies`).
+        let into = adding.iter().find_map(|(id, _)| {
+            folders
+                .iter()
+                .find(|f| matches!(f.role, Role::Label | Role::Inbox) && f.label() == *id)
+        });
+        let removed: Vec<String> = removing.iter().map(|(id, _)| id.clone()).collect();
+        let list = |named: &[(String, String)], but: &str| {
             named
                 .iter()
+                .filter(|(id, _)| id != but)
                 .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        for (folder, uids) in group(&chosen) {
+        let picked = gmail_copies(copies, &removed, into.is_some());
+        let changed: HashSet<&str> = picked
+            .iter()
+            .map(|(c, _)| c.2.message_id.as_str())
+            .collect();
+        let mut one = Vec::new();
+        for (copy, moves) in picked {
+            if !moves {
+                one.push(copy.clone());
+                continue;
+            }
+            // Gmail takes the label of the folder a copy is read in off only by moving it:
+            // into the added label's folder, its other changes first.
+            let into = into.expect("a folder to move into");
+            let (adds, removes) = (
+                list(&adding, &into.label()),
+                list(&removing, &copy.0.label()),
+            );
+            if !adds.is_empty() {
+                held.store(&copy.0.name, &[copy.1], format!("+X-GM-LABELS ({adds})"));
+            }
+            if !removes.is_empty() {
+                held.store(&copy.0.name, &[copy.1], format!("-X-GM-LABELS ({removes})"));
+            }
+            held.move_to(copy, &into.name);
+        }
+        for (folder, uids) in group(&one) {
             if !adding.is_empty() {
-                held.store(&folder, &uids, format!("+X-GM-LABELS ({})", list(&adding)));
+                held.store(
+                    &folder,
+                    &uids,
+                    format!("+X-GM-LABELS ({})", list(&adding, "")),
+                );
             }
             if !removing.is_empty() {
                 held.store(
                     &folder,
                     &uids,
-                    format!("-X-GM-LABELS ({})", list(&removing)),
+                    format!("-X-GM-LABELS ({})", list(&removing, "")),
                 );
             }
         }
         // The messages' labels, in every copy indexed.
-        let changed: HashSet<&str> = one.keys().copied().collect();
         let mut state = self.state.lock().unwrap();
         for (folder, uid, entry) in copies {
             if !changed.contains(entry.message_id.as_str()) {
@@ -12113,6 +12140,37 @@ fn unquoted(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(plain)
+}
+
+/// On Gmail's servers, the copy of each message that `gmail_relabel` changes, out of Trash
+/// and Spam: All Mail's where it is indexed, else one in a folder whose label stays, else
+/// any. With it, whether it is to be moved: Gmail leaves the label of the folder a copy
+/// is read in where a STORE takes it off (the inbox's, with All Mail hidden from IMAP), so
+/// such a copy moves into a folder of a label added (`moves_into`), where there is one.
+fn gmail_copies<'a>(
+    copies: &'a [(Folder, u32, Entry)],
+    removed: &[String],
+    moves_into: bool,
+) -> Vec<(&'a (Folder, u32, Entry), bool)> {
+    let stuck = |c: &(Folder, u32, Entry)| c.0.role != Role::All && removed.contains(&c.0.label());
+    let rank = |c: &(Folder, u32, Entry)| match c.0.role {
+        Role::All => 2,
+        _ if !stuck(c) => 1,
+        _ => 0,
+    };
+    let mut one: BTreeMap<&str, &(Folder, u32, Entry)> = BTreeMap::new();
+    for copy in copies
+        .iter()
+        .filter(|c| !matches!(c.0.role, Role::Trash | Role::Junk))
+    {
+        let kept = one.entry(&copy.2.message_id).or_insert(copy);
+        if rank(copy) > rank(kept) {
+            *kept = copy;
+        }
+    }
+    one.into_values()
+        .map(|copy| (copy, moves_into && stuck(copy)))
+        .collect()
 }
 
 /// A label as X-GM-LABELS takes it in a STORE: `\Inbox` for INBOX, a label by its
@@ -21147,6 +21205,73 @@ mod tests {
         let row = summary("t", &[(&all, &own)], false);
         assert!(!gmail_done(&row));
         assert!(!row.unread);
+    }
+
+    /// On Gmail with All Mail hidden from IMAP, a message only in the inbox is moved into the
+    /// label Done adds: a STORE there leaves `\\Inbox` on it. A copy elsewhere is changed in
+    /// place, as before.
+    #[test]
+    fn gmail_done_moves_an_inbox_copy_when_all_mail_is_hidden() {
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+            shared: None,
+        };
+        let (inbox, kept, all) = (
+            folder("INBOX", Role::Inbox),
+            folder("Google Archive", Role::Label),
+            folder("[Gmail]/All Mail", Role::All),
+        );
+        let copy =
+            |f: &Folder, uid: u32| (f.clone(), uid, entry("<a@x>", "t", i64::from(uid), true));
+        let inbox_only = [copy(&inbox, 1)];
+        let removed = ["INBOX".to_string()];
+        let picked = |copies: &[(Folder, u32, Entry)], into| {
+            gmail_copies(copies, &removed, into)
+                .into_iter()
+                .map(|(c, moves)| (c.0.name.clone(), moves))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picked(&inbox_only, true), [("INBOX".to_string(), true)]);
+        // Nowhere to move it: changed in place, as before.
+        assert_eq!(picked(&inbox_only, false), [("INBOX".to_string(), false)]);
+        // Another copy whose label stays, or All Mail's, is changed instead.
+        let labelled = [copy(&inbox, 1), copy(&kept, 2)];
+        assert_eq!(
+            picked(&labelled, true),
+            [("Google Archive".to_string(), false)]
+        );
+        let shown = [copy(&inbox, 1), copy(&kept, 2), copy(&all, 3)];
+        assert_eq!(
+            picked(&shown, true),
+            [("[Gmail]/All Mail".to_string(), false)]
+        );
+        // Undo: out of the label's folder, back into the inbox.
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        );
+        let moves = |copy: (Folder, u32, Entry), add: &str, remove: &str| {
+            let mut held = Held::default();
+            let folders = [inbox.clone(), kept.clone()];
+            client
+                .gmail_relabel(&mut held, &folders, &[copy], &[add], &[remove])
+                .unwrap();
+            assert!(held.stores.is_empty(), "a move alone does it");
+            held.moves
+        };
+        let way = |from: &Folder, to: &Folder| (from.name.clone(), to.name.clone());
+        let label = kept.label();
+        assert_eq!(
+            moves(copy(&inbox, 1), &label, "INBOX"),
+            [(way(&inbox, &kept), vec![1])]
+        );
+        assert_eq!(
+            moves(copy(&kept, 2), "INBOX", &label),
+            [(way(&kept, &inbox), vec![2])]
+        );
     }
 
     /// On Gmail's servers, Done adds the label chosen for Archive; Undo takes it off only

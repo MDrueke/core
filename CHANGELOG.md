@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **Done on Gmail over IMAP takes mail out of the inbox when All Mail is hidden from IMAP**, where a label is chosen for Archive. Gmail ignored the change and only added the label; the message is now moved into the label's folder, and Undo moves it back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.140] - 2026-12-29
 
 ### Breaking
