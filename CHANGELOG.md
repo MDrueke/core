@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.137] - 2026-12-29
+
 ### Added
 
 - **Notes follow their conversations.** `notes::follow` moves the private notes on conversations that have another id now (`Provider::threads_now`, over IMAP) to it, so they stay on their rows. The Swift and Kotlin engines do it at each mailbox refresh; a Rust app calls it after a check.
