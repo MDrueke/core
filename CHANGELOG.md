@@ -9,14 +9,25 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 - **`Settings::composer_editor`, the editor that writes messages in the desktop app's composer** ([desktop#1068](https://github.com/nimbra-mail/desktop/discussions/1068)). A new public field, like `html_renderer`: `ComposerEditor::Default` (the default, and what an unknown name reads as) leaves the editor to the app; `WebView` (an editing page in the platform's web view) and `Native` (the app's own editor, with no web view) are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out.
 
+## [0.1.138] - 2026-12-29
+
+### Fixed
+
+- **A sync with many changes finishes.** `mailstore::sync` reads and keeps the changed conversations ten at a time, and one cut short goes on where it stopped. It started over each time, so an account with more changes than one check has the time for (a Gmail account opened after hours away, or held back by Gmail's rate limit) never caught up, and its background download waited behind it.
+
+## [0.1.137] - 2026-12-29
+
 ### Added
 
+- **Notes follow their conversations.** `notes::follow` moves the private notes on conversations that have another id now (`Provider::threads_now`, over IMAP) to it, so they stay on their rows. The Swift and Kotlin engines do it at each mailbox refresh; a Rust app calls it after a check.
 - `mail::TooLarge` says that a message is larger than the engine reads, where it was `MayHaveArrived` ("check your connection"). Asking again gives the same.
 
 ### Fixed
 
 - **Gmail conversations over 10 MB open.** They failed as if the connection had, each time. A conversation is now read in one answer up to 32 MB, and past that one message at a time. The background download keeps them too.
 - **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. Once everything else is kept, the fill reads those inbox conversations again, once, newest first. What is kept stays until its new copy is here, so nothing is missing offline meanwhile. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Gmail over IMAP groups conversations as Gmail does**, by its own conversation number (`X-GM-THRID`). They were grouped by the messages' headers, so mail Gmail keeps together, such as notifications with the same subject, was listed as separate conversations, and some it keeps apart as one. Mail indexed before is grouped again once, at the next check. A conversation made of several opens by any id they had, and a change still waiting under one of those ids is made only to the messages it had. Thanks, [quer3q](https://github.com/quer3q).
+- **A look at an IMAP account that changes more than its feed holds** (5000) now expires the feed (`HistoryExpired`), so the lists are read afresh. Its first changes were left out without a word.
 
 ## [0.1.136] - 2026-12-28
 
