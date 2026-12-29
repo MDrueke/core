@@ -605,6 +605,8 @@ impl Fake {
             enforced: false,
             proof: crate::mail::Proof::Unread,
             on_list: false,
+            list: None,
+            size: None,
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
             draft: crate::mail::is_unsent(&summary.labels),
             unread: false,

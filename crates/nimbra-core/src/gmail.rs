@@ -4984,6 +4984,9 @@ struct RawMessage {
     label_ids: Vec<String>,
     #[serde(default)]
     internal_date: String,
+    /// Its size in bytes, roughly.
+    #[serde(default)]
+    size_estimate: u64,
     payload: Option<Part>,
 }
 
@@ -5038,6 +5041,10 @@ fn message_of(m: &RawMessage) -> Message {
             &crate::mail::Receiver::Gmail,
         ),
         on_list: crate::mail::on_list(Some(m.header("List-Id")), Some(m.header("List-Post"))),
+        list: Some(m.header("List-Id").trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        size: (m.size_estimate > 0).then_some(m.size_estimate),
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),

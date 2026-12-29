@@ -2821,6 +2821,11 @@ pub struct Message {
     pub proof: Proof,
     /// Sent through a mailing list (`on_list`).
     pub on_list: bool,
+    /// Its List-Id header, for `list:`; `None` without one.
+    pub list: Option<String>,
+    /// Its size in bytes, as the provider says (Gmail's estimate) or as downloaded with
+    /// the files left out added back; `None` when not known.
+    pub size: Option<u64>,
     /// The account's own copy of what the user wrote: Gmail labels it `SENT` or `DRAFT`,
     /// or over IMAP a copy of it is in the Sent or Drafts mailbox. Mail that arrived, mail
     /// to self as received, and anything not known is false, so the account's picture shows

@@ -4,6 +4,15 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `query::What` has `Word`, `List`, `DeliveredTo`, `Larger` and `Smaller`, so an exhaustive `match` on it must take them in, and `mail::Message` has `list` (its List-Id) and `size`, so code that builds a `Message` must fill them.
+
+### Added
+
+- **Brackets in searches and filters.** `( )` keeps words together and `{ }` finds any of them, and a key or a `-` before either goes to each word in it: `subject:(a b)`, `-{a b}`. A search that comes to more than 64 groups is an error. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`list:`, `deliveredto:`, `larger:` (or `size:`), `smaller:` and `+word` on every account**, not only Gmail, and in filters. `+word` is that word whole in kept mail and filters; IMAP and JMAP servers also find words that start with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.139] - 2026-12-29
 
 ### Breaking

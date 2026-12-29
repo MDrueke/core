@@ -88,6 +88,8 @@ pub fn message(
             header_raw(&parsed, "List-Id"),
             header_raw(&parsed, "List-Post"),
         ),
+        list: header_raw(&parsed, "List-Id").map(|v| v.trim().to_string()),
+        size: Some(raw.len() as u64 + own_parts(&parsed).filter_map(|p| left_out(&p)).sum::<u64>()),
         // The backend says: Gmail by its labels, IMAP by the mailbox it is in.
         own_copy: false,
         draft: false,
