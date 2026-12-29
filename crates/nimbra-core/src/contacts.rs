@@ -864,7 +864,7 @@ impl<P: Provider> Learning<P> {
             rows.iter()
                 .filter(|row| {
                     row.brand_domain.is_some()
-                        || crate::scam::teaches(&row.sender_address, row.authenticity)
+                        || crate::scam::teaches(&row.sender_address, row.authenticity, row.proof)
                 })
                 .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
                 // By when the server took it in: the message's own date is the sender's to
@@ -1439,6 +1439,32 @@ mod tests {
         assert!(once == expected);
     }
 
+    /// Where the provider writes no DMARC result, DKIM or SPF passing for the sender's own
+    /// organisation is what makes mail count (`scam::teaches`); never mail that failed.
+    #[test]
+    fn mail_the_provider_proves_teaches_without_a_dmarc_result() {
+        let heard = |authenticity, proof| {
+            let client = Learning {
+                inner: Fake::default(),
+                contacts: Arc::new(Contacts::new("me@example.com")),
+            };
+            let mut row = row();
+            row.sender_address = "info@news.shop.com".into();
+            row.authenticity = authenticity;
+            row.proof = proof;
+            row.arrived_ms = Some(20 * DAY);
+            let before = client.contacts.senders();
+            client.rows(std::slice::from_ref(&row), false);
+            client.contacts.senders() != before
+        };
+        use mail::{Authenticity, Proof};
+        assert!(heard(Authenticity::Unknown, Proof::Sender));
+        assert!(heard(Authenticity::Pass, Proof::Unread));
+        assert!(!heard(Authenticity::Unknown, Proof::Elsewhere));
+        assert!(!heard(Authenticity::Unknown, Proof::Unread));
+        assert!(!heard(Authenticity::Fail, Proof::Sender));
+    }
+
     #[test]
     fn reporting_a_forged_message_leaves_the_real_sender_alone() {
         let contacts = Contacts::new("me@example.com");
@@ -1457,6 +1483,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,

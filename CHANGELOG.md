@@ -4,9 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `mail::Summary` and `listing::Row` have `proof` (`mail::Proof`, the latest message's), and `scam::teaches` takes it, so code that builds a `Summary` or calls `teaches` must take it in. The Swift and Kotlin APIs are unchanged.
+
 ### Fixed
 
 - **Your own replies stay in Sent when a conversation comes back to the inbox (IMAP).** Once a conversation had been moved to a folder or given a label, undoing the move, or bringing it back from Done or a snooze, also put a copy of each reply you had sent in it into the inbox. A message counted as your own only while all its copies were in Sent or Drafts, and the copy in the folder ended that. It now counts as yours with a copy in Sent or Drafts, unless it also arrived: it is in the inbox or Archive, or is addressed to the account. Your own replies are no longer copied into Archive either when a change names it. Thanks, [kurrat](https://github.com/kurrat).
+- **Senders become familiar where the provider writes no DMARC result.** The history of senders (`scam::teaches`) learnt only from mail that passed DMARC, so on a server that records DKIM and SPF but not DMARC, no sender was ever known, and a shop that had written for years still got "You don't usually get email from". Mail that didn't fail now also counts when the account's own provider says DKIM or SPF passed for the From address's organisation (`Proof::Sender`), as DMARC asks. It is not marked verified anywhere else. Over IMAP, mail indexed before is read again once, newest first, a hundred messages of a folder at a look, but not in Sent, Drafts, Trash and Junk ([#422](https://github.com/nimbra-mail/core/issues/422)). Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.138] - 2026-12-29
 

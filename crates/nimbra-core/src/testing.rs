@@ -296,6 +296,7 @@ impl Fake {
             sender_address: format!("{id}@example.com"),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: format!("Subject {id}"),
             snippet: format!("Snippet {id}"),
             timestamp_ms: at,

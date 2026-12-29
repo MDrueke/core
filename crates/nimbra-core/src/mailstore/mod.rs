@@ -1546,12 +1546,12 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 /// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
 /// NULL when not known), `message_id` (the latest message's Message-ID, from
 /// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON),
-/// `decrypted` (`Decrypted`, as JSON), `received_ms` (`Summary::received_ms`) and
-/// `arrived_ms` (`Summary::arrived_ms`).
+/// `decrypted` (`Decrypted`, as JSON), `received_ms` (`Summary::received_ms`),
+/// `arrived_ms` (`Summary::arrived_ms`) and `proof` (`Summary::proof`, `proof_text`).
 /// Columns older versions do not name, so the database still opens in them. Rows kept
 /// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know; the Message-ID and people until the row is
-/// listed again. What was decrypted is filled in at once (`keep_decrypted`).
+/// listed again, and the proof until then too. What was decrypted is filled in at once (`keep_decrypted`).
 fn keep_columns(connection: &mut Connection) -> Result<()> {
     for (column, kind) in [
         ("attachments", "INTEGER"),
@@ -1561,6 +1561,7 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
         ("decrypted", "TEXT"),
         ("received_ms", "INTEGER"),
         ("arrived_ms", "INTEGER"),
+        ("proof", "TEXT"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -2545,7 +2546,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
     t.message_id, t.people, t.decrypted,
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
-    t.received_ms, t.arrived_ms";
+    t.received_ms, t.arrived_ms, t.proof";
 
 /// What `MailStore::kept` asks: how many conversations, their messages, the oldest's time.
 fn kept_sql() -> String {
@@ -2649,6 +2650,25 @@ fn authenticity_of(text: Option<String>) -> mail::Authenticity {
     }
 }
 
+/// How `threads.proof` keeps it (NULL, for rows kept before it was, is `Unread`).
+fn proof_text(proof: mail::Proof) -> Option<&'static str> {
+    match proof {
+        mail::Proof::Sender => Some("sender"),
+        mail::Proof::Elsewhere => Some("elsewhere"),
+        mail::Proof::Nothing => Some("nothing"),
+        mail::Proof::Unread => None,
+    }
+}
+
+fn proof_of(text: Option<String>) -> mail::Proof {
+    match text.as_deref() {
+        Some("sender") => mail::Proof::Sender,
+        Some("elsewhere") => mail::Proof::Elsewhere,
+        Some("nothing") => mail::Proof::Nothing,
+        _ => mail::Proof::Unread,
+    }
+}
+
 /// A thread as kept: its row's summary, and its recipient's name for Sent and Drafts.
 struct Kept {
     rowid: i64,
@@ -2677,6 +2697,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             sender_address: row.get(3)?,
             brand_domain: row.get(4)?,
             authenticity: authenticity_of(row.get(21)?),
+            proof: proof_of(row.get(30)?),
             subject: row.get(7)?,
             snippet: row.get(8)?,
             timestamp_ms: row.get(9)?,
@@ -2742,6 +2763,7 @@ fn read_row(
         listed.sender_address = address;
         listed.brand_domain = None;
         listed.authenticity = mail::Authenticity::Unknown;
+        listed.proof = mail::Proof::Unread;
     }
     if let Some((snippet, count, data, html)) = content
         && snippet == kept.summary.snippet
@@ -2875,12 +2897,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite, message_id, people, received_ms, arrived_ms)
+           invite, message_id, people, received_ms, arrived_ms, proof)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19, ?20, ?21, ?22, ?23)
+           ?19, ?20, ?21, ?22, ?23, ?25)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
+           proof = excluded.proof,
            recipient = coalesce(excluded.recipient, recipient),
            recipient_address = coalesce(excluded.recipient_address, recipient_address),
            subject = excluded.subject, snippet = excluded.snippet,
@@ -2946,6 +2969,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             summary.received_ms,
             summary.arrived_ms,
             previewed_again,
+            proof_text(summary.proof),
         ],
         |row| row.get(0),
     )?;

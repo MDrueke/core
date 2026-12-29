@@ -320,6 +320,9 @@ pub struct Row {
     pub brand_domain: Option<String>,
     /// Whether the sender is vouched for (`Summary::authenticity`), for their picture.
     pub authenticity: mail::Authenticity,
+    /// How far the sender is proven (`Summary::proof`), for the history of senders.
+    #[serde(skip_serializing_if = "mail::Proof::is_unread")]
+    pub proof: mail::Proof,
     /// Whether any of its messages has files attached (`Summary::has_attachments`).
     pub has_attachments: Option<bool>,
     /// Whether any of its messages carries an invitation (`Summary::has_invite`).
@@ -433,6 +436,7 @@ impl Row {
             sender_address: summary.sender_address,
             brand_domain: summary.brand_domain,
             authenticity: summary.authenticity,
+            proof: summary.proof,
             has_attachments: summary.has_attachments,
             has_invite: summary.has_invite,
             subject: summary.subject,
@@ -2658,6 +2662,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: "s".into(),
             snippet: "s".into(),
             timestamp_ms: at,

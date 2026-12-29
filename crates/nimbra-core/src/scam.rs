@@ -1100,12 +1100,18 @@ pub fn link_imitation(text: &str, href: &str, allowed: &[String]) -> Option<(Str
 }
 
 /// Whether mail counts toward its sender's history (`Senders::heard`): it passed DMARC, or
-/// is from a personal mailbox and didn't fail. Some personal providers publish no policy, so
-/// their users' mail never passes; what is learnt there is only the name a mailbox goes by.
-pub fn teaches(address: &str, authenticity: Authenticity) -> bool {
+/// didn't fail and the user's provider proves it came from the From address's organisation
+/// (`Proof::Sender`: DKIM or SPF passed for it, as DMARC asks), or is from a personal
+/// mailbox and didn't fail. Some providers write no DMARC result, and some personal ones
+/// publish no policy, so their mail never passes; what is learnt at a personal provider is
+/// only the name a mailbox goes by.
+pub fn teaches(address: &str, authenticity: Authenticity, proof: Proof) -> bool {
     match authenticity {
         Authenticity::Pass => !address.trim().is_empty(),
-        Authenticity::Unknown => org_of(address).as_deref().is_some_and(is_personal),
+        Authenticity::Unknown => {
+            proof == Proof::Sender && !address.trim().is_empty()
+                || org_of(address).as_deref().is_some_and(is_personal)
+        }
         Authenticity::Fail => false,
     }
 }
@@ -1141,7 +1147,7 @@ pub fn kept(
             let page = db.page(*view, None, cursor.as_deref(), 500)?;
             taken += page.rows.len();
             for row in &page.rows {
-                if !sent && teaches(&row.sender_address, row.authenticity) {
+                if !sent && teaches(&row.sender_address, row.authenticity, row.proof) {
                     // When the server took it in: the message's own date is the sender's.
                     heard.extend(row.arrived_ms.map(|at| (row.sender_address.clone(), at)));
                 }

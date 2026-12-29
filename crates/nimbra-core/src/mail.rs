@@ -2601,6 +2601,11 @@ pub struct Summary {
     /// a recipient's row and for rows kept before it was read.
     #[serde(default)]
     pub authenticity: Authenticity,
+    /// How far the user's provider proves the latest message's sender (`proof`), which the
+    /// history of senders also learns from (`scam::teaches`). `Unread` for a recipient's
+    /// row and for rows kept before it was read.
+    #[serde(default, skip_serializing_if = "Proof::is_unread")]
+    pub proof: Proof,
     pub subject: String,
     pub snippet: String,
     pub timestamp_ms: i64,

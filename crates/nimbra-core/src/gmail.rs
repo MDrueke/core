@@ -4630,6 +4630,15 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
                     &crate::mail::Receiver::Gmail,
                 )
             }),
+        proof: last
+            .filter(|_| !recipient)
+            .map_or_else(Default::default, |m| {
+                crate::mail::proof(
+                    m.header("Authentication-Results"),
+                    &address_of(m.header("From")),
+                    &crate::mail::Receiver::Gmail,
+                )
+            }),
         subject: first
             .map(|m| m.header("Subject").trim().to_string())
             .filter(|s| !s.is_empty())
@@ -6546,6 +6555,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
@@ -6735,6 +6745,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
