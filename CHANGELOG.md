@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.142] - 2026-12-30
+
 ### Breaking
 
 - `mail::Cast` has a new public field, `written_to`: code that builds one names it, or ends with `..Cast::default()`. The Swift and Kotlin APIs only gain fields with defaults.
