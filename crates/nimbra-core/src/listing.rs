@@ -1143,9 +1143,10 @@ pub struct Meta {
 
 /// The rows' format: 1 added `Row::brand_domain`, 2 previews without the characters that
 /// take no room (`mail::one_line`), 3 Gmail's times as Gmail shows them (`mail::shown_time`), 4 previews
-/// without padding words of joiners alone, 5 `Row::authenticity`. Rows kept in an older one only
+/// without padding words of joiners alone, 5 `Row::authenticity`, 6 `Cast::written_to` and Gmail's
+/// recipients at addresses that are not ASCII. Rows kept in an older one only
 /// gain what is new when their thread changes, so `Meta::current` lists each mailbox afresh once.
-pub const ROWS: u32 = 5;
+pub const ROWS: u32 = 6;
 
 impl Meta {
     /// As the current rows' format wants it: kept in an older one, without its sync points,
@@ -3133,6 +3134,47 @@ mod tests {
             again.rows[0].loaded,
             "the downloaded thread stays downloaded"
         );
+    }
+
+    #[test]
+    fn rows_kept_before_they_knew_everyone_written_to_are_listed_afresh_once() {
+        let person = |address: &str| mail::Person {
+            address: address.into(),
+            ..Default::default()
+        };
+        let message = mail::Met {
+            from: person("ana@example.com"),
+            to: vec![person("me@example.com")],
+            ..Default::default()
+        };
+        let fake = Fake::new("me@example.com");
+        fake.add(Summary {
+            sender_address: "ana@example.com".into(),
+            message_count: 2,
+            people: vec![message.clone(), message],
+            ..Fake::thread("a", &["INBOX"], 1)
+        });
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        // As format 5 kept it.
+        let mut rows = refresh(&*client, &store, View::Inbox, None).unwrap().rows;
+        rows[0].cast.written_to.clear();
+        store.save("view-0", &rows).unwrap();
+        let mut meta: Meta = store.load(META).unwrap();
+        meta.rows = 5;
+        store.save(META, &meta).unwrap();
+        let own = ["me@example.com".to_string()];
+        assert_eq!(crate::grouping::entry_of(&rows[0], &own), None);
+
+        let again = refresh(&*client, &store, View::Inbox, None).unwrap();
+        assert!(again.relisted, "listed afresh");
+        assert_eq!(
+            crate::grouping::entry_of(&again.rows[0], &own).as_deref(),
+            Some("ana@example.com")
+        );
+        // Then followed again as before.
+        let followed = refresh(&*client, &store, View::Inbox, None).unwrap();
+        assert!(!followed.relisted);
     }
 
     #[test]

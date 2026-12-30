@@ -2892,6 +2892,150 @@ fn a_database_from_before_authenticity_keeps_its_mail_and_lists_afresh_once() {
     remove_db(&db);
 }
 
+/// Closes `db` and opens it again as one kept before the rows' format was: conversations
+/// without `Cast::written_to`.
+fn reopened_from_before_the_rows_format(db: Arc<MailStore>) -> MailStore {
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE threads SET people = json_remove(people, '$.written_to')",
+            [],
+        )?;
+        tx.execute("DELETE FROM state WHERE key = ?1", params![ROWS_FORMAT])?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap()
+}
+
+#[test]
+fn rows_kept_in_an_older_format_are_listed_afresh_once_and_no_change_is_lost() {
+    let person = |address: &str| mail::Person {
+        address: address.into(),
+        ..Default::default()
+    };
+    let message = mail::Met {
+        from: person("ana@example.com"),
+        to: vec![person("me@example.com")],
+        ..Default::default()
+    };
+    // More than a first page (`network::FETCH`).
+    let fake = inbox(60);
+    {
+        let mut threads = fake.threads.lock().unwrap();
+        threads[0].sender_address = "ana@example.com".into();
+        threads[0].message_count = 2;
+        threads[0].people = vec![message.clone(), message];
+    }
+    let db = MailStore::temp();
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    while backfill_step(&*fake, &db).unwrap() != Step::Done {}
+    let db = reopened_from_before_the_rows_format(db);
+    let own = ["me@example.com".to_string()];
+    let kept = |db: &MailStore| db.page(View::Inbox, None, None, 100).unwrap().rows;
+    assert_eq!(kept(&db).len(), 60, "nothing kept is lost");
+    assert_eq!(crate::grouping::entry_of(&kept(&db)[0], &own), None);
+    // While the app was closed: one past the first page archived elsewhere, one new.
+    fake.change("t55", Change::Archive).unwrap();
+    fake.add(Fake::thread("new", &["INBOX", "UNREAD"], now_ms()));
+    changed(&fake, &["t55", "new"]);
+    fake.changes.lock().unwrap().new_unread_inbox = vec!["new".into()];
+    // A mailbox not kept yet is opened before the first sync.
+    page(&*fake, &db, View::Spam, None, None, 10).unwrap();
+
+    let first = sync(&*fake, &db, &[]).unwrap();
+    assert!(first.relisted);
+    let rows = kept(&db);
+    let ana = rows.iter().find(|r| r.id.as_deref() == Some("t0")).unwrap();
+    assert_eq!(
+        crate::grouping::entry_of(ana, &own).as_deref(),
+        Some("ana@example.com")
+    );
+    // All Mail is not listed again: the fill stays where it was.
+    let all = db
+        .read(|db| mailbox(db, &all_mail_of(false)))
+        .unwrap()
+        .unwrap();
+    assert!(all.complete && !all.stale);
+    // Then the feed is followed from where it was.
+    let second = sync(&*fake, &db, &[]).unwrap();
+    assert!(!second.relisted);
+    assert_eq!(
+        [first.new_unread_inbox, second.new_unread_inbox].concat(),
+        ["new"]
+    );
+    let rows = ids(&kept(&db));
+    assert_eq!(rows.len(), 60);
+    assert!(rows.contains(&"new".to_string()) && !rows.contains(&"t55".to_string()));
+    // Once: neither later nor opened again.
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let db = MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let again = sync(&*fake, &db, &[]).unwrap();
+    assert!(!again.relisted && again.new_unread_inbox.is_empty());
+    remove_db(&db);
+}
+
+#[test]
+fn a_kept_label_deleted_since_does_not_hold_up_the_relist() {
+    let fake = fake_with(&[("a", &["INBOX"], 3_000), ("c", &["Label_1"], 2_000)]);
+    let db = MailStore::temp();
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Label(0), Some("Label_1"), None, 10).unwrap();
+    page(&*fake, &db, View::Sent, None, None, 10).unwrap();
+    let db = reopened_from_before_the_rows_format(db);
+    fake.gone_labels.lock().unwrap().push("Label_1".into());
+    // Any other failure still stops it, with all of them left to list.
+    fake.offline
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(sync(&*fake, &db, &[]).is_err());
+    let due: network::RelistDue = db.value(RELIST_DUE).unwrap().unwrap();
+    assert_eq!(due.names.len(), 3);
+    fake.offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    assert!(sync(&*fake, &db, &[]).unwrap().relisted);
+    assert!(
+        db.value::<network::RelistDue>(RELIST_DUE)
+            .unwrap()
+            .is_none()
+    );
+    // New mail is followed again.
+    fake.add(Fake::thread("new", &["INBOX"], now_ms()));
+    changed(&fake, &["new"]);
+    assert!(!sync(&*fake, &db, &[]).unwrap().relisted);
+    let rows = ids(&db.page(View::Inbox, None, None, 10).unwrap().rows);
+    assert!(rows.contains(&"new".to_string()));
+    remove_db(&db);
+}
+
+#[test]
+fn an_older_rows_format_adds_to_a_relist_already_under_way() {
+    let db = MailStore::temp();
+    let fake = inbox(3);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Spam, None, None, 10).unwrap();
+    page(&*fake, &db, View::AllMail, None, None, 10).unwrap();
+    let name = |view| listing::record(view, None);
+    // Cut short with Spam and All Mail still to list, at a point of its own.
+    let due = network::RelistDue {
+        point: "7".into(),
+        names: [name(View::Spam), name(View::AllMail)].into(),
+    };
+    db.write(move |tx| set_value(tx, RELIST_DUE, &due)).unwrap();
+    let db = reopened_from_before_the_rows_format(db);
+    let due: network::RelistDue = db.value(RELIST_DUE).unwrap().unwrap();
+    assert_eq!(due.point, "7");
+    assert_eq!(
+        due.names,
+        [name(View::Inbox), name(View::Spam), name(View::AllMail)].into()
+    );
+    remove_db(&db);
+}
+
 #[test]
 fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gains_the_column() {
     let db = MailStore::temp();

@@ -1045,7 +1045,7 @@ impl MailStore {
 
 /// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
 /// of an empty store too.
-const ONCE: [&str; 10] = [
+const ONCE: [&str; 11] = [
     LEFT_SPAM_AND_TRASH,
     MESSAGE_IDS_FILLED,
     HTML_LIMITS_RAISED,
@@ -1056,6 +1056,7 @@ const ONCE: [&str; 10] = [
     INBOX_PROOF_READ,
     DECRYPTED_KEPT,
     QUOTES_INDEXED,
+    ROWS_FORMAT,
 ];
 /// The state key of the window.
 const WINDOW: &str = "window";
@@ -1504,12 +1505,29 @@ fn tidy(connection: &mut Connection) -> Result<()> {
     files::keep_files(connection)?;
     lists::keep_lists(connection)?;
     forget_misnamed(connection)?;
+    relist_older_rows(connection)?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
     }
     let tx = connection.transaction()?;
     leave_spam_and_trash(&tx)?;
     set_value(&tx, LEFT_SPAM_AND_TRASH, &true)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Has the next `sync` list the first page of each kept mailbox afresh when its rows were
+/// kept in an older format (`listing::ROWS`). Not All Mail's: the fill would list all of it
+/// again.
+fn relist_older_rows(connection: &mut Connection) -> Result<()> {
+    if get_value::<u32>(connection, ROWS_FORMAT)?.is_some_and(|kept| kept >= listing::ROWS) {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    let kept = mailboxes(&tx)?.into_iter();
+    let names = kept.filter(|m| m.view != View::AllMail).map(|m| m.name);
+    relist_next(&tx, names.collect())?;
+    set_value(&tx, ROWS_FORMAT, &listing::ROWS)?;
     tx.commit()?;
     Ok(())
 }
@@ -1951,6 +1969,9 @@ const MESSAGES_DUE: &str = "messages_due";
 /// done, and the kept mailboxes still to list. A relist cut short goes on from it.
 const RELIST_DUE: &str = "relist_due";
 
+/// The state key of the rows' format the store was last opened with (`listing::ROWS`).
+const ROWS_FORMAT: &str = "rows_format";
+
 /// The state key of a sync under way (`network::SyncDue`): the changed threads it has read
 /// so far. One cut short goes on from it.
 const SYNC_DUE: &str = "sync_due";
@@ -2146,19 +2167,25 @@ pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
             set_edge(tx, &kept.name, kept.edge, None, false, false)?;
             names.insert(kept.name.clone());
         }
-        // Without a point in the feed, the next sync lists every mailbox again anyway.
-        if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
-            let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
-                network::RelistDue {
-                    point,
-                    names: Default::default(),
-                }
-            });
-            due.names.append(&mut names);
-            set_value(tx, RELIST_DUE, &due)?;
-        }
-        Ok(())
+        relist_next(tx, names)
     })
+}
+
+/// Has the next `sync` list these kept mailboxes afresh (`RELIST_DUE`), with those a relist
+/// under way has still to list. The feed is then followed from where it was.
+fn relist_next(tx: &Transaction, mut names: std::collections::BTreeSet<String>) -> Result<()> {
+    // Without a point in the feed, the next sync lists every mailbox again anyway.
+    if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
+        let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
+            network::RelistDue {
+                point,
+                names: Default::default(),
+            }
+        });
+        due.names.append(&mut names);
+        set_value(tx, RELIST_DUE, &due)?;
+    }
+    Ok(())
 }
 
 fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {

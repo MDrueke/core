@@ -152,6 +152,8 @@ pub struct Fake {
     pub unreachable_threads: Mutex<Vec<String>>,
     /// Changes to these threads are refused (the server says no) while it answers the rest.
     pub refused_threads: Mutex<Vec<String>>,
+    /// These labels were deleted: listing one is refused, as Gmail does (400).
+    pub gone_labels: Mutex<Vec<String>>,
     /// These threads come with no messages, as an IMAP server answers a thread it no
     /// longer has.
     pub empty_threads: Mutex<Vec<String>>,
@@ -263,6 +265,7 @@ impl Fake {
             moved_keys: Mutex::new(HashMap::new()),
             unreachable_threads: Mutex::new(Vec::new()),
             refused_threads: Mutex::new(Vec::new()),
+            gone_labels: Mutex::new(Vec::new()),
             empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
             sent_copy_missing: AtomicBool::new(false),
@@ -736,6 +739,14 @@ impl Provider for Fake {
         self.online()?;
         if view == View::Search && self.searches_fail.load(Ordering::SeqCst) {
             return Err(Busy.into());
+        }
+        if label_id.is_some_and(|id| locked(&self.gone_labels).iter().any(|gone| gone == id)) {
+            return Err(crate::mail::Answered {
+                code: 400,
+                text: "Invalid label".into(),
+                from: Some("Gmail"),
+            }
+            .into());
         }
         let threads = locked(&self.threads).clone();
         Ok(self.listed(&threads, view, label_id, limit, page))
