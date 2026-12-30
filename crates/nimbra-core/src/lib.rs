@@ -44,6 +44,7 @@
 //! - `links`: links to an email by its Message-ID (`nimbra://message/…`, as Apple Mail's
 //!   `message://`), found again through the store's index and each provider
 //!   (`docs/links.md`).
+//! - `grouping`: which conversations share a row where mail is grouped by sender.
 //! - `system_contacts`: Apple Contacts as the app hands them over, for suggestions, people
 //!   search and sender pictures.
 //! - `push` (iOS only): new mail pushed the moment it arrives, through Nimbra's push server
@@ -71,6 +72,7 @@ pub mod filters;
 pub mod gmail;
 mod gmail_batch;
 pub mod graph;
+pub mod grouping;
 mod http;
 mod imap_compress;
 pub mod imap_mail;

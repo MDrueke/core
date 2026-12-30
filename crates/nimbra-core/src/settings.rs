@@ -140,6 +140,9 @@ pub struct Settings {
     /// turned on. For the phone apps: the desktop app keeps its own beside its list's look,
     /// so it is not among a backup's preferences.
     pub deduplicate_mail: bool,
+    /// Conversations with one person or service share a row (`grouping`). Off unless turned
+    /// on. The phone apps', as `deduplicate_mail`.
+    pub group_by_sender: bool,
     /// The notes' colour (`notes`), as `0xrrggbb` from the labels' colours; `None` for
     /// yellow (`notes::YELLOW`). The phone apps', as `deduplicate_mail`.
     pub note_color: Option<u32>,
@@ -1574,6 +1577,7 @@ impl Default for Settings {
             space_next_unread: false,
             attachments_above: false,
             deduplicate_mail: false,
+            group_by_sender: false,
             note_color: None,
             hide_row_notes: false,
             check_every: 30,

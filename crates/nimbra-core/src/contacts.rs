@@ -326,7 +326,11 @@ pub fn rank_with<'a>(
         }
     }
     for person in seen {
-        if matches(person, token) && !automated(&person.address) {
+        // A row also names people nothing can be written to from here (`jürgen@müller.de`).
+        if matches(person, token)
+            && !automated(&person.address)
+            && mail::is_address(&person.address)
+        {
             add(person.clone(), 0.25, false);
         }
     }
@@ -841,21 +845,21 @@ pub fn wrap_sharing<P: Provider + 'static>(inner: P, contacts: Arc<Contacts>) ->
 }
 
 impl<P: Provider> Learning<P> {
-    /// Learns from list rows: each message's people, but not a draft's (it was not sent).
+    /// Learns from list rows: each message's people, but not a draft's (it was not sent), nor
+    /// those of a message in Spam, which a search can list too.
     /// `recipient`: the rows name who the user wrote to (Sent, Drafts), not who wrote.
     fn rows(&self, rows: &[Summary], recipient: bool) {
-        let mets: Vec<Met> = rows
-            .iter()
-            .flat_map(|row| {
-                row.people.iter().enumerate().filter_map(|(index, met)| {
-                    let draft = row
-                        .message_labels
-                        .get(index)
-                        .is_some_and(|labels| labels.iter().any(|l| l == "DRAFT"));
-                    (!draft).then(|| met.clone())
+        let mets: Vec<Met> =
+            rows.iter()
+                .flat_map(|row| {
+                    row.people.iter().enumerate().filter_map(|(index, met)| {
+                        let left_out = row.message_labels.get(index).is_some_and(|labels| {
+                            labels.iter().any(|l| l == "DRAFT" || l == "SPAM")
+                        });
+                        (!left_out).then(|| met.clone())
+                    })
                 })
-            })
-            .collect();
+                .collect();
         self.contacts.learn(&mets);
         if recipient {
             return;
@@ -1554,7 +1558,11 @@ mod tests {
                 true,
             ),
         ]);
-        let seen = [person("Sam Seen", "sam@seen.example"), me()];
+        let seen = [
+            person("Sam Seen", "sam@seen.example"),
+            person("Sam Ümlaut", "sam@müller.example"),
+            me(),
+        ];
         let mine = ["me@example.com".to_string(), "me@home.example".to_string()];
         let present = ["sara@home.example".to_string()];
         let found = rank(
@@ -1573,6 +1581,10 @@ mod tests {
         assert!(addresses.contains(&"sam@work.example") && addresses.contains(&"sam@seen.example"));
         assert!(
             !addresses.contains(&"sara@home.example") && !addresses.contains(&"me@example.com")
+        );
+        assert!(
+            !addresses.contains(&"sam@müller.example"),
+            "nothing can be written to it from here"
         );
     }
 
@@ -2129,6 +2141,23 @@ mod tests {
         let spam = wrap(Fake::default(), "me@example.com");
         spam.threads_page(View::Spam, None, 30, None).unwrap();
         assert!(contacts_of(&*spam).suggest("ana").is_empty());
+    }
+
+    #[test]
+    fn a_search_that_lists_spam_teaches_nobody_in_it() {
+        let learning = Learning {
+            inner: Fake::default(),
+            contacts: Arc::new(Contacts::new("me@example.com")),
+        };
+        let mut listed = row();
+        listed.message_labels = vec![vec!["SPAM".into()]; listed.people.len()];
+        learning.rows(&[listed], false);
+        assert!(learning.contacts.suggest("ana").is_empty());
+        learning.rows(&[row()], false);
+        assert_eq!(
+            addresses(&learning.contacts.suggest("ana")),
+            ["ana@example.com"]
+        );
     }
 
     #[test]

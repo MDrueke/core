@@ -1999,6 +1999,14 @@ pub(crate) fn person(value: &str) -> Person {
 
 /// Splits an address list on commas that are not inside quotes, keeping valid addresses.
 pub(crate) fn people(list: &str) -> Vec<Person> {
+    let mut people = listed(list);
+    people.retain(|p| is_address(&p.address));
+    people
+}
+
+/// Everyone in an address list, split on commas that are not inside quotes, whether or not
+/// their address is one `people` keeps.
+pub(crate) fn listed(list: &str) -> Vec<Person> {
     let mut parts = Vec::new();
     let (mut start, mut quoted) = (0, false);
     for (i, c) in list.char_indices() {
@@ -2016,7 +2024,6 @@ pub(crate) fn people(list: &str) -> Vec<Person> {
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .map(person)
-        .filter(|p| is_address(&p.address))
         .collect()
 }
 
@@ -2812,9 +2819,16 @@ pub fn shown_ms(view: View, newest: i64, received: Option<i64>) -> i64 {
 pub struct Cast {
     pub senders: Vec<Person>,
     pub recipients: Vec<Person>,
+    /// The address of everyone any of its messages was written to (To and Cc), newest
+    /// message first, each once: at most `Cast::MOST_WRITTEN_TO`, so a full list may lack
+    /// some. Empty for rows kept before it was.
+    pub written_to: Vec<String>,
 }
 
 impl Cast {
+    /// The most addresses `written_to` keeps.
+    pub const MOST_WRITTEN_TO: usize = 10;
+
     /// From each message's people (`Summary::people`), oldest first.
     pub fn of(people: &[Met]) -> Self {
         let mut cast = Cast::default();
@@ -2824,6 +2838,16 @@ impl Cast {
         if let Some(latest) = people.iter().rev().find(|m| m.sent).or(people.last()) {
             for person in latest.to.iter().chain(&latest.cc) {
                 once(&mut cast.recipients, person);
+            }
+        }
+        for person in people.iter().rev().flat_map(|m| m.to.iter().chain(&m.cc)) {
+            if cast.written_to.len() == Self::MOST_WRITTEN_TO {
+                break;
+            }
+            let address = person.address.trim();
+            let known = |to: &String| to.eq_ignore_ascii_case(address);
+            if !address.is_empty() && !cast.written_to.iter().any(known) {
+                cast.written_to.push(address.to_string());
             }
         }
         cast

@@ -2207,6 +2207,28 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func sweepFilters(accountId: String) throws  -> UInt32
     
     /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+    func senderGroups(accountId: String?, mailbox: Mailbox, options: GroupOptions, rows: [ThreadRow])  -> [SenderGroup]
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    func senderThreads(accountId: String, mailbox: Mailbox, address: String, unreadOnly: Bool, page: String?) throws  -> ThreadPage
+    
+    /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
      * pages, as far as the list was scrolled), fetched side by side and merged newest
      * first. An account that fails is left out and counted; all failing is the error.
@@ -5281,6 +5303,51 @@ open func sweepFilters(accountId: String)throws  -> UInt32  {
     uniffi_nimbra_ffi_fn_method_engine_sweep_filters(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+open func senderGroups(accountId: String?, mailbox: Mailbox, options: GroupOptions, rows: [ThreadRow]) -> [SenderGroup]  {
+    return try!  FfiConverterSequenceTypeSenderGroup.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sender_groups(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterTypeGroupOptions_lower(options),
+        FfiConverterSequenceTypeThreadRow.lower(rows),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+open func senderThreads(accountId: String, mailbox: Mailbox, address: String, unreadOnly: Bool, page: String?)throws  -> ThreadPage  {
+    return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sender_threads(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterString.lower(address),
+        FfiConverterBool.lower(unreadOnly),
+        FfiConverterOptionString.lower(page),uniffiCallStatus
     )
 })
 }
@@ -10274,6 +10341,75 @@ public func FfiConverterTypeFoundPerson_lift(_ buf: RustBuffer) throws -> FoundP
 
 
 /**
+ * Which conversations a group counts.
+ */
+public struct GroupOptions: Equatable, Hashable {
+    /**
+     * Only the unread ones (the Unread filter).
+     */
+    public var unreadOnly: Bool
+    /**
+     * Not the starred ones, which keep rows of their own (Starred first).
+     */
+    public var starredApart: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Only the unread ones (the Unread filter).
+         */unreadOnly: Bool = false, 
+        /**
+         * Not the starred ones, which keep rows of their own (Starred first).
+         */starredApart: Bool = false) {
+        self.unreadOnly = unreadOnly
+        self.starredApart = starredApart
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension GroupOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeGroupOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GroupOptions {
+        return
+            try GroupOptions(
+                unreadOnly: FfiConverterBool.read(from: &buf), 
+                starredApart: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: GroupOptions, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.unreadOnly, into: &buf)
+        FfiConverterBool.write(value.starredApart, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeGroupOptions_lift(_ buf: RustBuffer) throws -> GroupOptions {
+    return try FfiConverterTypeGroupOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeGroupOptions_lower(_ value: GroupOptions) -> RustBuffer {
+    return FfiConverterTypeGroupOptions.lower(value)
+}
+
+
+/**
  * How an account's inbox is divided, for its settings (`Engine::inbox_categories`).
  */
 public struct InboxCategories: Equatable, Hashable {
@@ -12848,6 +12984,11 @@ public struct Preferences: Equatable, Hashable {
      */
     public var deduplicateMail: Bool
     /**
+     * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+     * unless turned on.
+     */
+    public var groupBySender: Bool
+    /**
      * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
      * `note_default_color()`. Another colour is taken as `None`.
      */
@@ -12936,6 +13077,10 @@ public struct Preferences: Equatable, Hashable {
          * sender both providers vouch for (`Authenticity::Pass`). Off unless turned on.
          */deduplicateMail: Bool = false, 
         /**
+         * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+         * unless turned on.
+         */groupBySender: Bool = false, 
+        /**
          * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
          * `note_default_color()`. Another colour is taken as `None`.
          */noteColor: String? = nil, 
@@ -12965,6 +13110,7 @@ public struct Preferences: Equatable, Hashable {
         self.conversations = conversations
         self.attachmentsAbove = attachmentsAbove
         self.deduplicateMail = deduplicateMail
+        self.groupBySender = groupBySender
         self.noteColor = noteColor
         self.hideRowNotes = hideRowNotes
     }
@@ -13008,6 +13154,7 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
                 conversations: FfiConverterBool.read(from: &buf), 
                 attachmentsAbove: FfiConverterBool.read(from: &buf), 
                 deduplicateMail: FfiConverterBool.read(from: &buf), 
+                groupBySender: FfiConverterBool.read(from: &buf), 
                 noteColor: FfiConverterOptionString.read(from: &buf), 
                 hideRowNotes: FfiConverterBool.read(from: &buf)
         )
@@ -13037,6 +13184,7 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
         FfiConverterBool.write(value.conversations, into: &buf)
         FfiConverterBool.write(value.attachmentsAbove, into: &buf)
         FfiConverterBool.write(value.deduplicateMail, into: &buf)
+        FfiConverterBool.write(value.groupBySender, into: &buf)
         FfiConverterOptionString.write(value.noteColor, into: &buf)
         FfiConverterBool.write(value.hideRowNotes, into: &buf)
     }
@@ -14179,6 +14327,75 @@ public func FfiConverterTypeSendLaterTime_lift(_ buf: RustBuffer) throws -> Send
 #endif
 @Sendable public func FfiConverterTypeSendLaterTime_lower(_ value: SendLaterTime) -> RustBuffer {
     return FfiConverterTypeSendLaterTime.lower(value)
+}
+
+
+/**
+ * The conversations with one person or service, which share a row.
+ */
+public struct SenderGroup: Equatable, Hashable {
+    /**
+     * The address they are all with, in lower case.
+     */
+    public var sender: String
+    /**
+     * Two or more, in the order of the list.
+     */
+    public var threads: [ThreadRow]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The address they are all with, in lower case.
+         */sender: String, 
+        /**
+         * Two or more, in the order of the list.
+         */threads: [ThreadRow]) {
+        self.sender = sender
+        self.threads = threads
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SenderGroup: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSenderGroup: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SenderGroup {
+        return
+            try SenderGroup(
+                sender: FfiConverterString.read(from: &buf), 
+                threads: FfiConverterSequenceTypeThreadRow.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SenderGroup, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sender, into: &buf)
+        FfiConverterSequenceTypeThreadRow.write(value.threads, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSenderGroup_lift(_ buf: RustBuffer) throws -> SenderGroup {
+    return try FfiConverterTypeSenderGroup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSenderGroup_lower(_ value: SenderGroup) -> RustBuffer {
+    return FfiConverterTypeSenderGroup.lower(value)
 }
 
 
@@ -15431,6 +15648,11 @@ public struct ThreadRow: Equatable, Hashable {
      * `Engine::copy_to_answer`.
      */
     public var copies: [RowCopy]
+    /**
+     * The address of everyone any of its messages was written to (To and Cc), at most 10,
+     * for `Engine::sender_groups`. Empty for a row kept before it was.
+     */
+    public var writtenTo: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15500,7 +15722,11 @@ public struct ThreadRow: Equatable, Hashable {
          * `unread`, `starred`, `has_attachments`, `has_invite` and `timestamp_ms` are then of
          * all of them together. Change them with `Engine::apply_to_copies`, and answer from
          * `Engine::copy_to_answer`.
-         */copies: [RowCopy] = []) {
+         */copies: [RowCopy] = [], 
+        /**
+         * The address of everyone any of its messages was written to (To and Cc), at most 10,
+         * for `Engine::sender_groups`. Empty for a row kept before it was.
+         */writtenTo: [String] = []) {
         self.id = id
         self.accountId = accountId
         self.sender = sender
@@ -15524,6 +15750,7 @@ public struct ThreadRow: Equatable, Hashable {
         self.messageKey = messageKey
         self.latestMessageId = latestMessageId
         self.copies = copies
+        self.writtenTo = writtenTo
     }
 
     
@@ -15564,7 +15791,8 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
                 recipients: FfiConverterSequenceTypePerson.read(from: &buf), 
                 messageKey: FfiConverterOptionString.read(from: &buf), 
                 latestMessageId: FfiConverterOptionString.read(from: &buf), 
-                copies: FfiConverterSequenceTypeRowCopy.read(from: &buf)
+                copies: FfiConverterSequenceTypeRowCopy.read(from: &buf), 
+                writtenTo: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -15592,6 +15820,7 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.messageKey, into: &buf)
         FfiConverterOptionString.write(value.latestMessageId, into: &buf)
         FfiConverterSequenceTypeRowCopy.write(value.copies, into: &buf)
+        FfiConverterSequenceString.write(value.writtenTo, into: &buf)
     }
 }
 
@@ -23427,6 +23656,31 @@ fileprivate struct FfiConverterSequenceTypeSendLaterTime: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeSenderGroup: FfiConverterRustBuffer {
+    typealias SwiftType = [SenderGroup]
+
+    public static func write(_ value: [SenderGroup], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSenderGroup.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SenderGroup] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SenderGroup]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSenderGroup.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeSenderPictureRequest: FfiConverterRustBuffer {
     typealias SwiftType = [SenderPictureRequest]
 
@@ -25021,6 +25275,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() != 14360) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sender_groups() != 55032) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sender_threads() != 45855) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() != 45754) {

@@ -54,6 +54,7 @@ const LIST: &str = "list";
 /// The preferences in `MOBILE`, as the Mac names them in `LIST`: what a file has of them.
 struct Look {
     deduplicate_mail: Option<bool>,
+    group_by_sender: Option<bool>,
     note_color: Option<serde_json::Value>,
     hide_row_notes: Option<bool>,
 }
@@ -65,6 +66,7 @@ impl Look {
         let read = |key: &str| part.and_then(|part| part.get(key));
         Look {
             deduplicate_mail: read("deduplicate_mail").and_then(serde_json::Value::as_bool),
+            group_by_sender: read("group_by_sender").and_then(serde_json::Value::as_bool),
             note_color: read("note_color").cloned(),
             hide_row_notes: read("hide_row_notes").and_then(serde_json::Value::as_bool),
         }
@@ -73,6 +75,9 @@ impl Look {
     fn apply(self, settings: &mut nimbra_core::settings::Settings) {
         if let Some(on) = self.deduplicate_mail {
             settings.deduplicate_mail = on;
+        }
+        if let Some(on) = self.group_by_sender {
+            settings.group_by_sender = on;
         }
         if let Some(color) = self.note_color {
             let color = color.as_u64().and_then(|color| u32::try_from(color).ok());
@@ -201,6 +206,7 @@ impl Engine {
         .unwrap_or_default();
         let look = serde_json::json!({
             "deduplicate_mail": settings.deduplicate_mail,
+            "group_by_sender": settings.group_by_sender,
             "note_color": settings.note_color,
             "hide_row_notes": settings.hide_row_notes,
         });
@@ -484,6 +490,7 @@ mod tests {
         engine
             .set_preferences(crate::Preferences {
                 deduplicate_mail: true,
+                group_by_sender: true,
                 note_color: Some("#4a86e8".into()),
                 hide_row_notes: true,
                 ..before.clone()
@@ -515,7 +522,7 @@ mod tests {
         let note = engine.note(id.clone(), "t".into()).unwrap().unwrap();
         assert_eq!(note.text, "Ask the landlord");
         let now = engine.preferences();
-        assert!(now.deduplicate_mail && now.hide_row_notes);
+        assert!(now.deduplicate_mail && now.group_by_sender && now.hide_row_notes);
         assert_eq!(now.note_color.as_deref(), Some("#4a86e8"));
         engine.set_preferences(before).unwrap();
         engine.remove_account(id).unwrap();
@@ -530,18 +537,23 @@ mod tests {
             Look::of(&Backup::read(&bytes).unwrap()).apply(&mut settings);
             (
                 settings.deduplicate_mail,
+                settings.group_by_sender,
                 settings.note_color,
                 settings.hide_row_notes,
             )
         };
         let mac = serde_json::json!({"list": {
-            "deduplicate_mail": true, "note_color": 0x4a86e8, "hide_row_notes": true, "x": 1
+            "deduplicate_mail": true, "group_by_sender": true, "note_color": 0x4a86e8,
+            "hide_row_notes": true, "x": 1
         }});
-        assert_eq!(look(mac), (true, Some(0x4a86e8), true));
+        assert_eq!(look(mac), (true, true, Some(0x4a86e8), true));
         let odd = serde_json::json!({"mobile": {
-            "deduplicate_mail": "yes", "note_color": 1, "hide_row_notes": 3
+            "deduplicate_mail": "yes", "group_by_sender": "yes", "note_color": 1, "hide_row_notes": 3
         }});
-        assert_eq!(look(odd), (false, None, false));
-        assert_eq!(look(serde_json::json!({"list": []})), (false, None, false));
+        assert_eq!(look(odd), (false, false, None, false));
+        assert_eq!(
+            look(serde_json::json!({"list": []})),
+            (false, false, None, false)
+        );
     }
 }

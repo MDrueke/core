@@ -1157,6 +1157,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_sweep_filters(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_sender_groups(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_sender_threads(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_all_inboxes(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_attachment_facts(
@@ -1706,6 +1710,10 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_sweep_filters(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
+    external fun uniffi_nimbra_ffi_fn_method_engine_sender_groups(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,`rows`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_sender_threads(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,`unreadOnly`: Byte,`page`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_all_inboxes(`ptr`: Long,`perAccount`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_attachment_facts(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`threadIds`: RustBuffer.ByValue,`newestMs`: Long,uniffi_out_err: Pointer, 
@@ -2742,6 +2750,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() and 0xFFFF) != 14360) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sender_groups() and 0xFFFF) != 55032) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sender_threads() and 0xFFFF) != 45855) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() and 0xFFFF) != 45754) {
@@ -5443,6 +5457,28 @@ public interface EngineInterface {
      * mailbox shown again. Network (nothing for an account without filters).
      */
     fun `sweepFilters`(`accountId`: kotlin.String): kotlin.UInt
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+    fun `senderGroups`(`accountId`: kotlin.String?, `mailbox`: Mailbox, `options`: GroupOptions, `rows`: List<ThreadRow>): List<SenderGroup>
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    fun `senderThreads`(`accountId`: kotlin.String, `mailbox`: Mailbox, `address`: kotlin.String, `unreadOnly`: kotlin.Boolean, `page`: kotlin.String?): ThreadPage
     
     /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -9197,6 +9233,60 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
         it,
         
         FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */override fun `senderGroups`(`accountId`: kotlin.String?, `mailbox`: Mailbox, `options`: GroupOptions, `rows`: List<ThreadRow>): List<SenderGroup> {
+            return FfiConverterSequenceTypeSenderGroup.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_sender_groups(
+        it,
+        
+        FfiConverterOptionalString.lower(`accountId`),
+        FfiConverterTypeMailbox.lower(`mailbox`),
+        FfiConverterTypeGroupOptions.lower(`options`),
+        FfiConverterSequenceTypeThreadRow.lower(`rows`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    @Throws(NimbraException::class)override fun `senderThreads`(`accountId`: kotlin.String, `mailbox`: Mailbox, `address`: kotlin.String, `unreadOnly`: kotlin.Boolean, `page`: kotlin.String?): ThreadPage {
+            return FfiConverterTypeThreadPage.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_sender_threads(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailbox.lower(`mailbox`),
+        FfiConverterString.lower(`address`),
+        FfiConverterBoolean.lower(`unreadOnly`),
+        FfiConverterOptionalString.lower(`page`),_status)
 }
     }
     )
@@ -14835,6 +14925,53 @@ public object FfiConverterTypeFoundPerson: FfiConverterRustBuffer<FoundPerson> {
 
 
 /**
+ * Which conversations a group counts.
+ */
+data class GroupOptions (
+    /**
+     * Only the unread ones (the Unread filter).
+     */
+    var `unreadOnly`: kotlin.Boolean = false 
+    , 
+    /**
+     * Not the starred ones, which keep rows of their own (Starred first).
+     */
+    var `starredApart`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeGroupOptions: FfiConverterRustBuffer<GroupOptions> {
+    override fun read(buf: ByteBuffer): GroupOptions {
+        return GroupOptions(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: GroupOptions) = (
+            FfiConverterBoolean.allocationSize(value.`unreadOnly`) +
+            FfiConverterBoolean.allocationSize(value.`starredApart`)
+    )
+
+    override fun write(value: GroupOptions, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`unreadOnly`, buf)
+            FfiConverterBoolean.write(value.`starredApart`, buf)
+    }
+}
+
+
+
+/**
  * How an account's inbox is divided, for its settings (`Engine::inbox_categories`).
  */
 data class InboxCategories (
@@ -16780,6 +16917,12 @@ data class Preferences (
     var `deduplicateMail`: kotlin.Boolean = false 
     , 
     /**
+     * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+     * unless turned on.
+     */
+    var `groupBySender`: kotlin.Boolean = false 
+    , 
+    /**
      * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
      * `note_default_color()`. Another colour is taken as `None`.
      */
@@ -16828,6 +16971,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
         )
@@ -16857,6 +17001,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.allocationSize(value.`conversations`) +
             FfiConverterBoolean.allocationSize(value.`attachmentsAbove`) +
             FfiConverterBoolean.allocationSize(value.`deduplicateMail`) +
+            FfiConverterBoolean.allocationSize(value.`groupBySender`) +
             FfiConverterOptionalString.allocationSize(value.`noteColor`) +
             FfiConverterBoolean.allocationSize(value.`hideRowNotes`)
     )
@@ -16885,6 +17030,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.write(value.`conversations`, buf)
             FfiConverterBoolean.write(value.`attachmentsAbove`, buf)
             FfiConverterBoolean.write(value.`deduplicateMail`, buf)
+            FfiConverterBoolean.write(value.`groupBySender`, buf)
             FfiConverterOptionalString.write(value.`noteColor`, buf)
             FfiConverterBoolean.write(value.`hideRowNotes`, buf)
     }
@@ -17700,6 +17846,53 @@ public object FfiConverterTypeSendLaterTime: FfiConverterRustBuffer<SendLaterTim
     override fun write(value: SendLaterTime, buf: ByteBuffer) {
             FfiConverterTypeSendLaterKind.write(value.`kind`, buf)
             FfiConverterLong.write(value.`atMs`, buf)
+    }
+}
+
+
+
+/**
+ * The conversations with one person or service, which share a row.
+ */
+data class SenderGroup (
+    /**
+     * The address they are all with, in lower case.
+     */
+    var `sender`: kotlin.String
+    , 
+    /**
+     * Two or more, in the order of the list.
+     */
+    var `threads`: List<ThreadRow>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSenderGroup: FfiConverterRustBuffer<SenderGroup> {
+    override fun read(buf: ByteBuffer): SenderGroup {
+        return SenderGroup(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeThreadRow.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SenderGroup) = (
+            FfiConverterString.allocationSize(value.`sender`) +
+            FfiConverterSequenceTypeThreadRow.allocationSize(value.`threads`)
+    )
+
+    override fun write(value: SenderGroup, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sender`, buf)
+            FfiConverterSequenceTypeThreadRow.write(value.`threads`, buf)
     }
 }
 
@@ -18676,6 +18869,12 @@ data class ThreadRow (
      * `Engine::copy_to_answer`.
      */
     var `copies`: List<RowCopy> = listOf() 
+    , 
+    /**
+     * The address of everyone any of its messages was written to (To and Cc), at most 10,
+     * for `Engine::sender_groups`. Empty for a row kept before it was.
+     */
+    var `writtenTo`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -18715,6 +18914,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeRowCopy.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -18741,7 +18941,8 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterSequenceTypePerson.allocationSize(value.`recipients`) +
             FfiConverterOptionalString.allocationSize(value.`messageKey`) +
             FfiConverterOptionalString.allocationSize(value.`latestMessageId`) +
-            FfiConverterSequenceTypeRowCopy.allocationSize(value.`copies`)
+            FfiConverterSequenceTypeRowCopy.allocationSize(value.`copies`) +
+            FfiConverterSequenceString.allocationSize(value.`writtenTo`)
     )
 
     override fun write(value: ThreadRow, buf: ByteBuffer) {
@@ -18768,6 +18969,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.write(value.`messageKey`, buf)
             FfiConverterOptionalString.write(value.`latestMessageId`, buf)
             FfiConverterSequenceTypeRowCopy.write(value.`copies`, buf)
+            FfiConverterSequenceString.write(value.`writtenTo`, buf)
     }
 }
 
@@ -26175,6 +26377,34 @@ public object FfiConverterSequenceTypeSendLaterTime: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeSendLaterTime.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeSenderGroup: FfiConverterRustBuffer<List<SenderGroup>> {
+    override fun read(buf: ByteBuffer): List<SenderGroup> {
+        val len = buf.getInt()
+        return List<SenderGroup>(len) {
+            FfiConverterTypeSenderGroup.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SenderGroup>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSenderGroup.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SenderGroup>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSenderGroup.write(it, buf)
         }
     }
 }

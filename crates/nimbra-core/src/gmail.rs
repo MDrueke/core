@@ -4259,10 +4259,20 @@ const PEOPLE_PAGE: usize = 100;
 
 /// Who a message was from and to.
 fn met(message: &RawMessage) -> Met {
+    // An address that is not ASCII (`jürgen@müller.de`) is someone in the conversation too,
+    // though nothing is written to it from here.
+    let among = |header: &str| {
+        let mut people = crate::mail::listed(message.header(header));
+        people.retain(|p| {
+            let address = &p.address;
+            crate::mail::is_address(address) || (!address.is_ascii() && address.contains('@'))
+        });
+        people
+    };
     Met {
         from: person(message.header("From")),
-        to: people(message.header("To")),
-        cc: people(message.header("Cc")),
+        to: among("To"),
+        cc: among("Cc"),
         timestamp_ms: message.timestamp_ms(),
         sent: message.label_ids.iter().any(|l| l == "SENT"),
     }
@@ -6562,6 +6572,30 @@ mod tests {
             [("Lima, Ana", "ana@example.com"), ("", "bo@example.com")]
         );
         assert_eq!(met.cc[0].address, "cy@example.com");
+    }
+
+    #[test]
+    fn someone_at_an_address_that_is_not_ascii_is_still_among_the_people() {
+        let message: RawMessage = serde_json::from_value(serde_json::json!({
+            "id": "18c",
+            "payload": { "headers": [
+                { "name": "From", "value": "Ana <ana@example.com>" },
+                { "name": "To", "value": "me@example.com, undisclosed-recipients:;" },
+                { "name": "Cc", "value": "Jürgen <jürgen@müller.de>" },
+            ]},
+        }))
+        .unwrap();
+        let met = met(&message);
+        assert_eq!(met.to.len(), 1);
+        assert_eq!(met.cc.len(), 1);
+        assert_eq!(met.cc[0].address, "jürgen@müller.de");
+        let row = crate::listing::Row::from_summary(crate::mail::Summary {
+            sender_address: "ana@example.com".into(),
+            people: vec![met],
+            ..crate::testing::Fake::thread("t", &["INBOX"], 1)
+        });
+        let own = ["me@example.com".to_string()];
+        assert_eq!(crate::grouping::entry_of(&row, &own), None);
     }
 
     #[test]
