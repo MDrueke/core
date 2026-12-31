@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.147] - 2026-12-31
+
 ### Added
 
 - **A template can have recipients.** `settings::Template` and `MailTemplate` have new fields `to`, `cc` and `bcc`, chosen with `set_template_recipients` (`setTemplateRecipients`): the app adds them to a message the template is put into. `save_template` works as before and leaves the recipients a template has. A backup carries them. Settings files without them still read, and an older version leaves them out when it saves. **Breaking** for code that builds a `settings::Template` as a struct literal: add `..Default::default()`. Thanks, [janosmiko](https://github.com/janosmiko).
