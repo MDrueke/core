@@ -992,7 +992,7 @@ impl Engine {
     }
 
     /// Whether the account keeps tags beside its folders (an IMAP server that keeps its own
-    /// keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+    /// keywords, also one that is `folders_only`; never Gmail or Proton Mail Bridge): its
     /// `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
     /// like without moving anything, and made with `create_tag`. Offer them as labels and
     /// its folders in Move to. Opens the account; no network of its own (`false` until its

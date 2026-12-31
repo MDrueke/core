@@ -868,6 +868,10 @@ struct State {
     /// in one folder (`Client::folders_only`).
     #[serde(default)]
     one_folder: bool,
+    /// Zoho's keywords are read (`Client::reads_keywords`): false in an index kept before
+    /// they were, whose folders each have every flag read once (`Indexed::keywords_read`).
+    #[serde(default)]
+    zoho_keywords: bool,
     /// The `sorting::VERSION` its inbox threads were last told of as changed by, for kept
     /// lists to take the categories that version gives (`Client::resort`).
     #[serde(default)]
@@ -1001,6 +1005,7 @@ impl Default for State {
             origins: HashMap::new(),
             kept_from: HashMap::new(),
             one_folder: false,
+            zoho_keywords: true,
             sorted: crate::sorting::VERSION,
             known: None,
             namespaces: None,
@@ -4560,13 +4565,9 @@ impl Client {
 
     /// Whether messages' keywords are read into the index as tags (`Entry::keywords`):
     /// not on Gmail's servers, whose labels are folders, nor on Proton Mail Bridge, whose
-    /// labels are folders too, nor on Zoho, which keeps each message in one folder
-    /// (`folders_only`), nor in a shared mailbox read on its own.
+    /// labels are folders too, nor in a shared mailbox read on its own.
     fn reads_keywords(&self) -> bool {
-        !self.servers.is_gmail()
-            && !self.servers.imap.is_zoho()
-            && !self.is_bridge()
-            && self.delegate.is_none()
+        !self.servers.is_gmail() && !self.is_bridge() && self.delegate.is_none()
     }
 
     /// Takes what a SELECT of one of the account's own folders said of keywords: the
@@ -8215,7 +8216,7 @@ impl Client {
             let (tagging, untagging) = (tags(add), tags(remove));
             if !tagging.is_empty() || !untagging.is_empty() {
                 let refused = self.state.lock().unwrap().keywords_ok == Some(false);
-                if !self.reads_keywords() || self.folders_only() || refused || shared {
+                if !self.reads_keywords() || refused || shared {
                     bail!("This mail server does not keep tags.");
                 }
                 for (sign, keywords) in [('+', &tagging), ('-', &untagging)] {
@@ -9805,6 +9806,12 @@ impl Provider for Client {
             if self.servers.is_gmail() && unlabelled && !saved.folders.is_empty() {
                 saved.format = 0;
             }
+            if self.servers.imap.is_zoho() && !saved.zoho_keywords {
+                for known in saved.folders.values_mut() {
+                    known.keywords_read = false;
+                }
+                saved.zoho_keywords = true;
+            }
             if self.watch.known().is_none() {
                 self.watch.keep_known(saved.known.clone());
             }
@@ -10719,12 +10726,10 @@ impl Provider for Client {
     }
 
     /// Where the server lets a client make its own keywords (the inbox's PERMANENTFLAGS
-    /// have `\*`), on a server that is not Gmail's or Proton Mail Bridge, and that keeps
-    /// a message in more than one folder (`folders_only`).
+    /// have `\*`), on a server that is not Gmail's or Proton Mail Bridge. One that keeps
+    /// each message in one folder (`folders_only`) may too: a tag moves nothing.
     fn keeps_tags(&self) -> bool {
-        self.reads_keywords()
-            && !self.folders_only()
-            && self.state.lock().unwrap().keywords_ok == Some(true)
+        self.reads_keywords() && self.state.lock().unwrap().keywords_ok == Some(true)
     }
 
     /// Known here (`State::tags`) until a message gets it: nothing goes to the server.
@@ -13745,6 +13750,7 @@ const TAGS_MOST: usize = 500;
 /// `$MDNSent`, Thunderbird's `$label1`) and any system flag (`\Seen`).
 const NOT_TAGS: &[&str] = &[
     "junk",
+    "junkrecorded",
     "nonjunk",
     "notjunk",
     "forwarded",

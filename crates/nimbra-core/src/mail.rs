@@ -3707,7 +3707,8 @@ pub trait Provider: Send + Sync {
     fn create_label(&self, name: &str) -> Result<Label>;
     /// Whether the account keeps tags (`LabelKind::Tag`) beside its folders: an IMAP server
     /// that lets a client make its own keywords (INBOX's PERMANENTFLAGS has `\*`), and is
-    /// neither Gmail nor Proton Mail Bridge nor seen to keep each message in one folder.
+    /// neither Gmail nor Proton Mail Bridge. One that keeps each message in one folder
+    /// (`folders_only`) may too.
     /// `labels` then lists its tags after its folders, and a tag's id may be added or
     /// removed with `relabel` like a label's, without moving anything. Not blocking: what
     /// is known so far (`false` before the inbox was first opened).
