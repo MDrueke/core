@@ -3539,6 +3539,16 @@ pub trait Provider: Send + Sync {
     /// - IMAP: a UID SEARCH for the Message-ID in the folder (not one marked as deleted),
     ///   each found read and compared, then APPEND with the flags and the date received, a
     ///   look for the one that came, and one at the folder so the index has it.
+    /// - JMAP: an `Email/query` of the mailbox for the Message-ID, and for the sender and
+    ///   subject (some servers do not search that header), each found with that Message-ID
+    ///   read and compared, then the blob uploaded and `Email/import` with `$seen`,
+    ///   `$flagged` and `receivedAt`, and a look at the one that came. A server that keeps
+    ///   one copy of a message (`alreadyExists`) has that one put in the mailbox too, out
+    ///   of Trash and Spam. A shared account's mailbox: `OtherMailbox`.
+    /// - Gmail: a search for the Message-ID (`rfc822msgid:`, not Spam or Trash), each found
+    ///   read and compared; the same message already kept gets the label, else
+    ///   `messages.insert` with the label, UNREAD and STARRED, dated by its Date header, in
+    ///   the thread of the message it answers. `label` is `INBOX` or a label's id.
     /// - Fails with `NoMessageId`, or `NotKept` when it is not in the folder afterwards.
     /// - Others: `NoImport`.
     fn import_message(&self, _raw: &[u8], _label: &str, _state: &Carried) -> Result<String> {
