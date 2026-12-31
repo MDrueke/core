@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Fixed
 
 - **Sign-ins are saved and read after the Linux keyring restarts.** The engine kept one Secret Service session for as long as the app ran, and GNOME Keyring or KWallet, started again meanwhile, refused it: adding an account failed with "The session wrapping the secret does not exist" until the app was started again. A use refused for its session now opens a new one and is made once more. `scripts/test-keyring-restart.sh` tests it against a throwaway GNOME Keyring. Reported in [desktop#1765](https://github.com/nimbra-mail/desktop/issues/1765). Thanks, [dg417](https://github.com/dg417).
+- **A tag stays listed when the last message loses it**, until it is deleted. A folder's FLAGS keep its keyword on most IMAP servers, but Zoho's list none, so the tag was gone and could not be put on again without making it anew. One deleted and then put on a message again counts as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.147] - 2026-12-31
 
