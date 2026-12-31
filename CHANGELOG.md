@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **A template can have recipients.** `settings::Template` and `MailTemplate` have new fields `to`, `cc` and `bcc`, chosen with `set_template_recipients` (`setTemplateRecipients`): the app adds them to a message the template is put into. `save_template` works as before and leaves the recipients a template has. A backup carries them. Settings files without them still read, and an older version leaves them out when it saves. **Breaking** for code that builds a `settings::Template` as a struct literal: add `..Default::default()`. Thanks, [janosmiko](https://github.com/janosmiko).
+
 ### Fixed
 
 - **Tags on Zoho.** Zoho Mail keeps tags as IMAP keywords and finds them in a search, but they were left out because it keeps each message in one folder. They are now listed after its folders, and put on and taken off without moving anything, as on any other IMAP server that lets a client make keywords. The same goes for a server seen to move a message it was asked to copy, whose tags showed but could not be changed. A Zoho account already set up has every message's flags read once more, for the tags they have. Apple Mail's `JunkRecorded` is no longer taken for a tag. Thanks, [kwinchester531](https://github.com/kwinchester531).
