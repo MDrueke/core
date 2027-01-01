@@ -31,6 +31,8 @@ use crate::mailstore::MailStore;
 use crate::settings::{Alias, AliasSource};
 use crate::store::Store;
 
+mod import;
+
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -94,6 +96,13 @@ const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "gmail-refresh-token";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most a whole message is read up to (`Client::download` with `ORIGINAL`): Gmail's
+/// largest, 50 MB, grows by a third in base64.
+const MAX_RAW: u64 = 80 * 1024 * 1024;
+
+/// How long a whole message may take to come.
+const RAW_TIMEOUT: Duration = Duration::from_secs(180);
 /// The limit for a conversation or a message with its content, which can be large.
 const CONTENT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The most read of a conversation in one answer, and of one message: a longer conversation
@@ -618,6 +627,13 @@ pub struct Client {
     /// The threads already checked, each at its number of messages (`checked_key`), so a
     /// thread the user put back is left there: kept in the account's store (`RECHECKED`).
     rechecked: Mutex<Vec<String>>,
+    /// Messages put here from another account (`import_message`), by id, until the change
+    /// feed names them: not new mail. Held while one is being put.
+    put: Mutex<HashSet<String>>,
+    /// The thread of each message put or found here by `import_message`, by Message-ID:
+    /// Gmail's search does not find a message at once, and the next of its conversation
+    /// is put right after it.
+    put_threads: Mutex<HashMap<String, String>>,
 }
 
 impl Client {
@@ -644,6 +660,8 @@ impl Client {
             contacts: std::sync::OnceLock::new(),
             recheck_on: std::sync::atomic::AtomicBool::new(false),
             rechecked: Mutex::default(),
+            put: Mutex::default(),
+            put_threads: Mutex::default(),
         }
     }
 
@@ -1331,6 +1349,8 @@ impl Client {
         #[serde(rename_all = "camelCase")]
         struct Ref {
             #[serde(default)]
+            id: String,
+            #[serde(default)]
             thread_id: String,
             #[serde(default)]
             label_ids: Vec<String>,
@@ -1363,6 +1383,10 @@ impl Client {
                     max_record_id = Some(max_record_id.map_or(id, |prev| prev.max(id)));
                 }
                 for added in &record.messages_added {
+                    // Put here from another account (`import_message`): not new mail.
+                    if self.put.lock().unwrap().remove(&added.message.id) {
+                        continue;
+                    }
                     let labels = &added.message.label_ids;
                     let has = |l: &str| labels.iter().any(|x| x == l);
                     // Any unread message landing in the inbox counts, including one you sent
@@ -2343,9 +2367,12 @@ impl Client {
             if !is_id(message_id) {
                 bail!("unexpected message id");
             }
-            let message: Raw = self.send(
+            // Larger than other answers: a message of Gmail's largest size, in base64.
+            let message: Raw = self.send_within(
                 http().get(&format!("{API}/messages/{message_id}?format=raw")),
                 None,
+                MAX_RAW,
+                RAW_TIMEOUT,
             )?;
             if message.raw.is_empty() {
                 bail!("Gmail gave no message.");
@@ -3517,6 +3544,9 @@ impl Provider for Client {
     fn fill_threads(&self) -> usize {
         50
     }
+    fn import_message(&self, raw: &[u8], label: &str, state: &Carried) -> Result<String> {
+        Client::import_message(self, raw, label, state)
+    }
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         Client::download(self, message_id, attachment_id)
     }
@@ -4259,10 +4289,20 @@ const PEOPLE_PAGE: usize = 100;
 
 /// Who a message was from and to.
 fn met(message: &RawMessage) -> Met {
+    // An address that is not ASCII (`jürgen@müller.de`) is someone in the conversation too,
+    // though nothing is written to it from here.
+    let among = |header: &str| {
+        let mut people = crate::mail::listed(message.header(header));
+        people.retain(|p| {
+            let address = &p.address;
+            crate::mail::is_address(address) || (!address.is_ascii() && address.contains('@'))
+        });
+        people
+    };
     Met {
         from: person(message.header("From")),
-        to: people(message.header("To")),
-        cc: people(message.header("Cc")),
+        to: among("To"),
+        cc: among("Cc"),
         timestamp_ms: message.timestamp_ms(),
         sent: message.label_ids.iter().any(|l| l == "SENT"),
     }
@@ -4880,7 +4920,11 @@ fn search_query(query: Option<&str>) -> Result<String> {
     if query.is_empty() {
         bail!("Type something to search for.");
     }
-    Ok(query.gmail(crate::query::today(), crate::query::midnight))
+    let written = query.gmail(crate::query::today(), crate::query::midnight);
+    if written.len() > 4 * crate::query::MAX_LEN {
+        bail!("{}", crate::query::TOO_LONG);
+    }
+    Ok(written)
 }
 
 /// The search for the email with this Message-ID (`Client::find_message`): its thread's id
@@ -5969,7 +6013,18 @@ mod tests {
         // The same quota as a page of the list: 10 units.
         assert_eq!(crate::quota::cost_of("GET", request.url()), 10);
         assert!(count_request("   ").is_err());
-        assert!(count_request(&"a".repeat(501)).is_err());
+        assert!(count_request(&"a".repeat(crate::query::MAX_LEN + 1)).is_err());
+        // A bracket expansion that grows past 4 * MAX_LEN is refused before building a URL.
+        let side = |prefix: &str| {
+            (0..8)
+                .map(|i| format!("subject:{prefix}{i}{}", "x".repeat(90)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let wide = format!("({}) OR ({})", side("a"), side("b"));
+        assert!(wide.len() <= crate::query::MAX_LEN);
+        let error = search_query(Some(&wide)).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 
     #[test]
@@ -6562,6 +6617,30 @@ mod tests {
             [("Lima, Ana", "ana@example.com"), ("", "bo@example.com")]
         );
         assert_eq!(met.cc[0].address, "cy@example.com");
+    }
+
+    #[test]
+    fn someone_at_an_address_that_is_not_ascii_is_still_among_the_people() {
+        let message: RawMessage = serde_json::from_value(serde_json::json!({
+            "id": "18c",
+            "payload": { "headers": [
+                { "name": "From", "value": "Ana <ana@example.com>" },
+                { "name": "To", "value": "me@example.com, undisclosed-recipients:;" },
+                { "name": "Cc", "value": "Jürgen <jürgen@müller.de>" },
+            ]},
+        }))
+        .unwrap();
+        let met = met(&message);
+        assert_eq!(met.to.len(), 1);
+        assert_eq!(met.cc.len(), 1);
+        assert_eq!(met.cc[0].address, "jürgen@müller.de");
+        let row = crate::listing::Row::from_summary(crate::mail::Summary {
+            sender_address: "ana@example.com".into(),
+            people: vec![met],
+            ..crate::testing::Fake::thread("t", &["INBOX"], 1)
+        });
+        let own = ["me@example.com".to_string()];
+        assert_eq!(crate::grouping::entry_of(&row, &own), None);
     }
 
     #[test]

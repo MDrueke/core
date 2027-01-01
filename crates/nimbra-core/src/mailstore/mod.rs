@@ -20,12 +20,14 @@
 //! encrypted file. Queries are parameterized. Nothing here logs mail content, addresses,
 //! ids or keys.
 
+mod answers;
 mod backfill;
 mod files;
 mod filling;
 mod import;
 mod lanes;
 mod lists;
+mod near;
 mod network;
 mod overlap;
 
@@ -70,6 +72,8 @@ const READERS: usize = 4;
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a read waits for the writes handed over before it.
 const READ_WAIT: Duration = Duration::from_secs(10);
+/// And a search, asked at each key while mail is being kept: it finds what is there.
+const SEARCH_WAIT: Duration = Duration::from_millis(150);
 
 /// How often a write waiting its turn looks whether its caller was given up on (`write`).
 const GIVE_UP_EVERY: Duration = Duration::from_millis(250);
@@ -214,6 +218,8 @@ pub struct MailStore {
     readers: Arc<Mutex<Vec<Connection>>>,
     /// Read or written since the connections last let go of their pages (`QUIET`).
     used: Arc<AtomicBool>,
+    /// The search index's words, once a search looked among them (`near`).
+    words: Arc<near::KeptWords>,
     closed: AtomicBool,
     /// The account's record store, where the apps keep its labels (`listing::META`):
     /// whether a label is a shared mailbox's folder. `None` for a database of its own.
@@ -293,6 +299,8 @@ impl MailStore {
         let readers: Arc<Mutex<Vec<Connection>>> = Arc::default();
         let used = Arc::new(AtomicBool::new(false));
         let (idle_readers, idle) = (readers.clone(), used.clone());
+        let words: Arc<near::KeptWords> = Arc::default();
+        let idle_words = words.clone();
         let writer = std::thread::Builder::new()
             .name("nimbra-mail-db".into())
             .spawn(move || {
@@ -333,6 +341,7 @@ impl MailStore {
                         Next::Quiet => {
                             if idle.swap(false, Ordering::SeqCst) {
                                 release_memory(&connection, &idle_readers);
+                                *locked(&idle_words) = None;
                             }
                         }
                         Next::Closed => break,
@@ -348,6 +357,7 @@ impl MailStore {
             writer: Mutex::new(Some(writer)),
             readers,
             used,
+            words,
             closed: AtomicBool::new(false),
             records: None,
         })
@@ -441,6 +451,16 @@ impl MailStore {
         self.read_after_writes(true, look)
     }
 
+    /// `read` for a search, which hardly waits for the writes (`SEARCH_WAIT`): an account
+    /// whose older mail comes in has some going on all along, a few seconds each. Blocking.
+    fn read_to_search<R>(&self, look: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        if !ON_WRITER.get() {
+            let asked = self.lanes.handed(Lane::Main);
+            self.lanes.wait_for(Lane::Main, asked, SEARCH_WAIT);
+        }
+        self.read_after_writes(false, look)
+    }
+
     /// `read`, but `after_writes` false reads what the database has now, without waiting
     /// for the writes handed over before: for a shortcut, which must never wait behind the
     /// fill's writes. Blocking.
@@ -528,7 +548,8 @@ impl MailStore {
             let cleared = in_transaction(connection, |tx| {
                 let marks: Vec<String> = ONCE.iter().map(|mark| format!("'{mark}'")).collect();
                 tx.execute_batch(&format!(
-                    "DELETE FROM search; DELETE FROM members; DELETE FROM contents;
+                    "DELETE FROM search; DELETE FROM members; DELETE FROM met; DELETE FROM near_words;
+                     DELETE FROM contents;
                      DELETE FROM threads; DELETE FROM mailboxes; DELETE FROM listed;
                      DELETE FROM state
                        WHERE key NOT IN ('imported', 'window', 'fill_bytes', {});",
@@ -800,14 +821,36 @@ impl MailStore {
         let Some((matching, rest)) = kept_query(query) else {
             return Ok(0);
         };
-        if rest.is_empty() {
-            let first = (i64::MAX, i64::MAX);
-            return self
-                .read(|db| Ok(newest_found(db, &matching, false, usize::MAX, first)?.len()));
+        let first = (i64::MAX, i64::MAX);
+        let asked = answers::Asked::new(&rest, label);
+        let looked = self.read_to_search(|db| {
+            let db = db.unchecked_transaction()?;
+            let matching = near::widened(&db, &self.words, query, matching)?;
+            let found = newest_found(&db, &matching, false, usize::MAX, first)?;
+            if rest.is_empty() {
+                return Ok(found.len());
+            }
+            let mut count = 0;
+            for rowid in found {
+                crate::quota::go_on()?;
+                count += usize::from(asked.matches(&db, rowid)?);
+            }
+            Ok(count)
+        });
+        self.keep_learned(asked.learned());
+        looked
+    }
+
+    /// Keeps what a search read of messages, given up on or not, and of the index's words,
+    /// for the next one.
+    fn keep_learned(&self, learned: answers::Learned) {
+        let words = locked(&self.words).clone();
+        if let Some(words) = words.filter(|words| words.unkept()) {
+            self.write_soon(move |tx| words.keep(tx));
         }
-        let mut count = 0;
-        self.search_each(query, usize::MAX, label, false, None, |_| count += 1)?;
-        Ok(count)
+        if !learned.is_empty() {
+            self.write_soon(move |tx| learned.keep(tx));
+        }
     }
 
     /// `search` of the messages kept one by one (`mail::message_row_id`), for a list of
@@ -853,8 +896,8 @@ impl MailStore {
         // A row still to be settled may not be found in the end: they are read one after the
         // other, newest first, until enough are found or the index has no more.
         let most = if rest.is_empty() { count } else { usize::MAX };
-        let today = crate::query::today();
-        self.read(|db| {
+        let asked = answers::Asked::new(&rest, label);
+        let looked = self.read_to_search(|db| {
             // One look at the database, so the rows are the ones the index found.
             let db = db.unchecked_transaction()?;
             let mut read = db.prepare_cached(&format!(
@@ -875,6 +918,7 @@ impl MailStore {
                 }
                 None => (i64::MAX, i64::MAX),
             };
+            let matching = near::widened(&db, &self.words, query, matching)?;
             let mut found = 0;
             for rowid in newest_found(&db, &matching, messages, most, past)? {
                 if found == count {
@@ -882,17 +926,16 @@ impl MailStore {
                 }
                 // Given up on: something else is typed by now (`quota::unless`).
                 crate::quota::go_on()?;
-                let (_, row) = read.query_row([rowid], |row| read_row(row, false, None))?;
-                if rest.is_empty()
-                    || rest.matches(&row, &crate::query::haystack(&row), today, &label)
-                        == Some(true)
-                {
+                if rest.is_empty() || asked.matches(&db, rowid)? {
+                    let (_, row) = read.query_row([rowid], |row| read_row(row, false, None))?;
                     found += 1;
                     each(row);
                 }
             }
             Ok(())
-        })
+        });
+        self.keep_learned(asked.learned());
+        looked
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -1045,7 +1088,7 @@ impl MailStore {
 
 /// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
 /// of an empty store too.
-const ONCE: [&str; 10] = [
+const ONCE: [&str; 11] = [
     LEFT_SPAM_AND_TRASH,
     MESSAGE_IDS_FILLED,
     HTML_LIMITS_RAISED,
@@ -1056,6 +1099,7 @@ const ONCE: [&str; 10] = [
     INBOX_PROOF_READ,
     DECRYPTED_KEPT,
     QUOTES_INDEXED,
+    ROWS_FORMAT,
 ];
 /// The state key of the window.
 const WINDOW: &str = "window";
@@ -1313,6 +1357,8 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
             .pragma_update_and_check(None, "wal_autocheckpoint", CHECKPOINT_PAGES, |_| Ok(()))?;
         connection.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     } else {
+        // Before it only reads: a list of the connection's own, not of the file.
+        near::list_words(&connection)?;
         connection.pragma_update(None, "query_only", true)?;
     }
     Ok(connection)
@@ -1497,6 +1543,8 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
     keep_columns(connection)?;
+    answers::keep_met(connection)?;
+    near::keep_words(connection)?;
     keep_brief(connection)?;
     keep_decrypted(connection)?;
     keep_listed(connection)?;
@@ -1504,12 +1552,29 @@ fn tidy(connection: &mut Connection) -> Result<()> {
     files::keep_files(connection)?;
     lists::keep_lists(connection)?;
     forget_misnamed(connection)?;
+    relist_older_rows(connection)?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
     }
     let tx = connection.transaction()?;
     leave_spam_and_trash(&tx)?;
     set_value(&tx, LEFT_SPAM_AND_TRASH, &true)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Has the next `sync` list the first page of each kept mailbox afresh when its rows were
+/// kept in an older format (`listing::ROWS`). Not All Mail's: the fill would list all of it
+/// again.
+fn relist_older_rows(connection: &mut Connection) -> Result<()> {
+    if get_value::<u32>(connection, ROWS_FORMAT)?.is_some_and(|kept| kept >= listing::ROWS) {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    let kept = mailboxes(&tx)?.into_iter();
+    let names = kept.filter(|m| m.view != View::AllMail).map(|m| m.name);
+    relist_next(&tx, names.collect())?;
+    set_value(&tx, ROWS_FORMAT, &listing::ROWS)?;
     tx.commit()?;
     Ok(())
 }
@@ -1951,6 +2016,9 @@ const MESSAGES_DUE: &str = "messages_due";
 /// done, and the kept mailboxes still to list. A relist cut short goes on from it.
 const RELIST_DUE: &str = "relist_due";
 
+/// The state key of the rows' format the store was last opened with (`listing::ROWS`).
+const ROWS_FORMAT: &str = "rows_format";
+
 /// The state key of a sync under way (`network::SyncDue`): the changed threads it has read
 /// so far. One cut short goes on from it.
 const SYNC_DUE: &str = "sync_due";
@@ -2146,19 +2214,25 @@ pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
             set_edge(tx, &kept.name, kept.edge, None, false, false)?;
             names.insert(kept.name.clone());
         }
-        // Without a point in the feed, the next sync lists every mailbox again anyway.
-        if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
-            let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
-                network::RelistDue {
-                    point,
-                    names: Default::default(),
-                }
-            });
-            due.names.append(&mut names);
-            set_value(tx, RELIST_DUE, &due)?;
-        }
-        Ok(())
+        relist_next(tx, names)
     })
+}
+
+/// Has the next `sync` list these kept mailboxes afresh (`RELIST_DUE`), with those a relist
+/// under way has still to list. The feed is then followed from where it was.
+fn relist_next(tx: &Transaction, mut names: std::collections::BTreeSet<String>) -> Result<()> {
+    // Without a point in the feed, the next sync lists every mailbox again anyway.
+    if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
+        let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
+            network::RelistDue {
+                point,
+                names: Default::default(),
+            }
+        });
+        due.names.append(&mut names);
+        set_value(tx, RELIST_DUE, &due)?;
+    }
+    Ok(())
 }
 
 fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
@@ -2402,17 +2476,34 @@ fn set_edge(
 /// How far down a mailbox's rows can be shown from the store: its own edge, or All Mail's
 /// when that is further down and the mailbox is part of All Mail (`borrows_all_mail`);
 /// never past the window (but in Drafts). The second: whether the server has nothing past
-/// it.
+/// it, nor the store a row it leaves out (`lists_past_window`).
 fn shown_down_to(db: &Connection, kept: &Mailbox, shared: Option<bool>) -> Result<(Cursor, bool)> {
     let known = known_down_to(db, kept, shared)?;
-    let floor = match cutoff_of(db)? {
+    let cutoff = cutoff_of(db)?;
+    let floor = match cutoff {
         Some(cutoff) if kept.view != View::Drafts => known.max(Cursor {
             timestamp_ms: cutoff,
             thread: i64::MIN,
         }),
         _ => known,
     };
-    Ok((floor, known == Cursor::BOTTOM))
+    let whole = known == Cursor::BOTTOM && !lists_past_window(db, kept, cutoff)?;
+    Ok((floor, whole))
+}
+
+/// Whether a kept mailbox lists rows older than the window, which its pages from the store
+/// leave out (`shown_down_to`): a conversation kept for its draft, or for a reply sent since
+/// the last message received. Even with all of the mailbox in the store, those are still to
+/// come from the server (`network::past_window`). Never in Drafts, shown whatever its age.
+fn lists_past_window(db: &Connection, kept: &Mailbox, cutoff: Option<i64>) -> Result<bool> {
+    let Some(cutoff) = cutoff.filter(|_| kept.view != View::Drafts) else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM members WHERE mailbox = ?1 AND timestamp_ms < ?2)",
+        params![kept.name, cutoff],
+        |r| r.get(0),
+    )?)
 }
 
 fn known_down_to(db: &Connection, kept: &Mailbox, shared: Option<bool>) -> Result<Cursor> {
@@ -2617,8 +2708,8 @@ fn newest_found(
          AND (timestamp_ms, rowid) < (?2, ?3)",
         rows_of(messages)
     );
-    let words = match matching {
-        Found::Words(words) => words,
+    let (words, named) = match matching {
+        Found::Words { words, named } => (words, named),
         // Without words, the rows with files or an invitation, or with neither.
         Found::Files(files) => {
             let files = match files {
@@ -2636,6 +2727,11 @@ fn newest_found(
         .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
         .query_map([words], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    if !named.is_empty() {
+        found.extend(named);
+        found.sort_unstable();
+        found.dedup();
+    }
     crate::quota::go_on()?;
     if found.len() <= LOOK_UP {
         let mut look = db.prepare_cached(&format!(
@@ -3293,6 +3389,7 @@ fn put_data(
         bytes as i64,
         now_ms()
     ])?;
+    answers::forget(tx, rowid)?;
     let headers = std::iter::once(&content.header)
         .chain(content.earlier.iter().map(|e| &e.header))
         .chain(content.aside.iter().map(|e| &e.header));
@@ -3513,7 +3610,8 @@ impl Content {
 
 /// Whether the kept mail can answer a search (`MailStore::search`): it has words to look up
 /// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
-/// it could only guess at (a word in an `OR` with other kinds of words).
+/// it could only guess at (a word in an `OR` with other kinds of words). People and subjects
+/// may be in an `OR` with each other.
 pub fn can_search(query: &Query) -> bool {
     kept_query(query).is_some()
 }
@@ -3543,11 +3641,8 @@ pub fn answers_whole(query: &Query) -> bool {
         | What::Attachment => true,
         _ => false,
     };
-    kept_query(query).is_some_and(|(_, rest)| {
-        rest.groups
-            .iter()
-            .all(|group| matches!(group.0.as_slice(), [term] if settled(term)))
-    })
+    kept_query(query)
+        .is_some_and(|(_, rest)| rest.groups.iter().all(|group| group.0.iter().all(settled)))
 }
 
 /// What the kept mail is asked for a search: its words as `fts_query` has them, and the
@@ -3555,8 +3650,12 @@ pub fn answers_whole(query: &Query) -> bool {
 /// none reads the rows that say so, newest first, the rest settled by each. `None` when the
 /// kept mail cannot answer it.
 fn kept_query(query: &Query) -> Option<(Found, Query)> {
-    if let Some((matching, rest)) = fts_query(query) {
-        return Some((Found::Words(matching), rest));
+    if let Some((matching, rest)) = fts_query(query, &near::Near::default()) {
+        let words = Found::Words {
+            words: matching,
+            named: Vec::new(),
+        };
+        return Some((words, rest));
     }
     let (at, files) =
         query
@@ -3586,23 +3685,52 @@ fn kept_query(query: &Query) -> Option<(Found, Query)> {
 /// none, those with files attached (or without).
 #[derive(Clone)]
 enum Found {
-    Words(String),
+    /// An FTS5 query, and rows found beside it by the names of their files (`near`).
+    Words {
+        words: String,
+        named: Vec<i64>,
+    },
     Files(bool),
+}
+
+/// An address without its last part, all the index is asked for: words starting as its end
+/// does ("com") are in every email. Its rows are settled one by one.
+fn before_its_end(address: &str) -> Option<&str> {
+    if !address.contains('@') {
+        return None;
+    }
+    let between = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric();
+    let before = &address[..address.trim_end().rfind(between)?];
+    before.contains(char::is_alphanumeric).then_some(before)
 }
 
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each
 /// word a quoted string (quotes doubled), any word starting so, all of them (`OR` between
 /// words as typed, `NOT` before those left out); the people and subject words as words in
-/// those columns, to narrow it. Never the words as syntax. `None` when nothing narrows it
-/// (it would read every row) or a word sits in an `OR` with other kinds.
-fn fts_query(query: &Query) -> Option<(String, Query)> {
+/// those columns, to narrow it (any of several in an `OR`). Never the words as syntax. `None`
+/// when nothing narrows it (it would read every row) or a word sits in an `OR` with other
+/// kinds. Each word is looked for with those `near` has beside it.
+fn fts_query(query: &Query, near: &near::Near) -> Option<(String, Query)> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
     let word = |term: &Term| match &term.what {
-        What::Text(text) if !term.not => Some(format!("{}*", quoted(text))),
+        What::Text(text) if !term.not => Some(near.or(text, format!("{}*", quoted(text)))),
         // That word whole: not one it starts.
         What::Word(text) if !term.not => Some(quoted(text)),
         What::With(address) if !term.not => Some(format!("people : {}", quoted(address))),
         _ => None,
+    };
+    let narrowed = |term: &Term| {
+        let (column, v) = match &term.what {
+            _ if term.not => return None,
+            What::From(v) | What::To(v) | What::Cc(v) => ("people", v),
+            What::Subject(v) => ("subject", v),
+            _ => return None,
+        };
+        let words = match before_its_end(v).filter(|_| column == "people") {
+            Some(before) => quoted(before),
+            None => near.or(v, format!("{}*", quoted(v))),
+        };
+        Some(format!("{column} : {words}"))
     };
     let mut all = Vec::new();
     let mut left_out = Vec::new();
@@ -3638,13 +3766,20 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
                 left_out.push(quoted(text));
                 continue;
             }
-            [Term { not: false, what }] => match what {
-                What::From(v) | What::To(v) | What::Cc(v) => {
-                    all.push(format!("people : {}*", quoted(v)));
+            // Several of them: the rows any one finds.
+            terms if terms.iter().all(|t| narrowed(t).is_some()) => {
+                let mut columns: Vec<String> = Vec::new();
+                for column in terms.iter().filter_map(narrowed) {
+                    // To or Cc of the same person look in the same place.
+                    if !columns.contains(&column) {
+                        columns.push(column);
+                    }
                 }
-                What::Subject(v) => all.push(format!("subject : {}*", quoted(v))),
-                _ => {}
-            },
+                all.push(match columns.as_slice() {
+                    [one] => one.clone(),
+                    _ => format!("({})", columns.join(" OR ")),
+                });
+            }
             terms
                 if terms
                     .iter()
@@ -3659,7 +3794,8 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
     if all.is_empty() {
         return None;
     }
-    let mut matching = all.join(" ");
+    // Written out: words side by side mean it too, but not beside a parenthesis.
+    let mut matching = all.join(" AND ");
     for word in left_out {
         matching = format!("{matching} NOT {word}");
     }

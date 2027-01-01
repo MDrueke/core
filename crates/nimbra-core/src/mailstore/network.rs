@@ -11,8 +11,9 @@ use rusqlite::{Transaction, params};
 use super::{
     Cursor, HISTORY, MESSAGES_DUE, MailStore, Mailbox, PAST_WINDOW, RELIST_DUE, SYNC_DUE,
     add_mailbox, all_mail_of, cutoff_of, delete_messages_of, delete_thread, get_value, in_window,
-    lists_messages, mailbox, mailboxes, names_recipient, note_done, past_window_in, place,
-    put_thread, set_edge, set_value, shown_down_to, stored_name, stored_name_of, stored_thread,
+    lists_messages, lists_past_window, mailbox, mailboxes, names_recipient, note_done,
+    past_window_in, place, put_thread, set_edge, set_value, shown_down_to, stored_name,
+    stored_name_of, stored_thread,
 };
 use crate::listing::Row;
 use crate::mail::{self, HistoryExpired, Summary, View};
@@ -313,7 +314,17 @@ pub(crate) fn extend(
     let token: Option<String> = match &kept {
         // Never listed: its first page, after the feed's point.
         None => None,
-        Some(kept) if kept.complete => return Ok(Extended::End),
+        Some(kept) if kept.complete => {
+            // All of it is here, but what is past the window is not shown from here: from
+            // the server, found from the top.
+            let kept = kept.clone();
+            let past = db.read(move |db| lists_past_window(db, &kept, cutoff))?;
+            return Ok(if past {
+                Extended::AtWindow(None)
+            } else {
+                Extended::End
+            });
+        }
         Some(kept) if kept.at_window => {
             // Down to the window already, and the window is no longer than it was.
             let edge = kept.edge.map_or(i64::MIN, |e| e.timestamp_ms);
@@ -1191,7 +1202,29 @@ fn finish_relist(
 ) -> Result<Synced> {
     for listed in kept.into_iter().filter(|m| due.names.contains(&m.name)) {
         crate::quota::go_on()?;
-        relist_mailbox(client, db, listed)?;
+        let name = listed.name.clone();
+        // A label, or the one chosen for Done.
+        let labelled = matches!(listed.view.base(), View::Label(_) | View::Done);
+        match relist_mailbox(client, db, listed) {
+            // Deleted since it was kept: tried again at each sync, it would hold up every
+            // change after it for good.
+            Err(error) if labelled && refused_for_good(&error) => {
+                eprintln!("nimbra: a kept label is not on the server any more; left as it was");
+                db.write(move |tx| {
+                    tx.execute(
+                        "UPDATE mailboxes SET stale = 1 WHERE name = ?1",
+                        params![name],
+                    )?;
+                    if let Some(mut due) = get_value::<RelistDue>(tx, RELIST_DUE)?
+                        && due.names.remove(&name)
+                    {
+                        set_value(tx, RELIST_DUE, &due)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            done => done?,
+        }
     }
     let point = due.point;
     db.write(move |tx| {
@@ -1204,6 +1237,14 @@ fn finish_relist(
         counts: (!count_ids.is_empty()).then(|| client.counts(count_ids)),
         ..Default::default()
     })
+}
+
+/// Whether the server will not list a label however often it is asked: it has none by that id
+/// (404), or takes the id for none at all (400).
+fn refused_for_good(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<mail::Answered>()
+        .is_some_and(|answer| matches!(answer.code, 400 | 404))
 }
 
 /// Lists a kept mailbox's first page afresh: its rows as the server has them now, and

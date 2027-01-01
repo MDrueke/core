@@ -1157,6 +1157,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_sweep_filters(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_sender_groups(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_sender_threads(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_all_inboxes(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_attachment_facts(
@@ -1350,6 +1354,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_nimbra_ffi_checksum_method_engine_restore_template(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_save_template(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_set_template_recipients(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_template_named(
     ): Int
@@ -1706,6 +1712,10 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_sweep_filters(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
+    external fun uniffi_nimbra_ffi_fn_method_engine_sender_groups(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,`rows`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_sender_threads(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,`unreadOnly`: Byte,`page`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_all_inboxes(`ptr`: Long,`perAccount`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_attachment_facts(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`threadIds`: RustBuffer.ByValue,`newestMs`: Long,uniffi_out_err: Pointer, 
@@ -1899,6 +1909,8 @@ internal object UniffiLib {
     external fun uniffi_nimbra_ffi_fn_method_engine_restore_template(`ptr`: Long,`deleted`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_nimbra_ffi_fn_method_engine_save_template(`ptr`: Long,`name`: RustBuffer.ByValue,`untitled`: RustBuffer.ByValue,`subject`: RustBuffer.ByValue,`html`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_set_template_recipients(`ptr`: Long,`templateId`: RustBuffer.ByValue,`to`: RustBuffer.ByValue,`cc`: RustBuffer.ByValue,`bcc`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_template_named(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -2480,7 +2492,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_alias_signature() and 0xFFFF) != 57237) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply() and 0xFFFF) != 29992) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply() and 0xFFFF) != 21805) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply_many() and 0xFFFF) != 28805) {
@@ -2591,7 +2603,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_import_gmail_signature() and 0xFFFF) != 22459) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_keeps_tags() and 0xFFFF) != 29413) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_keeps_tags() and 0xFFFF) != 15813) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_kept_account_photo() and 0xFFFF) != 12275) {
@@ -2742,6 +2754,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() and 0xFFFF) != 14360) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sender_groups() and 0xFFFF) != 55032) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sender_threads() and 0xFFFF) != 45855) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() and 0xFFFF) != 45754) {
@@ -3032,7 +3050,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_restore_template() and 0xFFFF) != 59409) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_save_template() and 0xFFFF) != 261) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_save_template() and 0xFFFF) != 44274) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_set_template_recipients() and 0xFFFF) != 36225) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_template_named() and 0xFFFF) != 50770) {
@@ -4729,7 +4750,8 @@ public interface EngineInterface {
      * Done, star, read and the like. Offline, it waits in the account's queue and is made
      * once the server can be reached (`catch_up`), as on the Mac. So does one on a thread
      * that has a change waiting already, also online: an Undo is made after what it undoes
-     * (`Queued`; call `catch_up`). Network.
+     * (`Queued`; call `catch_up`). The kept counts (`cached_counts`, `badge_count`) follow
+     * what the server took, and at once the Undo that waits of the last of those. Network.
      */
     fun `apply`(`accountId`: kotlin.String, `threadId`: kotlin.String, `action`: ThreadAction): ActionOutcome
     
@@ -5042,7 +5064,7 @@ public interface EngineInterface {
     
     /**
      * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
-     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * keywords, also one that is `folders_only`; never Gmail or Proton Mail Bridge): its
      * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
      * like without moving anything, and made with `create_tag`. Offer them as labels and
      * its folders in Move to. Opens the account; no network of its own (`false` until its
@@ -5443,6 +5465,28 @@ public interface EngineInterface {
      * mailbox shown again. Network (nothing for an account without filters).
      */
     fun `sweepFilters`(`accountId`: kotlin.String): kotlin.UInt
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+    fun `senderGroups`(`accountId`: kotlin.String?, `mailbox`: Mailbox, `options`: GroupOptions, `rows`: List<ThreadRow>): List<SenderGroup>
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    fun `senderThreads`(`accountId`: kotlin.String, `mailbox`: Mailbox, `address`: kotlin.String, `unreadOnly`: kotlin.Boolean, `page`: kotlin.String?): ThreadPage
     
     /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -6219,9 +6263,16 @@ public interface EngineInterface {
     /**
      * Saves a message as a template: `html` is what the user wrote, without the signature
      * and the quote (`split_draft_html`). A template of that name is replaced, in its
-     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     * place, and keeps its recipients. Without a name it is `untitled` (the app's
+     * "Untitled"). As it was kept. Disk.
      */
     fun `saveTemplate`(`name`: kotlin.String, `untitled`: kotlin.String, `subject`: kotlin.String, `html`: kotlin.String): MailTemplate
+    
+    /**
+     * Chooses who a message the template is put into also goes to: in each field only what
+     * is an address, each once. As it was kept; `nil` when there is no such one. Disk.
+     */
+    fun `setTemplateRecipients`(`templateId`: kotlin.String, `to`: List<kotlin.String>, `cc`: List<kotlin.String>, `bcc`: List<kotlin.String>): MailTemplate?
     
     /**
      * Whether a template has the name (case and spaces aside), which `save_template` would
@@ -7308,7 +7359,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * Done, star, read and the like. Offline, it waits in the account's queue and is made
      * once the server can be reached (`catch_up`), as on the Mac. So does one on a thread
      * that has a change waiting already, also online: an Undo is made after what it undoes
-     * (`Queued`; call `catch_up`). Network.
+     * (`Queued`; call `catch_up`). The kept counts (`cached_counts`, `badge_count`) follow
+     * what the server took, and at once the Undo that waits of the last of those. Network.
      */
     @Throws(NimbraException::class)override fun `apply`(`accountId`: kotlin.String, `threadId`: kotlin.String, `action`: ThreadAction): ActionOutcome {
             return FfiConverterTypeActionOutcome.lift(
@@ -8111,7 +8163,7 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     
     /**
      * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
-     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * keywords, also one that is `folders_only`; never Gmail or Proton Mail Bridge): its
      * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
      * like without moving anything, and made with `create_tag`. Offer them as labels and
      * its folders in Move to. Opens the account; no network of its own (`false` until its
@@ -9197,6 +9249,60 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
         it,
         
         FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */override fun `senderGroups`(`accountId`: kotlin.String?, `mailbox`: Mailbox, `options`: GroupOptions, `rows`: List<ThreadRow>): List<SenderGroup> {
+            return FfiConverterSequenceTypeSenderGroup.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_sender_groups(
+        it,
+        
+        FfiConverterOptionalString.lower(`accountId`),
+        FfiConverterTypeMailbox.lower(`mailbox`),
+        FfiConverterTypeGroupOptions.lower(`options`),
+        FfiConverterSequenceTypeThreadRow.lower(`rows`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    @Throws(NimbraException::class)override fun `senderThreads`(`accountId`: kotlin.String, `mailbox`: Mailbox, `address`: kotlin.String, `unreadOnly`: kotlin.Boolean, `page`: kotlin.String?): ThreadPage {
+            return FfiConverterTypeThreadPage.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_sender_threads(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailbox.lower(`mailbox`),
+        FfiConverterString.lower(`address`),
+        FfiConverterBoolean.lower(`unreadOnly`),
+        FfiConverterOptionalString.lower(`page`),_status)
 }
     }
     )
@@ -11258,7 +11364,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Saves a message as a template: `html` is what the user wrote, without the signature
      * and the quote (`split_draft_html`). A template of that name is replaced, in its
-     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     * place, and keeps its recipients. Without a name it is `untitled` (the app's
+     * "Untitled"). As it was kept. Disk.
      */
     @Throws(TemplateException::class)override fun `saveTemplate`(`name`: kotlin.String, `untitled`: kotlin.String, `subject`: kotlin.String, `html`: kotlin.String): MailTemplate {
             return FfiConverterTypeMailTemplate.lift(
@@ -11271,6 +11378,28 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
         FfiConverterString.lower(`untitled`),
         FfiConverterString.lower(`subject`),
         FfiConverterString.lower(`html`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Chooses who a message the template is put into also goes to: in each field only what
+     * is an address, each once. As it was kept; `nil` when there is no such one. Disk.
+     */
+    @Throws(TemplateException::class)override fun `setTemplateRecipients`(`templateId`: kotlin.String, `to`: List<kotlin.String>, `cc`: List<kotlin.String>, `bcc`: List<kotlin.String>): MailTemplate? {
+            return FfiConverterOptionalTypeMailTemplate.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TemplateException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_set_template_recipients(
+        it,
+        
+        FfiConverterString.lower(`templateId`),
+        FfiConverterSequenceString.lower(`to`),
+        FfiConverterSequenceString.lower(`cc`),
+        FfiConverterSequenceString.lower(`bcc`),_status)
 }
     }
     )
@@ -14835,6 +14964,53 @@ public object FfiConverterTypeFoundPerson: FfiConverterRustBuffer<FoundPerson> {
 
 
 /**
+ * Which conversations a group counts.
+ */
+data class GroupOptions (
+    /**
+     * Only the unread ones (the Unread filter).
+     */
+    var `unreadOnly`: kotlin.Boolean = false 
+    , 
+    /**
+     * Not the starred ones, which keep rows of their own (Starred first).
+     */
+    var `starredApart`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeGroupOptions: FfiConverterRustBuffer<GroupOptions> {
+    override fun read(buf: ByteBuffer): GroupOptions {
+        return GroupOptions(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: GroupOptions) = (
+            FfiConverterBoolean.allocationSize(value.`unreadOnly`) +
+            FfiConverterBoolean.allocationSize(value.`starredApart`)
+    )
+
+    override fun write(value: GroupOptions, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`unreadOnly`, buf)
+            FfiConverterBoolean.write(value.`starredApart`, buf)
+    }
+}
+
+
+
+/**
  * How an account's inbox is divided, for its settings (`Engine::inbox_categories`).
  */
 data class InboxCategories (
@@ -15691,7 +15867,8 @@ public object FfiConverterTypeMailServers: FfiConverterRustBuffer<MailServers> {
 
 /**
  * A message saved to start others from: its subject (may be empty) and its text, with its
- * formatting and pictures. Never its recipients, attachments, signature or quote.
+ * formatting and pictures. Never its attachments, signature or quote. Its recipients are
+ * only those chosen for it (`Engine::set_template_recipients`).
  */
 data class MailTemplate (
     var `id`: kotlin.String
@@ -15707,6 +15884,15 @@ data class MailTemplate (
      * Cleaned, as a signature is: it goes in the composer as it is.
      */
     var `html`: kotlin.String
+    , 
+    /**
+     * Who a message it is put into also goes to: add those it does not have yet.
+     */
+    var `to`: List<kotlin.String> = listOf() 
+    , 
+    var `cc`: List<kotlin.String> = listOf() 
+    , 
+    var `bcc`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -15727,6 +15913,9 @@ public object FfiConverterTypeMailTemplate: FfiConverterRustBuffer<MailTemplate>
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -15734,7 +15923,10 @@ public object FfiConverterTypeMailTemplate: FfiConverterRustBuffer<MailTemplate>
             FfiConverterString.allocationSize(value.`id`) +
             FfiConverterString.allocationSize(value.`name`) +
             FfiConverterString.allocationSize(value.`subject`) +
-            FfiConverterString.allocationSize(value.`html`)
+            FfiConverterString.allocationSize(value.`html`) +
+            FfiConverterSequenceString.allocationSize(value.`to`) +
+            FfiConverterSequenceString.allocationSize(value.`cc`) +
+            FfiConverterSequenceString.allocationSize(value.`bcc`)
     )
 
     override fun write(value: MailTemplate, buf: ByteBuffer) {
@@ -15742,6 +15934,9 @@ public object FfiConverterTypeMailTemplate: FfiConverterRustBuffer<MailTemplate>
             FfiConverterString.write(value.`name`, buf)
             FfiConverterString.write(value.`subject`, buf)
             FfiConverterString.write(value.`html`, buf)
+            FfiConverterSequenceString.write(value.`to`, buf)
+            FfiConverterSequenceString.write(value.`cc`, buf)
+            FfiConverterSequenceString.write(value.`bcc`, buf)
     }
 }
 
@@ -16780,6 +16975,12 @@ data class Preferences (
     var `deduplicateMail`: kotlin.Boolean = false 
     , 
     /**
+     * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+     * unless turned on.
+     */
+    var `groupBySender`: kotlin.Boolean = false 
+    , 
+    /**
      * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
      * `note_default_color()`. Another colour is taken as `None`.
      */
@@ -16828,6 +17029,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
         )
@@ -16857,6 +17059,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.allocationSize(value.`conversations`) +
             FfiConverterBoolean.allocationSize(value.`attachmentsAbove`) +
             FfiConverterBoolean.allocationSize(value.`deduplicateMail`) +
+            FfiConverterBoolean.allocationSize(value.`groupBySender`) +
             FfiConverterOptionalString.allocationSize(value.`noteColor`) +
             FfiConverterBoolean.allocationSize(value.`hideRowNotes`)
     )
@@ -16885,6 +17088,7 @@ public object FfiConverterTypePreferences: FfiConverterRustBuffer<Preferences> {
             FfiConverterBoolean.write(value.`conversations`, buf)
             FfiConverterBoolean.write(value.`attachmentsAbove`, buf)
             FfiConverterBoolean.write(value.`deduplicateMail`, buf)
+            FfiConverterBoolean.write(value.`groupBySender`, buf)
             FfiConverterOptionalString.write(value.`noteColor`, buf)
             FfiConverterBoolean.write(value.`hideRowNotes`, buf)
     }
@@ -17706,6 +17910,53 @@ public object FfiConverterTypeSendLaterTime: FfiConverterRustBuffer<SendLaterTim
 
 
 /**
+ * The conversations with one person or service, which share a row.
+ */
+data class SenderGroup (
+    /**
+     * The address they are all with, in lower case.
+     */
+    var `sender`: kotlin.String
+    , 
+    /**
+     * Two or more, in the order of the list.
+     */
+    var `threads`: List<ThreadRow>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSenderGroup: FfiConverterRustBuffer<SenderGroup> {
+    override fun read(buf: ByteBuffer): SenderGroup {
+        return SenderGroup(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeThreadRow.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SenderGroup) = (
+            FfiConverterString.allocationSize(value.`sender`) +
+            FfiConverterSequenceTypeThreadRow.allocationSize(value.`threads`)
+    )
+
+    override fun write(value: SenderGroup, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sender`, buf)
+            FfiConverterSequenceTypeThreadRow.write(value.`threads`, buf)
+    }
+}
+
+
+
+/**
  * A sender's picture, as it is shown: a bitmap of at most 2048 pixels a side (an SVG
  * logo or icon is drawn into a PNG of the size asked).
  */
@@ -18469,6 +18720,12 @@ data class TextSpan (
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     var `link`: kotlin.String?
+    , 
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    var `phone`: kotlin.String? = null 
     
 ){
     
@@ -18491,6 +18748,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -18500,7 +18758,8 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.allocationSize(value.`bold`) +
             FfiConverterBoolean.allocationSize(value.`italic`) +
             FfiConverterBoolean.allocationSize(value.`code`) +
-            FfiConverterOptionalString.allocationSize(value.`link`)
+            FfiConverterOptionalString.allocationSize(value.`link`) +
+            FfiConverterOptionalString.allocationSize(value.`phone`)
     )
 
     override fun write(value: TextSpan, buf: ByteBuffer) {
@@ -18510,6 +18769,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.write(value.`italic`, buf)
             FfiConverterBoolean.write(value.`code`, buf)
             FfiConverterOptionalString.write(value.`link`, buf)
+            FfiConverterOptionalString.write(value.`phone`, buf)
     }
 }
 
@@ -18676,6 +18936,12 @@ data class ThreadRow (
      * `Engine::copy_to_answer`.
      */
     var `copies`: List<RowCopy> = listOf() 
+    , 
+    /**
+     * The address of everyone any of its messages was written to (To and Cc), at most 10,
+     * for `Engine::sender_groups`. Empty for a row kept before it was.
+     */
+    var `writtenTo`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -18715,6 +18981,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeRowCopy.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -18741,7 +19008,8 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterSequenceTypePerson.allocationSize(value.`recipients`) +
             FfiConverterOptionalString.allocationSize(value.`messageKey`) +
             FfiConverterOptionalString.allocationSize(value.`latestMessageId`) +
-            FfiConverterSequenceTypeRowCopy.allocationSize(value.`copies`)
+            FfiConverterSequenceTypeRowCopy.allocationSize(value.`copies`) +
+            FfiConverterSequenceString.allocationSize(value.`writtenTo`)
     )
 
     override fun write(value: ThreadRow, buf: ByteBuffer) {
@@ -18768,6 +19036,7 @@ public object FfiConverterTypeThreadRow: FfiConverterRustBuffer<ThreadRow> {
             FfiConverterOptionalString.write(value.`messageKey`, buf)
             FfiConverterOptionalString.write(value.`latestMessageId`, buf)
             FfiConverterSequenceTypeRowCopy.write(value.`copies`, buf)
+            FfiConverterSequenceString.write(value.`writtenTo`, buf)
     }
 }
 
@@ -26175,6 +26444,34 @@ public object FfiConverterSequenceTypeSendLaterTime: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeSendLaterTime.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeSenderGroup: FfiConverterRustBuffer<List<SenderGroup>> {
+    override fun read(buf: ByteBuffer): List<SenderGroup> {
+        val len = buf.getInt()
+        return List<SenderGroup>(len) {
+            FfiConverterTypeSenderGroup.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SenderGroup>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSenderGroup.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SenderGroup>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSenderGroup.write(it, buf)
         }
     }
 }

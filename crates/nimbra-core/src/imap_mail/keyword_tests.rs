@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use super::dove::{Dove, Setup};
+use super::dove::{Does, Dove, Setup};
 use super::exchange_tests::Mail;
 use super::*;
 
@@ -138,6 +138,7 @@ fn keywords_that_are_not_tags_are_passed_over() {
         "$Forwarded",
         "$MDNSent",
         "Junk",
+        "JunkRecorded",
         "NonJunk",
         "notjunk",
         "FORWARDED",
@@ -720,6 +721,25 @@ fn a_keyword_set_elsewhere_comes_with_changedsince() {
     );
 }
 
+/// A connection that drops on a change to many threads: each is worth making again later
+/// (it is queued), and then goes through on a new connection.
+#[test]
+fn a_change_the_connection_drops_on_can_be_made_later_for_every_thread() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let ids: Vec<String> = inbox(&client).into_values().map(|row| row.id).collect();
+    assert!(ids.len() > 1);
+    dove.rule("STORE", 1, Does::DropBefore);
+    let results = client.change_many(&ids, Change::Star);
+    assert_eq!(results.len(), ids.len());
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(crate::mail::retry_later(&error), "{error:?}");
+    }
+    let results = client.change_many(&ids, Change::Star);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
 /// A server that keeps no more keywords in a folder (Dovecot's maildir: 26) refuses the
 /// STORE: its words are the error, and nothing is tried again.
 #[test]
@@ -1044,5 +1064,118 @@ mod live {
         let (rows, _) = c.threads_page(View::Inbox, None, 20, None).unwrap();
         let tags = rows[0].labels.iter().filter(|l| l.starts_with('k')).count();
         assert_eq!(tags, 27, "{:?}", rows[0].labels);
+    }
+}
+
+/// A server that keeps each message in one folder (Zoho): tags beside its folders. One put
+/// on or taken off moves nothing, and a move to a folder is still one, the tag kept.
+#[test]
+fn a_server_that_keeps_each_message_in_one_folder_keeps_tags() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    client.state.lock().unwrap().one_folder = true;
+    let rows = inbox(&client);
+    assert!(client.folders_only() && client.keeps_tags());
+    let news = &rows["News"].id;
+    let home = client.create_tag("Home").unwrap();
+    dove.take_commands();
+    client.add_label(news, &home.id).unwrap();
+    assert_eq!(dove.keywords("INBOX", 3), ["home"]);
+    assert!(inbox(&client)["News"].labels.contains(&home.id));
+    client.relabel(news, &[], &[&home.id]).unwrap();
+    assert!(dove.keywords("INBOX", 3).is_empty());
+    assert!(inbox(&client).contains_key("News"));
+    let moved = |sent: &[String]| {
+        sent.iter()
+            .any(|c| c.contains("COPY") || c.contains("MOVE"))
+    };
+    let sent = dove.take_commands();
+    assert!(!moved(&sent), "{sent:?}");
+
+    client.add_label(news, &home.id).unwrap();
+    client.add_label(news, &label_id("Work")).unwrap();
+    let sent = dove.take_commands();
+    assert!(moved(&sent), "{sent:?}");
+    assert!(!inbox(&client).contains_key("News"));
+    let (rows, _) = client
+        .threads_page(View::Label(0), Some(&home.id), 50, None)
+        .unwrap();
+    let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, ["News"]);
+    assert!(
+        rows[0].labels.contains(&label_id("Work")),
+        "{:?}",
+        rows[0].labels
+    );
+}
+
+/// Zoho lists no keywords in a folder's FLAGS: a tag seen on a message is still listed once
+/// the last message loses it, and gone once it is deleted.
+#[test]
+fn a_tag_no_message_has_any_more_stays_until_it_is_deleted() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let rows = inbox(&client);
+    let home = client.create_tag("Home").unwrap();
+    client.add_label(&rows["News"].id, &home.id).unwrap();
+    // Known only from the message, as one put on elsewhere.
+    client.state.lock().unwrap().tags.clear();
+    let listed = || client.labels().unwrap().iter().any(|l| l.id == home.id);
+    assert!(listed());
+    client.relabel(&rows["News"].id, &[], &[&home.id]).unwrap();
+    client
+        .state
+        .lock()
+        .unwrap()
+        .folders
+        .values()
+        .for_each(|known| {
+            assert!(
+                known
+                    .messages
+                    .values()
+                    .all(|e| !e.keywords.contains(&"home".into()))
+            );
+        });
+    assert!(listed());
+    client.delete_label(&home.id).unwrap();
+    assert!(!listed());
+    // Put on again, it is as any other.
+    client.add_label(&rows["News"].id, &home.id).unwrap();
+    assert!(listed());
+    client.relabel(&rows["News"].id, &[], &[&home.id]).unwrap();
+    assert!(listed());
+}
+
+/// Zoho's keywords are read, and an index kept before they were has every folder's flags
+/// read once more, on Zoho alone.
+#[test]
+fn an_index_zoho_had_before_its_tags_were_read_reads_them_once() {
+    for (host, read) in [("imap.zoho.com", false), ("imap.example.com", true)] {
+        let mut old = State::default();
+        let known = Indexed {
+            keywords_read: true,
+            ..Indexed::default()
+        };
+        old.folders.insert("INBOX".into(), known);
+        let mut kept = serde_json::to_value(&old).unwrap();
+        kept.as_object_mut().unwrap().remove("zoho_keywords");
+        let store = Arc::new(Store::temp());
+        store.save(INDEX, &kept).unwrap();
+
+        let server = || crate::servers::Server::new(host, 993, Security::Tls);
+        let servers = Servers {
+            username: "ana@example.com".into(),
+            imap: server(),
+            smtp: server(),
+        };
+        let password = Credential::Password("pass".into());
+        let client = Client::new("a1".into(), "ana@example.com".into(), servers, password);
+        assert!(client.reads_keywords());
+        client.keep_rows_in(&store);
+        let state = client.state.lock().unwrap();
+        assert_eq!(state.folders["INBOX"].keywords_read, read, "{host}");
+        // Read again once only.
+        assert_eq!(state.zoho_keywords, !read, "{host}");
     }
 }

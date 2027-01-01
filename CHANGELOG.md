@@ -9,6 +9,89 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 - **`Settings::composer_editor`, the editor that writes messages in the desktop app's composer** ([desktop#1068](https://github.com/nimbra-mail/desktop/discussions/1068)). A new public field, like `html_renderer`: `ComposerEditor::Default` (the default, and what an unknown name reads as) leaves the editor to the app; `WebView` (an editing page in the platform's web view) and `Native` (the app's own editor, with no web view) are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out.
 
+## [0.1.149] - 2027-01-01
+
+### Fixed
+
+- **A search can be up to 2000 characters long**, up from 500 (`query::MAX_LEN`). A smart mailbox with a dozen conditions was past the old limit. A search that is still too long now says so, where it said "Type something to search for." Reported by [NarsEsp](https://github.com/NarsEsp) in [desktop#1772](https://github.com/nimbra-mail/desktop/issues/1772). Thanks, [sb4m](https://github.com/sb4m).
+
+## [0.1.148] - 2026-12-31
+
+### Fixed
+
+- **Sign-ins are saved and read after the Linux keyring restarts.** The engine kept one Secret Service session for as long as the app ran, and GNOME Keyring or KWallet, started again meanwhile, refused it: adding an account failed with "The session wrapping the secret does not exist" until the app was started again. A use refused for its session now opens a new one and is made once more. `scripts/test-keyring-restart.sh` tests it against a throwaway GNOME Keyring. Reported in [desktop#1765](https://github.com/nimbra-mail/desktop/issues/1765). Thanks, [dg417](https://github.com/dg417).
+- **A tag stays listed when the last message loses it**, until it is deleted. A folder's FLAGS keep its keyword on most IMAP servers, but Zoho's list none, so the tag was gone and could not be put on again without making it anew. One deleted and then put on a message again counts as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **An old conversation with a draft is listed in its mailbox.** `mailstore::page` left out a conversation dated before the window the mail is kept for, but kept for its unsent draft or a reply sent since, when the store had all of the mailbox: with nothing else in it, the inbox came back empty and at its end. The same could happen for one check as the background fill finished listing All Mail. It now comes from the server, as other mail past the window does.
+
+## [0.1.147] - 2026-12-31
+
+### Added
+
+- **A template can have recipients.** `settings::Template` and `MailTemplate` have new fields `to`, `cc` and `bcc`, chosen with `set_template_recipients` (`setTemplateRecipients`): the app adds them to a message the template is put into. `save_template` works as before and leaves the recipients a template has. A backup carries them. Settings files without them still read, and an older version leaves them out when it saves. **Breaking** for code that builds a `settings::Template` as a struct literal: add `..Default::default()`. Thanks, [janosmiko](https://github.com/janosmiko).
+
+### Fixed
+
+- **Tags on Zoho.** Zoho Mail keeps tags as IMAP keywords and finds them in a search, but they were left out because it keeps each message in one folder. They are now listed after its folders, and put on and taken off without moving anything, as on any other IMAP server that lets a client make keywords. The same goes for a server seen to move a message it was asked to copy, whose tags showed but could not be changed. A Zoho account already set up has every message's flags read once more, for the tags they have. Apple Mail's `JunkRecorded` is no longer taken for a tag. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A change made as the connection drops waits in the queue** for accounts over IMAP. `apply` and `apply_many` failed with "You're offline."; they now answer `Queued`, and `catch_up` makes it. The same goes for a change Gmail refuses over IMAP because too much was asked at once, which `catch_up` dropped from the queue. For every kind of account, when one failure ends a change to many threads, all of them wait, not only the first. Reported in [desktop#1713](https://github.com/nimbra-mail/desktop/issues/1713). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Tags on iCloud stay on their messages.** iCloud keeps tags (IMAP keywords) but answers a search for one with nothing, so opening a tag's mailbox showed it empty and took the tag off every message on that device, though the server still had it. A tag's messages are now read from the messages' flags there, and on any server caught missing one it has. Searching for a tag (`label:`), alone or with other words, finds them, and renaming or deleting a tag on iCloud reaches the messages too. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Dependencies with known flaws are updated.** On Linux, `zbus` 5.19.2 and `zvariant` 5.15.2: another local program could cut the app off from D-Bus, where the sign-ins are kept, or use up its memory with one message (RUSTSEC-2026-0724, 0740 and 0741). `html2text` 0.17.5 escapes the links it writes in an email's plain text (RUSTSEC-2026-0736).
+
+## [0.1.146] - 2026-12-31
+
+### Added
+
+- **Phone links in mail reach the reader.** `rich::Span` and `TextSpan` have a new field `phone`: the `tel:` or `sms:` link of a piece of text, as the email wrote it. It is apart from `link`, so an app that opens every `link` does nothing new until it reads `phone`, and it is to show the number and ask first. Links with `*` or `#`, plain or encoded, are left out: they can change a phone's settings. **Breaking** for code that builds a `rich::Span` as a struct literal: add `phone: None`. Mail kept before has none until it is read again. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **A Gmail account takes a message from another account.** `Provider::import_message` now works for accounts signed in with Google: `messages.insert` with the label, UNREAD and STARRED, dated by the message's Date header, in the thread of the message it answers when the mailbox has that one. Gmail keeps a message once, so the same message already in the mailbox (not in Spam or Trash) gets the label instead of a second copy. It is not told as new mail. A whole message is now read up to Gmail's largest size (`download` with `ORIGINAL` stopped at 10 MB). Thanks, [kurrat](https://github.com/kurrat).
+- **A JMAP account takes a message from another account.** `Provider::import_message` now works over JMAP too (Fastmail, Stalwart): the message is uploaded and imported into the mailbox with `$seen`, `$flagged` and `receivedAt` as it was read, starred and received. The mailbox is looked in first, also by sender and subject for servers that do not search the Message-ID, and what is found is compared whole, so asking again makes no second copy. Where the server keeps one copy of a message in the account (`alreadyExists`), that one is put in the mailbox too, out of Trash and Spam. It is not told as new mail. A shared account's mailbox refuses with `OtherMailbox`. Thanks, [kurrat](https://github.com/kurrat).
+
+### Fixed
+
+- **A suggested person is never shown under someone else's address.** A sender can write any text as their name, an email address too, so a suggestion could read as an address the user knows while the mail went to the sender's own. A name that holds an address other than the person's own is no longer kept, shown or matched (`suggest`, `rank`, `people`, `name_of`), also where it was kept before. Thanks, [kurrat](https://github.com/kurrat).
+
+## [0.1.145] - 2026-12-30
+
+### Changed
+
+- **A search of the kept mail finds words near those typed**: without a plural ending ("invoices" finds "invoice"), two words written as one and one as two ("super nova" and "supernova"), and files by their names. With few conversations found by then, also words with the one typed inside them ("star" finds "Superstar"), and with none, those a letter or two away. Words that only have it inside are left out when they would push what was typed off the first page. A phrase in quotes is searched as it is, and so is a word after `+`. The index is the one there is: no mail is indexed again. Its words are listed the first time one is misspelt, then kept in the mail database. Thanks, [sb4m](https://github.com/sb4m).
+
+### Fixed
+
+- **A divided inbox's category counts follow what is done to its mail.** Done, Undo, read and moves count the inbox's categories again with the inbox, in the same request, when the account's inbox is divided: `cached_counts` kept them as they were until the next refresh. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **An Undo made offline counts at once.** When it reverses the last change the server took, `apply` puts the inbox's kept count and its categories' back as they were, so `badge_count` no longer stays one too low until the connection returns. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **A search in a large mailbox no longer reads every email it finds.** Counting the results, or a search with `is:unread` and the like, read each one whole with its HTML: gigabytes for a common word. What a conversation's row says is now enough, 4 s down to 0.07 s for 20,000 conversations of 60 KB. Thanks, [sb4m](https://github.com/sb4m).
+- **A search hardly waits while mail is being kept.** It waited up to 10 seconds an account for the writes under way; it now finds what is there after 150 ms. Thanks, [sb4m](https://github.com/sb4m).
+- **A search with a word beside an `OR` is answered from the kept mail** ("quote lyon OR paris"). The index took it for a mistake in the query and found nothing. Thanks, [sb4m](https://github.com/sb4m).
+- **A search for people or subjects with an `OR` is answered from the kept mail** ("to:ann OR cc:ann"). Only the servers were asked, so it was slower to answer and found nothing offline. Thanks, [sb4m](https://github.com/sb4m).
+- **A search for who mail is to is quick from the second time on**, also after a restart. It read every message of each conversation found, each time, to see who was in To and Cc. What it needs of them is now kept beside them, in the mail database: 0.7 s, then 0.02 s, for 1,000 conversations of 400 KB. Thanks, [sb4m](https://github.com/sb4m).
+
+## [0.1.144] - 2026-12-30
+
+### Added
+
+- **A message from one account can be put into a folder of another.** `Provider::import_message` takes a whole message (as `download` gives it with `ORIGINAL`), a label and what the message keeps of where it was (`mail::Carried`: unread, starred, the date received), and answers with its row id there. For apps that move or copy mail between two accounts: nothing on a server does that. Over IMAP (Microsoft accounts too) it looks for the message in the folder first, so asking again after a lost answer makes no second copy, then sends an APPEND with the flags and the date, and looks again: it answers `Ok` only for a message seen in that folder, not marked as deleted, as an app may take the original away next. A Message-ID alone does not make two messages the same: their sender, subject, date and body are compared too. It is not reported as new mail. A shared mailbox's folder is refused (`OtherMailbox`), as are a message without a Message-ID (`NoMessageId`) and one the server took but did not keep there (`NotKept`). Accounts on the Gmail API and JMAP answer `NoImport` for now. `Provider::carried` says what a message would keep, by its key: over IMAP its own flags and the date the server received it, from the index; `None` elsewhere. Thanks, [kurrat](https://github.com/kurrat).
+- `screener::let_through` lets one thread past Gatekeeper, for mail the user put in the inbox by hand. Its sender still has to be let in.
+
+## [0.1.143] - 2026-12-30
+
+### Fixed
+
+- The first page of each mailbox kept by an earlier version, by `listing::refresh` or in a `MailStore` (All Mail aside), is listed afresh once, so that its conversations of several messages join their sender's group without waiting for new mail. Thanks, [dvasyliev](https://github.com/dvasyliev).
+- A kept label deleted on the server no longer stops an account from syncing when its kept mailboxes are listed again.
+
+## [0.1.142] - 2026-12-30
+
+### Breaking
+
+- `mail::Cast` has a new public field, `written_to`: code that builds one names it, or ends with `..Cast::default()`. The Swift and Kotlin APIs only gain fields with defaults.
+
+### Added
+
+- **A mailbox's conversations grouped by sender.** `grouping` says whom a conversation is with (`entry_of`, from the new `Cast::written_to`), which mailboxes are grouped (`groups_senders`), looks through the mail kept in a `MailStore` (`sender_rows`, `groups`) and finds a sender's older conversations on the server (`sender_page`). For the apps, `Engine::sender_groups` groups the rows a list shows, `Engine::sender_threads` pages through one sender's conversations, `ThreadRow` has `written_to`, and the preference is `Preferences::group_by_sender`, off at first and in the settings backup. Thanks, [dvasyliev](https://github.com/dvasyliev).
+
+### Fixed
+
+- People in spam are no longer suggested as recipients after a search that finds mail in Spam.
+
 ## [0.1.141] - 2026-12-29
 
 ### Breaking

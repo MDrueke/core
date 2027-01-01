@@ -490,6 +490,56 @@ impl std::fmt::Display for OtherMailbox {
 
 impl std::error::Error for OtherMailbox {}
 
+/// An account that can't take a message from elsewhere (`Provider::import_message`).
+/// Nothing was changed.
+#[derive(Debug)]
+pub struct NoImport;
+
+impl std::fmt::Display for NoImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This account can't take mail from another account yet.")
+    }
+}
+
+impl std::error::Error for NoImport {}
+
+/// A message without a Message-ID (`Provider::import_message`): it could not be found again
+/// where it was put, so it is not sent. Nothing was changed.
+#[derive(Debug)]
+pub struct NoMessageId;
+
+impl std::fmt::Display for NoMessageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This message has no Message-ID, so it can't be put in another account.")
+    }
+}
+
+impl std::error::Error for NoMessageId {}
+
+/// The server took a message (`Provider::import_message`), but it is not in the folder it
+/// was put in: where it came from, it must stay.
+#[derive(Debug)]
+pub struct NotKept;
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The server took this message, but it is not in that folder.")
+    }
+}
+
+impl std::error::Error for NotKept {}
+
+/// What a message keeps of where it was when it is put into another account's mailbox
+/// (`Provider::import_message`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    pub unread: bool,
+    pub starred: bool,
+    /// When it was received where it was (milliseconds since 1970), for the server to keep
+    /// as its own; `None` for the moment it is put there.
+    pub received_ms: Option<i64>,
+}
+
 /// On Gmail over IMAP with All Mail hidden from IMAP: a label can't come off mail whose
 /// only copy is in that label's own folder (the inbox's, for Done), as Gmail ignores that,
 /// and there is no folder to move it into. Not made; nothing was changed.
@@ -507,12 +557,20 @@ impl std::fmt::Display for AllMailHidden {
 
 impl std::error::Error for AllMailHidden {}
 
+/// Whether `error` is marked `M` (`Offline`, `RateLimited`, `Busy`), wherever the mark is:
+/// the error itself, what caused it, or said of another error (`context`), which only
+/// anyhow's own `is` finds.
+pub fn marked<M>(error: &anyhow::Error) -> bool
+where
+    M: std::error::Error + Send + Sync + 'static,
+{
+    error.is::<M>() || error.chain().any(|cause| cause.is::<M>())
+}
+
 /// Not made, and worth making again later by itself: the server could not be reached
 /// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
 pub fn retry_later(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|c| c.is::<Offline>() || c.is::<RateLimited>() || c.is::<Busy>())
+    marked::<Offline>(error) || marked::<RateLimited>(error) || marked::<Busy>(error)
 }
 
 /// One failure, given to each thread of a batch it ended (`Provider::change_many`): the
@@ -531,9 +589,9 @@ impl Errors {
     pub(crate) fn new(error: anyhow::Error) -> Self {
         Self {
             message: format!("{error:#}"),
-            offline: error.chain().any(|c| c.is::<Offline>()),
-            limited: error.chain().any(|c| c.is::<RateLimited>()),
-            busy: error.chain().any(|c| c.is::<Busy>()),
+            offline: marked::<Offline>(&error),
+            limited: marked::<RateLimited>(&error),
+            busy: marked::<Busy>(&error),
             first: Some(error),
         }
     }
@@ -1999,6 +2057,14 @@ pub(crate) fn person(value: &str) -> Person {
 
 /// Splits an address list on commas that are not inside quotes, keeping valid addresses.
 pub(crate) fn people(list: &str) -> Vec<Person> {
+    let mut people = listed(list);
+    people.retain(|p| is_address(&p.address));
+    people
+}
+
+/// Everyone in an address list, split on commas that are not inside quotes, whether or not
+/// their address is one `people` keeps.
+pub(crate) fn listed(list: &str) -> Vec<Person> {
     let mut parts = Vec::new();
     let (mut start, mut quoted) = (0, false);
     for (i, c) in list.char_indices() {
@@ -2016,7 +2082,6 @@ pub(crate) fn people(list: &str) -> Vec<Person> {
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .map(person)
-        .filter(|p| is_address(&p.address))
         .collect()
 }
 
@@ -2812,9 +2877,16 @@ pub fn shown_ms(view: View, newest: i64, received: Option<i64>) -> i64 {
 pub struct Cast {
     pub senders: Vec<Person>,
     pub recipients: Vec<Person>,
+    /// The address of everyone any of its messages was written to (To and Cc), newest
+    /// message first, each once: at most `Cast::MOST_WRITTEN_TO`, so a full list may lack
+    /// some. Empty for rows kept before it was.
+    pub written_to: Vec<String>,
 }
 
 impl Cast {
+    /// The most addresses `written_to` keeps.
+    pub const MOST_WRITTEN_TO: usize = 10;
+
     /// From each message's people (`Summary::people`), oldest first.
     pub fn of(people: &[Met]) -> Self {
         let mut cast = Cast::default();
@@ -2824,6 +2896,16 @@ impl Cast {
         if let Some(latest) = people.iter().rev().find(|m| m.sent).or(people.last()) {
             for person in latest.to.iter().chain(&latest.cc) {
                 once(&mut cast.recipients, person);
+            }
+        }
+        for person in people.iter().rev().flat_map(|m| m.to.iter().chain(&m.cc)) {
+            if cast.written_to.len() == Self::MOST_WRITTEN_TO {
+                break;
+            }
+            let address = person.address.trim();
+            let known = |to: &String| to.eq_ignore_ascii_case(address);
+            if !address.is_empty() && !cast.written_to.iter().any(known) {
+                cast.written_to.push(address.to_string());
             }
         }
         cast
@@ -3451,6 +3533,44 @@ pub trait Provider: Send + Sync {
     }
     /// An attachment's content; with `ORIGINAL`, the whole message as it arrived.
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
+    /// Puts a whole message, as `download` gives it with `ORIGINAL` (from any account),
+    /// into the mailbox of `label` (an id `labels` gave, or `INBOX`), with what it keeps of
+    /// where it was: for mail moved or copied from another account. The same message
+    /// already in that mailbox is left as it is and named instead, so asking again after an
+    /// answer was lost makes no second copy. The sender writes the Message-ID, so it alone
+    /// does not make two messages the same: their sender, subject, date and body are too.
+    /// (A server that rewrites what it is given may so end up with a second copy, never
+    /// with none.) `Ok` only when it was seen in that mailbox, as the caller may take the
+    /// original away next. Its row id here (`message_row_id`), as `change` takes it: that
+    /// names the message in this account, in whichever of its mailboxes it is. It is not
+    /// new mail (`Changes::new_unread_inbox`). Blocking (network).
+    /// - IMAP: a UID SEARCH for the Message-ID in the folder (not one marked as deleted),
+    ///   each found read and compared, then APPEND with the flags and the date received, a
+    ///   look for the one that came, and one at the folder so the index has it.
+    /// - JMAP: an `Email/query` of the mailbox for the Message-ID, and for the sender and
+    ///   subject (some servers do not search that header), each found with that Message-ID
+    ///   read and compared, then the blob uploaded and `Email/import` with `$seen`,
+    ///   `$flagged` and `receivedAt`, and a look at the one that came. A server that keeps
+    ///   one copy of a message (`alreadyExists`) has that one put in the mailbox too, out
+    ///   of Trash and Spam. A shared account's mailbox: `OtherMailbox`.
+    /// - Gmail: a search for the Message-ID (`rfc822msgid:`, not Spam or Trash), each found
+    ///   read and compared; the same message already kept gets the label, else
+    ///   `messages.insert` with the label, UNREAD and STARRED, dated by its Date header, in
+    ///   the thread of the message it answers. `label` is `INBOX` or a label's id.
+    /// - Fails with `NoMessageId`, or `NotKept` when it is not in the folder afterwards.
+    /// - Others: `NoImport`.
+    fn import_message(&self, _raw: &[u8], _label: &str, _state: &Carried) -> Result<String> {
+        Err(anyhow::anyhow!(NoImport))
+    }
+    /// What the message with this key (as `thread` gave it) would keep when it is put into
+    /// another account (`import_message`): its own read and starred state, not its
+    /// conversation's, and when the server received it. `None` where that is not known,
+    /// for the app to go by what the message and its row say. Memory only.
+    /// - IMAP: this copy's flags and INTERNALDATE, from the index.
+    /// - Others: `None`.
+    fn carried(&self, _key: &str) -> Option<Carried> {
+        None
+    }
     /// Archives, trashes, stars, marks read… a thread; given a message row's id
     /// (`message_row_id`), only that message.
     fn change(&self, id: &str, change: Change) -> Result<()>;
@@ -3587,7 +3707,8 @@ pub trait Provider: Send + Sync {
     fn create_label(&self, name: &str) -> Result<Label>;
     /// Whether the account keeps tags (`LabelKind::Tag`) beside its folders: an IMAP server
     /// that lets a client make its own keywords (INBOX's PERMANENTFLAGS has `\*`), and is
-    /// neither Gmail nor Proton Mail Bridge nor seen to keep each message in one folder.
+    /// neither Gmail nor Proton Mail Bridge. One that keeps each message in one folder
+    /// (`folders_only`) may too.
     /// `labels` then lists its tags after its folders, and a tag's id may be added or
     /// removed with `relabel` like a label's, without moving anything. Not blocking: what
     /// is known so far (`false` before the inbox was first opened).
@@ -4149,6 +4270,57 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mark` as the error itself, below a context, and as the context of another error.
+    fn each_way<M>(mark: fn() -> M) -> [anyhow::Error; 3]
+    where
+        M: std::error::Error + Send + Sync + 'static,
+    {
+        [
+            anyhow::Error::new(mark()),
+            anyhow::Error::new(mark()).context("changing the thread"),
+            anyhow::anyhow!("connection reset")
+                .context(mark())
+                .context("changing the thread"),
+        ]
+    }
+
+    #[test]
+    fn what_is_worth_trying_later_is_told_wherever_the_mark_is() {
+        let all = [
+            each_way(|| Offline),
+            each_way(|| RateLimited),
+            each_way(|| Busy),
+        ];
+        for error in all.iter().flatten() {
+            assert!(retry_later(error), "{error:?}");
+        }
+        let refused = anyhow::anyhow!("NO").context("changing the thread");
+        assert!(!retry_later(&refused));
+        assert!(!retry_later(&refused.context(MayHaveArrived)));
+    }
+
+    #[test]
+    fn every_thread_of_a_batch_keeps_the_mark_of_what_ended_it() {
+        fn all_marked<M>(mark: fn() -> M)
+        where
+            M: std::error::Error + Send + Sync + 'static,
+        {
+            for error in each_way(mark) {
+                let mut errors = Errors::new(error);
+                for thread in 0..3 {
+                    let error = errors.next();
+                    assert!(error.is::<M>(), "thread {thread}: {error:?}");
+                    assert!(retry_later(&error), "thread {thread}: {error:?}");
+                }
+            }
+        }
+        all_marked(|| Offline);
+        all_marked(|| RateLimited);
+        all_marked(|| Busy);
+        let mut refused = Errors::new(anyhow::anyhow!("NO"));
+        assert!((0..3).all(|_| !retry_later(&refused.next())));
+    }
 
     #[test]
     fn a_draft_s_text_is_split_at_zoho_s_attribution() {

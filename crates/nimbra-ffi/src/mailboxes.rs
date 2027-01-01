@@ -19,7 +19,12 @@ fn rows(rows: &[Row]) -> Vec<ThreadRow> {
 
 impl Engine {
     /// `rows` of `view` as a list shows them (`Engine::shown_rows`).
-    fn rows_in(&self, account: Option<&str>, view: View, list: &[Row]) -> Vec<ThreadRow> {
+    pub(crate) fn rows_in(
+        &self,
+        account: Option<&str>,
+        view: View,
+        list: &[Row],
+    ) -> Vec<ThreadRow> {
         self.shown_rows(account, view, rows(list))
     }
 
