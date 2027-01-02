@@ -583,6 +583,7 @@ impl Client {
                 return false;
             }
             index.sorted = crate::sorting::VERSION;
+            index.saved = None;
             self.split.load(std::sync::atomic::Ordering::Relaxed)
         };
         self.save_index();
@@ -831,7 +832,7 @@ pub(crate) fn row(
         }
     });
     // The sender's authenticity, from the provider's own results (`mail::provider_results`).
-    let (brand_domain, authenticity) = latest
+    let (brand_domain, authenticity, proof) = latest
         .filter(|_| !recipient)
         .map(|m| {
             let address = first_from(m).address;
@@ -839,6 +840,7 @@ pub(crate) fn row(
             (
                 crate::mail::dmarc_domain(&results, &address, receiver),
                 crate::mail::authenticity(&results, &address, receiver),
+                crate::mail::proof(&results, &address, receiver),
             )
         })
         .unwrap_or_default();
@@ -860,12 +862,19 @@ pub(crate) fn row(
         sender_address,
         brand_domain,
         authenticity,
+        proof,
         subject: messages
             .first()
             .map(|m| m.subject.clone())
             .unwrap_or_default(),
         snippet: latest.map(|m| m.preview.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms()),
+        received_ms: None,
+        arrived_ms: messages
+            .iter()
+            .map(|m| m.received_ms)
+            .filter(|at| *at > 0)
+            .max(),
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),
@@ -883,7 +892,9 @@ pub(crate) fn row(
             .collect(),
         has_attachments,
         has_invite,
+        urgent: latest.is_some_and(|m| m.urgent),
         people,
         shapes: messages.iter().map(|m| Some(m.shape)).collect(),
     }
+    .with_received(recipient)
 }

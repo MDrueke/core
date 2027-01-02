@@ -85,6 +85,14 @@ pub(crate) struct Model {
     pub(crate) max_set: u64,
     /// Messages whose updates `Email/set` refuses, with the refusal's type.
     pub(crate) refuse_update: BTreeMap<String, String>,
+    /// The next `Email/import` refuses its emails with this type, as a server over its
+    /// quota does (`overQuota`).
+    pub(crate) refuse_import: Option<&'static str>,
+    /// `Email/import` refuses a message the account already has, naming that one
+    /// (`alreadyExists`), as Fastmail does.
+    pub(crate) one_copy: bool,
+    /// The `header` filter finds nothing by Message-ID, as on Stalwart.
+    pub(crate) no_message_id_search: bool,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
     pub(crate) requests: Vec<Value>,
@@ -106,6 +114,14 @@ pub(crate) struct Model {
     pub(crate) missing: bool,
     /// Its `Thread/get` fails (`serverFail`): changes are told, rows cannot be read.
     pub(crate) failing_reads: bool,
+    /// the most ids one `Email/query` gives, whatever limit is asked (RFC 8620 5.5).
+    pub(crate) max_query: Option<u64>,
+    /// messages `Email/set` refuses to destroy.
+    pub(crate) refuse_destroy: BTreeSet<String>,
+    /// `onSuccessUpdateEmail` leaving a message in no mailbox is refused (RFC 8621 4).
+    pub(crate) strict_boxes: bool,
+    /// the `Email/set` that `onSuccessUpdateEmail` makes fails as a whole.
+    pub(crate) fail_filing: bool,
     /// Threads `Thread/get` answers under another id (old id, the one it answers with), as
     /// a server does after merging a thread into another.
     pub(crate) renamed_threads: HashMap<String, String>,
@@ -834,7 +850,7 @@ fn query_ids(model: &Model, args: &Value) -> Vec<String> {
     let mut mails: Vec<&Mail> = model
         .emails
         .values()
-        .filter(|m| matches(m, &filter))
+        .filter(|m| matches(m, &filter, model.no_message_id_search))
         .collect();
     mails.sort_by(|a, b| b.received.cmp(&a.received).then(b.id.cmp(&a.id)));
     if args["collapseThreads"].as_bool() == Some(true) {
@@ -949,10 +965,12 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
     Value::Object(out)
 }
 
-fn matches(mail: &Mail, filter: &Value) -> bool {
+fn matches(mail: &Mail, filter: &Value, no_message_id_search: bool) -> bool {
     if let Some(operator) = filter.get("operator").and_then(Value::as_str) {
         let conditions = filter["conditions"].as_array().cloned().unwrap_or_default();
-        let each = conditions.iter().map(|c| matches(mail, c));
+        let each = conditions
+            .iter()
+            .map(|c| matches(mail, c, no_message_id_search));
         return match operator {
             "AND" => each.collect::<Vec<_>>().into_iter().all(|b| b),
             "OR" => each.collect::<Vec<_>>().into_iter().any(|b| b),
@@ -1005,6 +1023,9 @@ fn matches(mail: &Mail, filter: &Value) -> bool {
                 "header" => {
                     let name = value[0].as_str().unwrap_or_default().to_lowercase();
                     let want = value[1].as_str().unwrap_or_default().to_lowercase();
+                    if name == "message-id" && no_message_id_search {
+                        return false;
+                    }
                     text.lines().any(|line| {
                         line.split_once(':').is_some_and(|(n, v)| {
                             n.trim().eq_ignore_ascii_case(&name) && v.trim().contains(&want)
@@ -1235,6 +1256,7 @@ fn method(
                 args["position"].as_u64().unwrap_or(0) as usize
             };
             let limit = args["limit"].as_u64().map_or(usize::MAX, |l| l as usize);
+            let limit = limit.min(model.max_query.map_or(usize::MAX, |l| l as usize));
             let ids: Vec<String> = mails.iter().skip(position).take(limit).cloned().collect();
             let state = email_state(model);
             let can = !model.no_query_changes;
@@ -1312,7 +1334,9 @@ fn method(
                 }
             }
             for id in ids_of(args, "destroy").unwrap_or_default() {
-                if model.emails.remove(&id).is_some() {
+                if model.refuse_destroy.contains(&id) {
+                    out["notDestroyed"][&id] = json!({ "type": "forbidden" });
+                } else if model.emails.remove(&id).is_some() {
                     model.changed(&id, "destroyed");
                     out["destroyed"].as_array_mut().unwrap().push(json!(id));
                 } else {
@@ -1373,7 +1397,12 @@ fn method(
         }
         "Email/import" => {
             let mut out = json!({ "accountId": account, "created": {}, "notCreated": {} });
+            let refused = model.refuse_import.take();
             for (creation, spec) in args["emails"].as_object().cloned().unwrap_or_default() {
+                if let Some(kind) = refused {
+                    out["notCreated"][&creation] = json!({ "type": kind });
+                    continue;
+                }
                 let blob = spec["blobId"].as_str().unwrap_or_default().to_string();
                 if !model.blobs.contains_key(&blob) {
                     out["notCreated"][&creation] = json!({ "type": "blobNotFound" });
@@ -1392,7 +1421,19 @@ fn method(
                     .map(|(k, _)| k.clone())
                     .collect();
                 let keywords: Vec<&str> = keywords.iter().map(String::as_str).collect();
-                let received = 2_000_000_000 + model.next as i64;
+                let same = model.blobs.get(&blob).and_then(|raw| {
+                    let kept = model.emails.values().find(|mail| &mail.raw == raw);
+                    kept.map(|mail| mail.id.clone())
+                });
+                if let Some(existing) = same.filter(|_| model.one_copy) {
+                    out["notCreated"][&creation] =
+                        json!({ "type": "alreadyExists", "existingId": existing });
+                    continue;
+                }
+                let received = spec["receivedAt"]
+                    .as_str()
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map_or(2_000_000_000 + model.next as i64, |at| at.timestamp());
                 let id = model.import(&blob, &mailboxes, &keywords, received);
                 created.insert(creation.clone(), id.clone());
                 let thread = model.emails[&id].thread.clone();
@@ -1462,10 +1503,18 @@ fn method(
                 }
             }
             let mut answers = one(out);
-            if !updates.is_empty() {
+            if !updates.is_empty() && model.fail_filing {
+                answers.push(error("serverFail"));
+            } else if !updates.is_empty() {
                 let mut set = json!({ "accountId": account, "updated": {} });
                 for (email, update) in updates {
                     if let Some(mail) = model.emails.get_mut(&email) {
+                        let mut tried = mail.clone();
+                        patch(&mut tried, &update);
+                        if model.strict_boxes && tried.mailboxes.is_empty() {
+                            set["notUpdated"] = json!({ email: { "type": "invalidProperties" } });
+                            continue;
+                        }
                         patch(mail, &update);
                         model.changed(&email, "updated");
                         set["updated"][&email] = Value::Null;

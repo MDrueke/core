@@ -5,18 +5,9 @@
 //! taken off with UID STORE, and with CONDSTORE where a test asks for it.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
-use rustls::StreamOwned;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-use super::exchange_tests::{
-    FINGERPRINT, Mail, astring, fetched, in_set, mailbox_arg, read_line, search, uid_next,
-};
+use super::dove::{Does, Dove, Setup};
+use super::exchange_tests::Mail;
 use super::*;
 
 // ---------------------------------------------------------------- the encoding
@@ -147,6 +138,7 @@ fn keywords_that_are_not_tags_are_passed_over() {
         "$Forwarded",
         "$MDNSent",
         "Junk",
+        "JunkRecorded",
         "NonJunk",
         "notjunk",
         "FORWARDED",
@@ -294,433 +286,7 @@ fn an_index_kept_before_keywords_still_loads_and_reads_them_once() {
     assert!(!json.contains("keywords"), "nothing kept for none: {json}");
 }
 
-// ---------------------------------------------------------------- the server
-
-/// What the scripted server lets a test change.
-#[derive(Clone)]
-struct Setup {
-    /// `\*` in PERMANENTFLAGS: a client may make keywords.
-    may_create: bool,
-    /// CONDSTORE: HIGHESTMODSEQ on SELECT, and FETCH's CHANGEDSINCE.
-    condstore: bool,
-    /// The most keywords a folder keeps (Dovecot's maildir: 26): a STORE of one more is
-    /// refused with NO.
-    keywords_most: Option<usize>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Setup {
-            may_create: true,
-            condstore: false,
-            keywords_most: None,
-        }
-    }
-}
-
-/// The folders it has, as Dovecot lists them with SPECIAL-USE.
-const DOVE_FOLDERS: &[(&str, &str)] = &[
-    ("\\HasNoChildren \\Archive", "Archive"),
-    ("\\HasNoChildren \\Drafts", "Drafts"),
-    ("\\HasNoChildren", "INBOX"),
-    ("\\HasNoChildren \\Junk", "Junk"),
-    ("\\HasNoChildren \\Sent", "Sent"),
-    ("\\HasNoChildren \\Trash", "Trash"),
-    ("\\HasNoChildren", "Work"),
-];
-
-/// A scripted IMAP server that keeps keywords. Any user signs in with LOGIN.
-struct Dove {
-    port: u16,
-    setup: Setup,
-    folders: Mutex<BTreeMap<String, Vec<Mail>>>,
-    /// The last MODSEQ given.
-    mod_seq: Mutex<u64>,
-    /// Every command, in order, from every connection.
-    commands: Mutex<Vec<String>>,
-    stop: AtomicBool,
-}
-
-/// The server, stopped when dropped.
-struct DoveRunning(Arc<Dove>);
-
-impl std::ops::Deref for DoveRunning {
-    type Target = Dove;
-    fn deref(&self) -> &Dove {
-        &self.0
-    }
-}
-
-impl Drop for DoveRunning {
-    fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", self.0.port));
-    }
-}
-
-impl Dove {
-    fn start(setup: Setup, mail: Vec<(&str, Vec<Mail>)>) -> DoveRunning {
-        let cert =
-            CertificateDer::from_pem_slice(include_bytes!("../../testdata/local-server.crt"))
-                .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../../testdata/local-server.key"))
-            .unwrap();
-        let config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut folders: BTreeMap<String, Vec<Mail>> = DOVE_FOLDERS
-            .iter()
-            .map(|(_, name)| (name.to_string(), Vec::new()))
-            .collect();
-        for (folder, mail) in mail {
-            folders.insert(folder.to_string(), mail);
-        }
-        let dove = Arc::new(Dove {
-            port: listener.local_addr().unwrap().port(),
-            setup,
-            folders: Mutex::new(folders),
-            mod_seq: Mutex::new(10),
-            commands: Mutex::default(),
-            stop: AtomicBool::new(false),
-        });
-        let serving = dove.clone();
-        std::thread::spawn(move || {
-            for tcp in listener.incoming() {
-                if serving.stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Ok(tcp) = tcp else { return };
-                let (dove, config) = (serving.clone(), config.clone());
-                std::thread::spawn(move || dove.serve(tcp, config));
-            }
-        });
-        DoveRunning(dove)
-    }
-
-    fn client(&self) -> Client {
-        let servers = Servers {
-            username: "ana@example.com".into(),
-            imap: crate::servers::Server::new("127.0.0.1", self.port, Security::Tls)
-                .trusting(FINGERPRINT),
-            smtp: crate::servers::Server::new("127.0.0.1", 1, Security::StartTls),
-        };
-        Client::new(
-            "a1".into(),
-            "ana@example.com".into(),
-            servers,
-            Credential::Password("pass".into()),
-        )
-    }
-
-    /// The commands sent since the last call.
-    fn take_commands(&self) -> Vec<String> {
-        std::mem::take(&mut *self.commands.lock().unwrap())
-    }
-
-    /// A message's keywords now.
-    fn keywords(&self, folder: &str, uid: u32) -> Vec<String> {
-        self.folders.lock().unwrap()[folder]
-            .iter()
-            .find(|m| m.uid == uid)
-            .map(|m| m.keywords.clone())
-            .unwrap_or_default()
-    }
-
-    /// Another client sets (or takes off) a keyword: its MODSEQ moves on.
-    fn set_keyword(&self, folder: &str, uid: u32, keyword: &str, on: bool) {
-        let mut folders = self.folders.lock().unwrap();
-        let mut mod_seq = self.mod_seq.lock().unwrap();
-        let mail = folders.get_mut(folder).unwrap();
-        let m = mail.iter_mut().find(|m| m.uid == uid).unwrap();
-        m.keywords.retain(|k| !k.eq_ignore_ascii_case(keyword));
-        if on {
-            m.keywords.push(keyword.to_string());
-        }
-        *mod_seq += 1;
-        m.mod_seq = *mod_seq;
-    }
-
-    fn serve(&self, tcp: TcpStream, config: Arc<rustls::ServerConfig>) {
-        let mut tls = StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), tcp);
-        if tls
-            .write_all(b"* OK Dovecot ready.\r\n")
-            .and_then(|()| tls.flush())
-            .is_err()
-        {
-            return;
-        }
-        let mut stream = BufReader::new(tls);
-        let mut selected: Option<String> = None;
-        while let Some(line) = read_line(&mut stream) {
-            let (tag, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
-            let (tag, rest) = (tag.to_string(), rest.to_string());
-            let reply = self.answer(&mut selected, &tag, &rest);
-            let out = stream.get_mut();
-            if out
-                .write_all(reply.as_bytes())
-                .and_then(|()| out.flush())
-                .is_err()
-            {
-                return;
-            }
-            if rest.eq_ignore_ascii_case("LOGOUT") {
-                return;
-            }
-        }
-    }
-
-    fn capabilities(&self) -> String {
-        let condstore = if self.setup.condstore {
-            " CONDSTORE ENABLE"
-        } else {
-            ""
-        };
-        format!("* CAPABILITY IMAP4rev1 LITERAL+ UIDPLUS{condstore}\r\n")
-    }
-
-    fn answer(&self, selected: &mut Option<String>, tag: &str, rest: &str) -> String {
-        let (verb, args) = rest.split_once(' ').unwrap_or((rest, ""));
-        let verb = verb.to_ascii_uppercase();
-        if verb != "LOGIN" {
-            self.commands.lock().unwrap().push(rest.to_string());
-        }
-        match verb.as_str() {
-            "CAPABILITY" => format!("{}{tag} OK done.\r\n", self.capabilities()),
-            "LOGIN" => format!("{tag} OK Logged in.\r\n"),
-            "NOOP" | "ENABLE" | "ID" => format!("{tag} OK done.\r\n"),
-            "LOGOUT" => format!("* BYE Logging out\r\n{tag} OK done.\r\n"),
-            "LIST" => {
-                let (_, pattern) = mailbox_arg(args);
-                let (pattern, _) = mailbox_arg(pattern);
-                if pattern.is_empty() {
-                    return format!("* LIST (\\Noselect) \"/\" \"\"\r\n{tag} OK done.\r\n");
-                }
-                let mut out = String::new();
-                for (attributes, name) in DOVE_FOLDERS {
-                    out.push_str(&format!(
-                        "* LIST ({attributes}) \"/\" {}\r\n",
-                        astring(name)
-                    ));
-                }
-                out + &format!("{tag} OK done.\r\n")
-            }
-            "SELECT" | "EXAMINE" => {
-                let (folder, _) = mailbox_arg(args);
-                let folders = self.folders.lock().unwrap();
-                let Some(mail) = folders.get(&folder) else {
-                    return format!("{tag} NO Mailbox doesn't exist.\r\n");
-                };
-                let mut keywords: Vec<&str> = Vec::new();
-                for keyword in mail.iter().flat_map(|m| &m.keywords) {
-                    if !keywords.iter().any(|k| k.eq_ignore_ascii_case(keyword)) {
-                        keywords.push(keyword);
-                    }
-                }
-                let system = "\\Answered \\Flagged \\Deleted \\Seen \\Draft";
-                let flags = [system].into_iter().chain(keywords).collect::<Vec<_>>();
-                let star = if self.setup.may_create { " \\*" } else { "" };
-                let mut out = format!(
-                    "* FLAGS ({})\r\n* OK [PERMANENTFLAGS ({}{star})] Flags permitted.\r\n\
-                     * {} EXISTS\r\n* 0 RECENT\r\n\
-                     * OK [UIDVALIDITY {}] UIDs valid\r\n* OK [UIDNEXT {}] Predicted next UID\r\n",
-                    flags.join(" "),
-                    flags.join(" "),
-                    mail.len(),
-                    500 + DOVE_FOLDERS.iter().position(|(_, n)| *n == folder).unwrap() as u32,
-                    uid_next(mail),
-                );
-                if self.setup.condstore {
-                    let highest = mail.iter().map(|m| m.mod_seq).max().unwrap_or(1);
-                    out.push_str(&format!("* OK [HIGHESTMODSEQ {highest}] Highest\r\n"));
-                }
-                *selected = Some(folder);
-                out + &format!("{tag} OK [READ-WRITE] Select completed.\r\n")
-            }
-            "STATUS" => {
-                let (folder, _) = mailbox_arg(args);
-                let folders = self.folders.lock().unwrap();
-                let Some(mail) = folders.get(&folder) else {
-                    return format!("{tag} NO Mailbox doesn't exist.\r\n");
-                };
-                format!(
-                    "* STATUS {} (MESSAGES {} UNSEEN {} UIDNEXT {})\r\n{tag} OK done.\r\n",
-                    astring(&folder),
-                    mail.len(),
-                    mail.iter().filter(|m| !m.seen).count(),
-                    uid_next(mail)
-                )
-            }
-            "UNSELECT" | "CLOSE" => {
-                *selected = None;
-                format!("{tag} OK done.\r\n")
-            }
-            "EXPUNGE" => match selected.clone() {
-                Some(folder) => self.expunge(&folder, tag),
-                None => format!("{tag} BAD No mailbox selected.\r\n"),
-            },
-            // By sequence number: the UIDs of the newest (`newest_uids`).
-            "FETCH" => {
-                let Some(folder) = selected.clone() else {
-                    return format!("{tag} BAD No mailbox selected.\r\n");
-                };
-                let folders = self.folders.lock().unwrap();
-                let mail = &folders[&folder];
-                let (set, items) = args.split_once(' ').unwrap_or((args, ""));
-                let mut out = String::new();
-                for (at, m) in mail.iter().enumerate() {
-                    if in_set(at as u32 + 1, set, mail.len() as u32) {
-                        out.push_str(&fetched(at + 1, m, items, false));
-                    }
-                }
-                out + &format!("{tag} OK Fetch completed.\r\n")
-            }
-            "UID" => {
-                let Some(folder) = selected.clone() else {
-                    return format!("{tag} BAD No mailbox selected.\r\n");
-                };
-                let (what, args) = args.split_once(' ').unwrap_or((args, ""));
-                match what.to_ascii_uppercase().as_str() {
-                    "SEARCH" => {
-                        let folders = self.folders.lock().unwrap();
-                        let criteria = args.strip_prefix("CHARSET UTF-8 ").unwrap_or(args);
-                        let found: String = search(&folders[&folder], criteria)
-                            .into_iter()
-                            .map(|(_, m)| format!(" {}", m.uid))
-                            .collect();
-                        format!("* SEARCH{found}\r\n{tag} OK Search completed.\r\n")
-                    }
-                    "FETCH" => self.fetch(&folder, tag, args),
-                    "STORE" => self.store(&folder, tag, args),
-                    "COPY" => self.copy(&folder, tag, args),
-                    "EXPUNGE" => self.expunge(&folder, tag),
-                    _ => format!("{tag} BAD Unknown command.\r\n"),
-                }
-            }
-            _ => {
-                eprintln!("dove: unknown command {rest}");
-                format!("{tag} BAD Unknown command.\r\n")
-            }
-        }
-    }
-
-    /// UID FETCH, with `(CHANGEDSINCE n)` after the items where CONDSTORE is on.
-    fn fetch(&self, folder: &str, tag: &str, args: &str) -> String {
-        let folders = self.folders.lock().unwrap();
-        let mail = &folders[folder];
-        let (set, items) = args.split_once(' ').unwrap_or((args, ""));
-        let (items, since) = match items.split_once(" (CHANGEDSINCE ") {
-            Some((items, since)) => {
-                let since: u64 = since.trim_end_matches([')', ' ']).parse().unwrap();
-                (
-                    format!("{} MODSEQ)", items.trim_end_matches(')')),
-                    Some(since),
-                )
-            }
-            None => (items.to_string(), None),
-        };
-        let largest = uid_next(mail) - 1;
-        let mut out = String::new();
-        for (at, m) in mail.iter().enumerate() {
-            if in_set(m.uid, set, largest) && since.is_none_or(|since| m.mod_seq > since) {
-                out.push_str(&fetched(at + 1, m, &items, true));
-            }
-        }
-        out + &format!("{tag} OK Fetch completed.\r\n")
-    }
-
-    /// UID COPY `set` `folder`: each copy with a UID of its own there.
-    fn copy(&self, folder: &str, tag: &str, args: &str) -> String {
-        let (set, to) = args.split_once(' ').unwrap_or((args, ""));
-        let (to, _) = mailbox_arg(to);
-        let mut folders = self.folders.lock().unwrap();
-        let largest = uid_next(&folders[folder]) - 1;
-        let copies: Vec<Mail> = folders[folder]
-            .iter()
-            .filter(|m| in_set(m.uid, set, largest))
-            .cloned()
-            .collect();
-        let Some(target) = folders.get_mut(&to) else {
-            return format!("{tag} NO [TRYCREATE] Mailbox doesn't exist.\r\n");
-        };
-        for mut copy in copies {
-            copy.uid = uid_next(target);
-            target.push(copy);
-        }
-        format!("{tag} OK Copy completed.\r\n")
-    }
-
-    /// EXPUNGE: the messages marked \Deleted (kept among their keywords here) go.
-    fn expunge(&self, folder: &str, tag: &str) -> String {
-        let mut folders = self.folders.lock().unwrap();
-        let mail = folders.get_mut(folder).unwrap();
-        let mut out = String::new();
-        while let Some(at) = mail
-            .iter()
-            .position(|m| m.keywords.iter().any(|k| k == "\\Deleted"))
-        {
-            mail.remove(at);
-            out.push_str(&format!("* {} EXPUNGE\r\n", at + 1));
-        }
-        out + &format!("{tag} OK Expunge completed.\r\n")
-    }
-
-    /// UID STORE `set` `+FLAGS.SILENT (...)` or `-FLAGS.SILENT (...)`: keywords and \Seen.
-    fn store(&self, folder: &str, tag: &str, args: &str) -> String {
-        let mut parts = args.splitn(3, ' ');
-        let (set, what, list) = (
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-        );
-        let on = what.starts_with('+');
-        let flags: Vec<&str> = list.trim_matches(['(', ')']).split_whitespace().collect();
-        let mut folders = self.folders.lock().unwrap();
-        let mut mod_seq = self.mod_seq.lock().unwrap();
-        let mail = folders.get_mut(folder).unwrap();
-        if on && let Some(most) = self.setup.keywords_most {
-            let mut known: Vec<String> = mail
-                .iter()
-                .flat_map(|m| &m.keywords)
-                .map(|k| k.to_ascii_lowercase())
-                .collect();
-            known.extend(
-                flags
-                    .iter()
-                    .filter(|f| !f.starts_with('\\'))
-                    .map(|f| f.to_ascii_lowercase()),
-            );
-            known.sort();
-            known.dedup();
-            if known.len() > most {
-                return format!("{tag} NO Too many keywords in mailbox ({most} max).\r\n");
-            }
-        }
-        let largest = uid_next(mail) - 1;
-        for m in mail.iter_mut().filter(|m| in_set(m.uid, set, largest)) {
-            for flag in &flags {
-                if flag.eq_ignore_ascii_case("\\Seen") {
-                    m.seen = on;
-                    continue;
-                }
-                m.keywords.retain(|k| !k.eq_ignore_ascii_case(flag));
-                if on {
-                    m.keywords.push(flag.to_string());
-                }
-            }
-            *mod_seq += 1;
-            m.mod_seq = *mod_seq;
-        }
-        format!("{tag} OK Store completed.\r\n")
-    }
-}
+// ---------------------------------------------------------------- the server's mail
 
 /// A message `uid` with these keywords; `n` tells its Message-ID and subject apart.
 fn mail(uid: u32, subject: &str, keywords: &[&str]) -> Mail {
@@ -941,6 +507,68 @@ fn a_tags_mailbox_searches_each_folder_and_lists_its_messages_where_they_are() {
     assert_eq!(subjects, ["Plans"]);
 }
 
+/// Client::counts, unread_elsewhere, mail_came and delete_label with the folder they ask
+/// about open: it is left without erasing a message another client marked \Deleted, with
+/// UNSELECT or, on a server without it, EXAMINE and CLOSE.
+#[test]
+fn a_folder_open_is_counted_without_erasing_what_another_client_marked_deleted() {
+    for unselect in [true, false] {
+        let mut folders = mailbox();
+        folders[2].1[0].seen = false;
+        let dove = Dove::start(
+            Setup {
+                unselect,
+                ..Setup::default()
+            },
+            folders,
+        );
+        let client = dove.client();
+        let work = label_id("Work");
+        let folder = Folder::own("Work", Role::Label);
+        client
+            .threads_page(View::Label(0), Some(&work), 50, None)
+            .unwrap();
+        dove.set_keyword("Work", 5, "\\Deleted", true);
+        let open = || client.with(false, |connection| Client::select(connection, "Work"));
+
+        open().unwrap();
+        assert_eq!(client.counts(std::slice::from_ref(&work))[&work], (1, 0));
+        open().unwrap();
+        assert_eq!(client.unread_elsewhere().unwrap(), 1);
+        open().unwrap();
+        let came = |client: &Client| {
+            client.with(false, |connection| {
+                Ok(client.mail_came(connection, &folder, None))
+            })
+        };
+        assert!(!came(&client).unwrap());
+        open().unwrap();
+        let mut news = mail(6, "Late news", &[]);
+        news.seen = false;
+        dove.folders
+            .lock()
+            .unwrap()
+            .get_mut("Work")
+            .unwrap()
+            .push(news);
+        assert!(came(&client).unwrap());
+        open().unwrap();
+        assert_eq!(client.counts(std::slice::from_ref(&work))[&work], (2, 0));
+
+        // The server refuses DELETE (this one has none): nothing is erased for it either.
+        open().unwrap();
+        assert!(client.delete_label(&work).is_err());
+        let sent = dove.take_commands();
+        assert_eq!(sent.iter().any(|c| c == "UNSELECT"), unselect, "{sent:?}");
+        assert_eq!(sent.iter().any(|c| c == "CLOSE"), !unselect, "{sent:?}");
+        let kept: Vec<u32> = dove.folders.lock().unwrap()["Work"]
+            .iter()
+            .map(|m| m.uid)
+            .collect();
+        assert_eq!(kept, [5, 6]);
+    }
+}
+
 /// Client::search: `label:` and `in:` with a tag's name search for its keyword in every
 /// folder a search looks in, not in a folder by that name; a folder's name still wins.
 #[test]
@@ -1093,6 +721,25 @@ fn a_keyword_set_elsewhere_comes_with_changedsince() {
     );
 }
 
+/// A connection that drops on a change to many threads: each is worth making again later
+/// (it is queued), and then goes through on a new connection.
+#[test]
+fn a_change_the_connection_drops_on_can_be_made_later_for_every_thread() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let ids: Vec<String> = inbox(&client).into_values().map(|row| row.id).collect();
+    assert!(ids.len() > 1);
+    dove.rule("STORE", 1, Does::DropBefore);
+    let results = client.change_many(&ids, Change::Star);
+    assert_eq!(results.len(), ids.len());
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(crate::mail::retry_later(&error), "{error:?}");
+    }
+    let results = client.change_many(&ids, Change::Star);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
 /// A server that keeps no more keywords in a folder (Dovecot's maildir: 26) refuses the
 /// STORE: its words are the error, and nothing is tried again.
 #[test]
@@ -1150,6 +797,65 @@ fn a_server_without_star_keeps_no_tags() {
     assert!(client.delete_label(&tag_of("Work")).is_err());
     assert!(client.rename_label(&tag_of("Work"), "Job").is_err());
     assert_eq!(dove.keywords("INBOX", 1), ["Work"]);
+}
+
+/// Client::labels: asked for in a row, as at launch, the folders are listed once. One made,
+/// renamed or deleted here shows at once; one made elsewhere does when they are asked for
+/// afresh (`fresh_labels`), or once the listing is `FOLDERS_FRESH` old.
+#[test]
+fn folders_asked_for_in_a_row_are_listed_once() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let names = |labels: Result<Vec<Label>>| -> Vec<String> {
+        labels.unwrap().into_iter().map(|l| l.name).collect()
+    };
+    let lists = || {
+        let sent = dove.take_commands();
+        sent.iter().filter(|c| c.starts_with("LIST")).count()
+    };
+    client.profile().unwrap();
+    assert_eq!(names(client.labels()), ["Work"]);
+    assert_eq!(crate::blocking::find_label(&client).unwrap(), None);
+    assert_eq!(lists(), 1);
+
+    let trips = client.create_label("Trips").unwrap();
+    assert_eq!(names(client.labels()), ["Trips", "Work"]);
+    client.rename_label(&trips.id, "Travel").unwrap();
+    assert_eq!(names(client.labels()), ["Travel", "Work"]);
+    client.delete_label(&label_id("Travel")).unwrap();
+    assert_eq!(names(client.labels()), ["Work"]);
+
+    let elsewhere = |name: &str| {
+        let mut folders = dove.folders.lock().unwrap();
+        folders.insert(name.to_string(), Vec::new());
+    };
+    elsewhere("Phone");
+    assert_eq!(names(client.labels()), ["Work"]);
+    assert_eq!(names(client.fresh_labels()), ["Phone", "Work"]);
+    elsewhere("Web");
+    *client.listed_at.lock().unwrap() = Instant::now().checked_sub(FOLDERS_FRESH);
+    assert_eq!(names(client.labels()), ["Phone", "Web", "Work"]);
+}
+
+/// Client::fresh_labels: while it waits for the connection (a look for new mail has it), the
+/// folders stay known, so what is read from the index waits for nothing.
+#[test]
+fn folders_asked_for_afresh_stay_known_while_that_waits() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    client.profile().unwrap();
+    std::thread::scope(|scope| {
+        let busy = client.connection.lock();
+        let fresh = scope.spawn(|| client.fresh_labels().unwrap());
+        let known = || client.folders.lock().unwrap().is_some();
+        while client.listed_at.lock().unwrap().is_some() {
+            assert!(known());
+            std::thread::yield_now();
+        }
+        assert!(known());
+        drop(busy);
+        assert_eq!(fresh.join().unwrap().len(), 1);
+    });
 }
 
 /// Against a real Dovecot, when asked for (`cargo test -- --ignored live`), as
@@ -1358,5 +1064,118 @@ mod live {
         let (rows, _) = c.threads_page(View::Inbox, None, 20, None).unwrap();
         let tags = rows[0].labels.iter().filter(|l| l.starts_with('k')).count();
         assert_eq!(tags, 27, "{:?}", rows[0].labels);
+    }
+}
+
+/// A server that keeps each message in one folder (Zoho): tags beside its folders. One put
+/// on or taken off moves nothing, and a move to a folder is still one, the tag kept.
+#[test]
+fn a_server_that_keeps_each_message_in_one_folder_keeps_tags() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    client.state.lock().unwrap().one_folder = true;
+    let rows = inbox(&client);
+    assert!(client.folders_only() && client.keeps_tags());
+    let news = &rows["News"].id;
+    let home = client.create_tag("Home").unwrap();
+    dove.take_commands();
+    client.add_label(news, &home.id).unwrap();
+    assert_eq!(dove.keywords("INBOX", 3), ["home"]);
+    assert!(inbox(&client)["News"].labels.contains(&home.id));
+    client.relabel(news, &[], &[&home.id]).unwrap();
+    assert!(dove.keywords("INBOX", 3).is_empty());
+    assert!(inbox(&client).contains_key("News"));
+    let moved = |sent: &[String]| {
+        sent.iter()
+            .any(|c| c.contains("COPY") || c.contains("MOVE"))
+    };
+    let sent = dove.take_commands();
+    assert!(!moved(&sent), "{sent:?}");
+
+    client.add_label(news, &home.id).unwrap();
+    client.add_label(news, &label_id("Work")).unwrap();
+    let sent = dove.take_commands();
+    assert!(moved(&sent), "{sent:?}");
+    assert!(!inbox(&client).contains_key("News"));
+    let (rows, _) = client
+        .threads_page(View::Label(0), Some(&home.id), 50, None)
+        .unwrap();
+    let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, ["News"]);
+    assert!(
+        rows[0].labels.contains(&label_id("Work")),
+        "{:?}",
+        rows[0].labels
+    );
+}
+
+/// Zoho lists no keywords in a folder's FLAGS: a tag seen on a message is still listed once
+/// the last message loses it, and gone once it is deleted.
+#[test]
+fn a_tag_no_message_has_any_more_stays_until_it_is_deleted() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let rows = inbox(&client);
+    let home = client.create_tag("Home").unwrap();
+    client.add_label(&rows["News"].id, &home.id).unwrap();
+    // Known only from the message, as one put on elsewhere.
+    client.state.lock().unwrap().tags.clear();
+    let listed = || client.labels().unwrap().iter().any(|l| l.id == home.id);
+    assert!(listed());
+    client.relabel(&rows["News"].id, &[], &[&home.id]).unwrap();
+    client
+        .state
+        .lock()
+        .unwrap()
+        .folders
+        .values()
+        .for_each(|known| {
+            assert!(
+                known
+                    .messages
+                    .values()
+                    .all(|e| !e.keywords.contains(&"home".into()))
+            );
+        });
+    assert!(listed());
+    client.delete_label(&home.id).unwrap();
+    assert!(!listed());
+    // Put on again, it is as any other.
+    client.add_label(&rows["News"].id, &home.id).unwrap();
+    assert!(listed());
+    client.relabel(&rows["News"].id, &[], &[&home.id]).unwrap();
+    assert!(listed());
+}
+
+/// Zoho's keywords are read, and an index kept before they were has every folder's flags
+/// read once more, on Zoho alone.
+#[test]
+fn an_index_zoho_had_before_its_tags_were_read_reads_them_once() {
+    for (host, read) in [("imap.zoho.com", false), ("imap.example.com", true)] {
+        let mut old = State::default();
+        let known = Indexed {
+            keywords_read: true,
+            ..Indexed::default()
+        };
+        old.folders.insert("INBOX".into(), known);
+        let mut kept = serde_json::to_value(&old).unwrap();
+        kept.as_object_mut().unwrap().remove("zoho_keywords");
+        let store = Arc::new(Store::temp());
+        store.save(INDEX, &kept).unwrap();
+
+        let server = || crate::servers::Server::new(host, 993, Security::Tls);
+        let servers = Servers {
+            username: "ana@example.com".into(),
+            imap: server(),
+            smtp: server(),
+        };
+        let password = Credential::Password("pass".into());
+        let client = Client::new("a1".into(), "ana@example.com".into(), servers, password);
+        assert!(client.reads_keywords());
+        client.keep_rows_in(&store);
+        let state = client.state.lock().unwrap();
+        assert_eq!(state.folders["INBOX"].keywords_read, read, "{host}");
+        // Read again once only.
+        assert_eq!(state.zoho_keywords, !read, "{host}");
     }
 }

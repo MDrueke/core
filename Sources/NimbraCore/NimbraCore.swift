@@ -1174,6 +1174,13 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func roleFolders(accountId: String) throws  -> [RoleFolder]
     
     /**
+     * Sets the name mail from the account's own address goes out with ("Your name",
+     * `Account::name`): one line, trimmed, not too long; empty sends the bare address. For
+     * every kind of account but Gmail, which uses the name in its own settings. Disk.
+     */
+    func setAccountName(accountId: String, name: String) throws 
+    
+    /**
      * Sets the addresses every message the account sends gets as Bcc (Always Bcc): each
      * trimmed, kept only when it is an address and once (case aside), in the order given;
      * none turns it off. The app puts them in Bcc as a message from the account starts
@@ -1190,6 +1197,13 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func setAvatarColor(address: String, color: String?) throws 
     
     /**
+     * Chooses the address new mail from the account starts from (`Account::default_from`):
+     * its own or one of its aliases (`Account::aliases`), else `invalid`. `None` goes back
+     * to the provider's choice (Gmail's default alias, else its own address). Disk.
+     */
+    func setDefaultFrom(accountId: String, address: String?) throws 
+    
+    /**
      * Chooses the folder (`label_id`, one of the account's `labels`) the account uses for
      * `role`, or the server's own with `None`. A folder chosen for another role is taken
      * off it: one folder does one job. Gmail takes only Archive (`unsupported` for the
@@ -1197,6 +1211,13 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Disk.
      */
     func setRoleFolder(accountId: String, role: FolderRole, labelId: String?) throws 
+    
+    /**
+     * Lets every account use a signature ("Use in every account", `SignatureInfo::shared`),
+     * each choosing its own default, or gives it back to `account_id` alone (the one whose
+     * signatures are shown). `invalid` when there is no such signature. Disk.
+     */
+    func setSignatureShared(signatureId: String, shared: Bool, accountId: String) throws 
     
     /**
      * Turns an account off: it stays with its sign-in, kept mail and settings
@@ -1222,7 +1243,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * and for each account how it is reached (Gmail, its servers, its JMAP server: never
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
-     * for what this app does not set. Memory only.
+     * for what this app does not set. The user's notes on conversations are in it, in plain
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
     func exportSettings() throws  -> Data
     
@@ -1232,8 +1255,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * connection for that are not (their sign-in is all that is left: `SignedOut` for each
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
-     * What it did, as `review_settings_backup` said. Read `accounts` and `preferences`
-     * again after. Disk.
+     * Its notes on conversations are added to those here: where both have one, the newer
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
+     * `preferences` again after. Disk and Keychain.
      */
     func importSettingsBackup(bytes: Data) throws  -> BackupReview
     
@@ -1241,7 +1266,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk and Keychain (each account's filters).
      */
     func reviewSettingsBackup(bytes: Data) throws  -> BackupReview
     
@@ -1325,6 +1350,61 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func startAnswer(accountId: String, threadId: String, kind: AnswerKind, dateText: String) throws  -> DraftStart
     
     /**
+     * `start_answer` for any message of a conversation, not only its latest: Reply, Reply
+     * all and Forward on the message with this `message_key` in `thread_id`, on every kind of
+     * account: its `MailMessage::row_id`, or its `key` for one without. With an account's own
+     * servers and with Microsoft, a message's key changes when it moves to another folder and
+     * its row id does not: only by its row id is one found that moved since the thread was
+     * read. The answer still joins the conversation. A
+     * message its thread no longer has is `not_found`, never another one answered in its
+     * place. From the device when the thread is kept with its messages; else network.
+     */
+    func startAnswerTo(accountId: String, threadId: String, messageKey: String, kind: AnswerKind, dateText: String) throws  -> DraftStart
+    
+    /**
+     * `apply` on a row that stands for several accounts' copies of an email
+     * (`ThreadRow::copies`), or on several such rows at once (their copies together): done
+     * to each copy, in its own account, as the Mac does. A copy already starred, read and
+     * so on is left alone and is not in the answer, so Undo leaves it as it was. One
+     * outcome for each other copy, in order; an account that cannot be opened or that
+     * refuses never holds up the others. Offline, each waits in its account's queue.
+     * Keep the answer for Undo (`undo_on_copies`). Snooze and the labels are one account's:
+     * snooze the row's own thread, and the other copies leave the list until it wakes.
+     * Network.
+     */
+    func applyToCopies(copies: [RowCopy], action: ThreadAction)  -> [CopyOutcome]
+    
+    /**
+     * The same for rows the app put together itself: every account's messages one row each
+     * (`messages_page` of each account's `mailbox`, with conversations off), each with its
+     * `account_id`. `rows` come back as they are, newest first, while
+     * `Preferences::deduplicate_mail` is off or for a mailbox that is not an inbox. Conversations'
+     * rows are combined where they are listed already (`every_mailbox`). Disk.
+     */
+    func combineRows(mailbox: Mailbox, rows: [ThreadRow])  -> CombinedRows
+    
+    /**
+     * Which copy of an email a reply to it goes from (`start_answer` with its account and
+     * thread): the account the email was sent to, by its To, else the one it was delivered
+     * to, else the copy shown (the first). `None` only for no copies. The first copy's
+     * messages must have been read (`cached_thread`), else it is that one. Disk.
+     */
+    func copyToAnswer(copies: [RowCopy])  -> RowCopy?
+    
+    /**
+     * How many unread emails All inboxes counts more than once when the accounts' unread
+     * is added up, as kept: take it off that sum (`AllInboxesPage::duplicate_unread` says
+     * it for a page just listed). 0 while `Preferences::deduplicate_mail` is off. Disk.
+     */
+    func duplicateUnread()  -> UInt32
+    
+    /**
+     * Undoes what `apply_to_copies` did, on each copy it changed (not those that failed),
+     * with one tap. Nothing for an action without an Undo (`undo_action`). Network.
+     */
+    func undoOnCopies(done: [CopyOutcome])  -> [CopyOutcome]
+    
+    /**
      * Asks the provider for the account's profile photo (Gmail's profile, Microsoft
      * Graph's `/me/photo`), and keeps what it answered for `kept_account_photo`. When it
      * has none, the photo on the user's own card in Apple Contacts shows (read on the
@@ -1355,6 +1435,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * after checking that both servers take the password. Network.
      */
     func addImapAccount(email: String, servers: MailServers, password: String) throws  -> Account
+    
+    /**
+     * `add_imap_account` for servers whose outgoing one signs in with a name and password of
+     * its own (`MailServers::smtp_username`, `smtp_password`), as some relays do. Both are
+     * kept in the Keychain. A name there without a password is `invalid`, and so is that
+     * sign-in when the server refuses it, with words to show (`SignedOut` stays the
+     * account's own). Without a name `smtp_password` is not used. Network.
+     */
+    func addImapAccountWithSmtpPassword(email: String, servers: MailServers, password: String, smtpPassword: String?) throws  -> Account
     
     /**
      * Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
@@ -1400,14 +1489,17 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Done, star, read and the like. Offline, it waits in the account's queue and is made
-     * once the server can be reached (`catch_up`), as on the Mac. Network.
+     * once the server can be reached (`catch_up`), as on the Mac. So does one on a thread
+     * that has a change waiting already, also online: an Undo is made after what it undoes
+     * (`Queued`; call `catch_up`). The kept counts (`cached_counts`, `badge_count`) follow
+     * what the server took, and at once the Undo that waits of the last of those. Network.
      */
     func apply(accountId: String, threadId: String, action: ThreadAction) throws  -> ActionOutcome
     
     /**
      * `apply` for many threads at once (a selection): sent in a few requests where the
      * server can, with one outcome for each thread, in order. Those that could not go out
-     * for the connection wait in the queue together. Send a few hundred at most at a
+     * for the connection, or that have a change waiting already, wait in the queue. Send a few hundred at most at a
      * time, so the app can show progress and stop between batches. Network.
      */
     func applyMany(accountId: String, threadIds: [String], action: ThreadAction) throws  -> [ThreadOutcome]
@@ -1425,7 +1517,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * (`badge_all_folders`) each account's unread in its own folders and labels as
      * `count_unread_elsewhere` last counted it; 0 when the badge is off. As on the Mac,
      * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
-     * muted or kept off the badge (`hide_space_from_badge`). Disk.
+     * muted or kept off the badge (`hide_space_from_badge`). With
+     * `Preferences::deduplicate_mail` on, the same email in several of their inboxes counts
+     * once, as far as the inboxes kept show it. Mail that waits in the Screener does not
+     * count. Disk.
      */
     func badgeCount() throws  -> UInt32
     
@@ -1499,7 +1594,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. Network.
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
+     * notification named, or that was read there, is not named again. Mail that waits in the
+     * Screener (`set_screener`) is not named nor counted. Network.
      */
     func checkForChanges(accountId: String, cursor: String?) throws  -> SyncResult
     
@@ -1511,9 +1609,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -1536,14 +1634,14 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */
     func clearKeptMail() 
     
@@ -1569,7 +1667,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
      * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
      * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
-     * `CATEGORY_SOCIAL`.
+     * `CATEGORY_SOCIAL`. Mail that waits in the Screener is in none of these.
      */
     func counts(accountId: String, labelIds: [String]) throws  -> [LabelCount]
     
@@ -1589,12 +1687,17 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func createTag(accountId: String, name: String) throws  -> Label
     
     /**
-     * Network.
+     * Deletes a draft, and takes it off the send-later list if it is there. `Invalid`, with
+     * nothing deleted, while it is being sent. Network.
      */
     func deleteDraft(accountId: String, draftId: String) throws 
     
     /**
-     * Deletes a label; the mail stays. Network.
+     * Deletes a label. The mail it was on stays, except in an IMAP folder: the server
+     * deletes the folder with the messages in it, for good, and they do not go to Trash.
+     * Warn before, or move them out first. Gmail and Proton Mail over IMAP keep them in All
+     * Mail. An IMAP tag is only taken off its messages, and JMAP files what the label alone
+     * held in Archive. Network.
      */
     func deleteLabel(accountId: String, labelId: String) throws 
     
@@ -1604,7 +1707,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func deleteSignature(signatureId: String) throws 
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
     func deleteThread(accountId: String, threadId: String) throws 
     
@@ -1705,7 +1809,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
-     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * keywords, also one that is `folders_only`; never Gmail or Proton Mail Bridge): its
      * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
      * like without moving anything, and made with `create_tag`. Offer them as labels and
      * its folders in Move to. Opens the account; no network of its own (`false` until its
@@ -1808,7 +1912,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Removes an account from this device: its sign-in, its stored mail and its
-     * signatures, and with the last account Apple Contacts as handed over
+     * signatures, its conversations' notes, and with the last account Apple Contacts as handed over
      * (`set_system_contacts`). A Google sign-in is ended at Google first
      * (`accounts::sign_out`). Disk and Keychain; network (Google, best effort).
      */
@@ -1832,14 +1936,29 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Saves a draft, new or over `draft_id`. Where it is now: its id, and the thread
-     * Drafts lists it in. Network.
+     * Drafts lists it in. One to send later stays so: its entry on the send-later list
+     * follows it to its new id (IMAP and JMAP give one at each save), with its time and the
+     * new subject; should the list not be written, `SavedDraft::stale_schedule` says so.
+     * When this edit takes someone out, moves them to another field or changes the
+     * protection, the entry leaves the list before the save and is put back after it, so
+     * the version before never goes: should the app end in between, it is in Drafts, not
+     * scheduled, and should the list not be written then, `SavedDraft::unscheduled` says so.
+     * One that could not be sent as it is now (`schedule_send` would refuse it) is taken off
+     * that list before it is saved, so no version of it goes by itself:
+     * `SavedDraft::unscheduled` says so. When the save fails (`Offline`, say), it stays on
+     * the list as last saved only if its recipients and protection are still the same, as
+     * `schedule_send` has it: after an error, `scheduled_sends` says.
+     * `Invalid`, with nothing saved, while that message is being sent: ask again in a
+     * moment (`NotFound` then says it went). Network.
      */
     func saveDraft(accountId: String, draftId: String?, message: OutgoingMessage) throws  -> SavedDraft
     
     /**
      * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
      * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
-     * Network.
+     * `has:note` alone or with words finds the conversations with a note (`note`) that has
+     * them, without asking the server's search; plain words also find conversations by
+     * their notes, added to the first page. Network.
      */
     func search(accountId: String, query: String, page: String?, limit: UInt32) throws  -> ThreadPage
     
@@ -2000,9 +2119,20 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * of the old one; the account keeps its id, its stored mail, its signatures and
      * whatever waits to be sent. A refused password is `SignedOut` for this account, and
      * the old one is kept. Not for Gmail or Microsoft accounts, which sign in again in
-     * the browser. Network.
+     * the browser. An account whose outgoing server signs in apart
+     * (`Account::smtp_username`) and has no password kept for it (just brought by a backup,
+     * say) is `invalid`, before either server is asked: ask for it, and call
+     * `update_imap_passwords`. Network.
      */
     func updateImapPassword(accountId: String, password: String) throws  -> Account
+    
+    /**
+     * `update_imap_password` for an account whose outgoing server has a sign-in of its own
+     * (`Account::smtp_username`), with that server's password too: `None` keeps (and checks)
+     * the one kept, and is `invalid`, before either server is asked, when none is. A refused one is `invalid`, with words to show, and both old ones are
+     * kept. For any other account `smtp_password` is not used. Network and Keychain.
+     */
+    func updateImapPasswords(accountId: String, password: String, smtpPassword: String?) throws  -> Account
     
     /**
      * Signs in to a JMAP account again with a new API token, or its password for an account
@@ -2026,6 +2156,82 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * that could not be checked (offline) stays for next time. Network.
      */
     func wakeDue(accountId: String) throws  -> [SnoozedThread]
+    
+    /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+    func applyFilter(accountId: String, filter: MailFilter) throws  -> UInt32
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+    func countFilterMatches(accountId: String, query: String) throws  -> UInt32
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+    func deleteFilter(accountId: String, filterId: String) throws 
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+    func filterProblem(accountId: String, filter: MailFilter) throws  -> FilterProblem?
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+    func filters(accountId: String) throws  -> [MailFilter]
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+    func moveFilter(accountId: String, filterId: String, to: UInt32) throws 
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+    func saveFilter(accountId: String, filter: MailFilter) throws  -> MailFilter
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+    func sweepFilters(accountId: String) throws  -> UInt32
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+    func senderGroups(accountId: String?, mailbox: Mailbox, options: GroupOptions, rows: [ThreadRow])  -> [SenderGroup]
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+    func senderThreads(accountId: String, mailbox: Mailbox, address: String, unreadOnly: Bool, page: String?) throws  -> ThreadPage
     
     /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -2076,7 +2282,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Every account's `mailbox` as kept, newest first, each row with its account: the
      * accounts of the Space shown (`space_accounts`). The inbox categories leave out the
      * accounts that have none, and Important the accounts with their own servers. Not for a
-     * label: labels are each account's own. Disk.
+     * label: labels are each account's own. With `Preferences::deduplicate_mail` on, the
+     * same email in several accounts' inboxes is one row (`ThreadRow::copies`), here and in
+     * `every_mailbox`. Disk.
      */
     func cachedEveryMailbox(mailbox: Mailbox) throws  -> [ThreadRow]
     
@@ -2138,7 +2346,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * with the changes made. Snoozed and Reminders also have the snoozes kept here.
      * `next_page` is where the page after those threads starts: hand it to `load_more`;
      * `None` when the server has no more. An inbox never lists blocked mail (in the
-     * Blocked label, or from a blocked sender), so it may hold fewer threads than a page,
+     * Blocked label, or from a blocked sender) nor mail that waits in the Screener
+     * (`screener_waiting`), so it may hold fewer threads than a page,
      * even none, with a `next_page` still after them. Nothing is kept when it fails.
      * Network.
      */
@@ -2184,9 +2393,40 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * `search`, one row for each message found rather than for its conversation, for a
      * list with conversations off: rows as `messages_page` gives them, newest first. The
      * same search words; nothing typed finds nothing, without the network. `limit` is 1 to
-     * 100. Network, as `messages_page` (IMAP: a search in each folder it looks in).
+     * 100. Conversations found by their notes are among them, as in `search`. Network,
+     * as `messages_page` (IMAP: a search in each folder it looks in).
      */
     func searchMessages(accountId: String, query: String, page: String?, limit: UInt32) throws  -> ThreadPage
+    
+    /**
+     * The note on a conversation, if it has one (`thread_id`: its row's `id`). Disk and
+     * Keychain the first time notes are asked for, then memory only. Notes that cannot be
+     * read (the Keychain is locked) are an error, never "no note".
+     */
+    func note(accountId: String, threadId: String) throws  -> ConversationNote?
+    
+    /**
+     * Every note of an account, newest first: for its rows, and to list them. Disk and
+     * Keychain the first time, then memory only, as `note`.
+     */
+    func notes(accountId: String) throws  -> [ConversationNote]
+    
+    /**
+     * The account's notes whose text or subject has every word of `query` (any case),
+     * newest first; all of them for a blank one. Disk and Keychain the first time, then
+     * memory only, as `note`.
+     */
+    func searchNotes(accountId: String, query: String) throws  -> [ConversationNote]
+    
+    /**
+     * Writes the note on a conversation (one for each: it takes the place of the one
+     * there), or removes it when `text` is blank. `subject` is the conversation's, to list
+     * the note by. Trimmed, and cut at `note_max_chars`. Whether it changed. Kept encrypted
+     * on this device only, by account and thread: nobody else sees it. Written in the
+     * background: `flush` when the app leaves the foreground, as for everything else. Disk
+     * (Keychain the first time).
+     */
+    func setNote(accountId: String, threadId: String, text: String, subject: String) throws  -> Bool
     
     /**
      * Add key, under a message with a key attached (`is_openpgp_key_file`): downloads the
@@ -2384,6 +2624,56 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func renewPush(accountId: String, target: PushTarget, registration: PushRegistration) throws  -> PushRegistration
     
     /**
+     * Block, for a sender who waits: as `block_sender`, all of their threads that wait put
+     * away in the Blocked label. When it fails (offline, say) nobody is blocked and they
+     * wait for an answer again. Network.
+     */
+    func blockWaitingSender(accountId: String, address: String) throws 
+    
+    /**
+     * `screener_waiting`, once the inboxes were looked through again for who waits: for
+     * when the user opens the list. Offline, it is as it was. Network (nothing for an
+     * account whose Screener is off).
+     */
+    func checkScreener(accountId: String?) throws  -> [ThreadRow]
+    
+    /**
+     * Accept: the sender's mail reaches the inbox, what waited and from now on. It is in
+     * `cached_threads` at once, also offline. Disk.
+     */
+    func letSenderIn(accountId: String, address: String) throws 
+    
+    /**
+     * Whether the account holds back mail from people the user does not know. Off until
+     * `set_screener`. Each device has its own, with its own answers: no server keeps them,
+     * and a settings backup does not carry them. Disk.
+     */
+    func screenerOn(accountId: String) throws  -> Bool
+    
+    /**
+     * The conversations that wait for an answer, newest first: an account's, or with `nil`
+     * those of every account of the Space shown (`space_accounts`), each with its account.
+     * As last looked up: listing an inbox, `check_for_changes` and `check_screener` bring
+     * it up to date. They open and take actions as any other. Disk.
+     */
+    func screenerWaiting(accountId: String?) throws  -> [ThreadRow]
+    
+    /**
+     * Turns the account's Screener on, for mail that comes from now on, or off: then what
+     * waited is in the inbox again, as unread as it was. The senders let in are kept for
+     * the next time. List the inbox again after. Disk.
+     */
+    func setScreener(accountId: String, on: Bool) throws 
+    
+    /**
+     * Undoes `let_sender_in` or `block_waiting_sender`: the sender waits for an answer
+     * again, and blocked mail is back in the inbox on the server, as unread as it was. For
+     * the Undo offered right after an answer: once the app was closed, `invalid`. Network
+     * (after Accept it works offline too).
+     */
+    func undoSenderAnswer(accountId: String, address: String) throws 
+    
+    /**
      * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
      * its new mail uses and what that asks for by default: for the composer's Sign and
      * Encrypt, and the account's Security settings. Keychain (the first time a run).
@@ -2422,15 +2712,32 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func setDefaultProtection(accountId: String, sign: Bool, encrypt: Bool) throws 
     
     /**
-     * Takes a message off the send-later list. Its draft stays in Drafts. Disk.
+     * Takes a message off the send-later list. Its draft stays in Drafts. Nothing to do when
+     * it is not on it; `Invalid` when it is too late (it is being sent), with the entry as it
+     * was. Disk.
      */
     func cancelScheduled(accountId: String, draftId: String) throws 
+    
+    /**
+     * Cancels a message that waits to be sent (its undo time runs, or it waits for the
+     * connection), so it goes to Drafts instead, as the Mac's Cancel in Actions does. From
+     * here on it is never sent: it is written down as one for Drafts before anything else.
+     * `Waiting` when the server could not save the draft now (offline): it stays kept on
+     * the device, `catch_up` puts it in Drafts, and after a restart `unsent` does. Should the
+     * device have no room to write that down, `OutgoingSend::is_kept` is then false: it is
+     * still never sent, but quitting before it is in Drafts loses it, so say so.
+     * `NotWaiting` when it is too late (it is out, or sent): nothing changes. For Undo
+     * while the app still shows the message, `OutgoingSend::undo` gives it back instead.
+     * Network, after disk.
+     */
+    func cancelSend(send: OutgoingSend)  -> CancelOutcome
     
     /**
      * Back online (or `pending_work` said so): makes the changes that waited, in order,
      * then sends the messages that waited. Fails as offline while the server cannot be
      * reached. One the server answers but never takes is set aside after a few tries
-     * (`outbox::TRIES`): a change is counted as made, a message goes to Drafts. Network.
+     * (`outbox::TRIES`): a change is counted as made, a message goes to Drafts. Messages
+     * cancelled meanwhile (`cancel_send`) go to Drafts too. Network.
      */
     func catchUp(accountId: String) throws  -> CatchUpResult
     
@@ -2455,14 +2762,43 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Send: checks the message as the Mac does (its signing and encryption too:
      * `NimbraError::Protection`), keeps it on the device and hands it back, held.
      * `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or `undo`
-     * it before. `draft_id` is its saved draft, which sending uses up. Disk and
-     * Keychain.
+     * it before. `draft_id` is its saved draft, which sending uses up: one to be sent later
+     * leaves that list here, so it goes once (`undo` puts it back), and while it is being
+     * sent at its time this is `Invalid`. Bcc recipients who were sent a message of their own
+     * already, when it was sent at its time and the rest failed (S/MIME), are left out. An
+     * error means it is not on its way, and an entry it had is as it was. Disk and Keychain.
      */
     func queueSend(accountId: String, message: OutgoingMessage, draftId: String?) throws  -> OutgoingSend
     
     /**
+     * Change time: a message on the send-later list goes at `at_ms` instead. Its draft is not
+     * saved again and keeps its id. `Invalid` for a time that has passed and while it is
+     * being sent; `NotFound` when it is no longer on the list (sent, or taken off). On any
+     * error it keeps the time it had. Disk.
+     */
+    func reschedule(accountId: String, draftId: String, atMs: Int64) throws  -> ScheduledSend
+    
+    /**
      * Send later: saves the draft and keeps it on the list for `at_ms`. The app sends what
-     * is due with `send_due`. Network.
+     * is due with `send_due`. One already on the list takes the new time in the same write,
+     * also when the save gives it another draft id, so it is there once. To change the time
+     * alone: `reschedule`. One whose edit takes someone out, moves them to another field or
+     * changes the protection leaves the list before the save and is put back after it: should
+     * the app end in between, it is in Drafts, not scheduled.
+     *
+     * On an error it is not scheduled for `at_ms`, and an entry it already had, which is of
+     * the message before this edit, is left as follows; `scheduled_sends` says how it ended.
+     * - `Protection`, and `Invalid` for the message itself (no recipient, nothing written,
+     * too large): taken off the list, nothing saved.
+     * - The save failed (`Offline`, `Busy`, the server's refusal): kept, for its old time,
+     * only if its recipients and protection are still those of the version last saved, by
+     * what the device keeps of it (for one scheduled by an earlier version, by the draft on
+     * the server). Taken off the list otherwise, and when that cannot be told.
+     * - `Invalid` as it is being sent: left alone, nothing saved.
+     * - The list itself could not be written: still there if the draft was not saved, or the
+     * edit only changed the text or added people; else taken off it.
+     *
+     * Network.
      */
     func scheduleSend(accountId: String, message: OutgoingMessage, draftId: String?, atMs: Int64) throws  -> ScheduledSend
     
@@ -2487,6 +2823,16 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Network.
      */
     func sendDueWithReport(accountId: String) throws  -> [ScheduledReport]
+    
+    /**
+     * Send now: sends one message on the send-later list, whatever its time, and nothing
+     * else, as `send_due_with_report` would: once at most, signed and encrypted as its draft
+     * says. What became of it once it left the list, or `None` when it was not on it any
+     * more (sent or taken off meanwhile). An error means it was not sent and stays on the
+     * list for the time it had: `Offline`, `Protection`, `Failed` with the server's refusal,
+     * or `Invalid` while it is being sent already. Network.
+     */
+    func sendScheduledNow(accountId: String, draftId: String) throws  -> ScheduledReport?
     
     /**
      * What an earlier run left unsent for this account, as the Mac picks it up: what never
@@ -2539,12 +2885,22 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
      */
     func addSpace(firstName: String, name: String, icon: String?, color: String?) throws  -> String
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+    func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String]) throws  -> String
     
     /**
      * Moves a Space to another place in the switcher: `to` is its place after the move (0
@@ -2561,8 +2917,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
     func removeSpace(spaceId: String) throws 
     
@@ -2585,8 +2941,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func spaceDefaultAccount()  -> String?
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
     func spaces()  -> [Space]
     
@@ -2631,6 +2987,49 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * How many cards are kept. Disk the first time (and the Keychain), no network.
      */
     func systemContactsCount() throws  -> UInt32
+    
+    /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+    func deleteTemplate(templateId: String) throws  -> DeletedTemplate?
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+    func renameTemplate(templateId: String, name: String) throws 
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+    func restoreTemplate(deleted: DeletedTemplate) throws 
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place, and keeps its recipients. Without a name it is `untitled` (the app's
+     * "Untitled"). As it was kept. Disk.
+     */
+    func saveTemplate(name: String, untitled: String, subject: String, html: String) throws  -> MailTemplate
+    
+    /**
+     * Chooses who a message the template is put into also goes to: in each field only what
+     * is an address, each once. As it was kept; `nil` when there is no such one. Disk.
+     */
+    func setTemplateRecipients(templateId: String, to: [String], cc: [String], bcc: [String]) throws  -> MailTemplate?
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+    func templateNamed(name: String)  -> MailTemplate?
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+    func templates()  -> [MailTemplate]
     
     /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
@@ -2849,6 +3248,21 @@ open func roleFolders(accountId: String)throws  -> [RoleFolder]  {
 }
     
     /**
+     * Sets the name mail from the account's own address goes out with ("Your name",
+     * `Account::name`): one line, trimmed, not too long; empty sends the bare address. For
+     * every kind of account but Gmail, which uses the name in its own settings. Disk.
+     */
+open func setAccountName(accountId: String, name: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_account_name(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Sets the addresses every message the account sends gets as Bcc (Always Bcc): each
      * trimmed, kept only when it is an address and once (case aside), in the order given;
      * none turns it off. The app puts them in Bcc as a message from the account starts
@@ -2882,6 +3296,21 @@ open func setAvatarColor(address: String, color: String?)throws   {try rustCallW
 }
     
     /**
+     * Chooses the address new mail from the account starts from (`Account::default_from`):
+     * its own or one of its aliases (`Account::aliases`), else `invalid`. `None` goes back
+     * to the provider's choice (Gmail's default alias, else its own address). Disk.
+     */
+open func setDefaultFrom(accountId: String, address: String?)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_default_from(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterOptionString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Chooses the folder (`label_id`, one of the account's `labels`) the account uses for
      * `role`, or the server's own with `None`. A folder chosen for another role is taken
      * off it: one folder does one job. Gmail takes only Archive (`unsupported` for the
@@ -2895,6 +3324,22 @@ open func setRoleFolder(accountId: String, role: FolderRole, labelId: String?)th
         FfiConverterString.lower(accountId),
         FfiConverterTypeFolderRole_lower(role),
         FfiConverterOptionString.lower(labelId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Lets every account use a signature ("Use in every account", `SignatureInfo::shared`),
+     * each choosing its own default, or gives it back to `account_id` alone (the one whose
+     * signatures are shown). `invalid` when there is no such signature. Disk.
+     */
+open func setSignatureShared(signatureId: String, shared: Bool, accountId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_signature_shared(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(signatureId),
+        FfiConverterBool.lower(shared),
+        FfiConverterString.lower(accountId),uniffiCallStatus
     )
 }
 }
@@ -2939,7 +3384,9 @@ open func turnAccountOn(accountId: String)throws  -> Bool  {
      * and for each account how it is reached (Gmail, its servers, its JMAP server: never
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
-     * for what this app does not set. Memory only.
+     * for what this app does not set. The user's notes on conversations are in it, in plain
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
 open func exportSettings()throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2956,8 +3403,10 @@ open func exportSettings()throws  -> Data  {
      * connection for that are not (their sign-in is all that is left: `SignedOut` for each
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
-     * What it did, as `review_settings_backup` said. Read `accounts` and `preferences`
-     * again after. Disk.
+     * Its notes on conversations are added to those here: where both have one, the newer
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
+     * `preferences` again after. Disk and Keychain.
      */
 open func importSettingsBackup(bytes: Data)throws  -> BackupReview  {
     return try  FfiConverterTypeBackupReview_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2973,7 +3422,7 @@ open func importSettingsBackup(bytes: Data)throws  -> BackupReview  {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk and Keychain (each account's filters).
      */
 open func reviewSettingsBackup(bytes: Data)throws  -> BackupReview  {
     return try  FfiConverterTypeBackupReview_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3126,6 +3575,114 @@ open func startAnswer(accountId: String, threadId: String, kind: AnswerKind, dat
 }
     
     /**
+     * `start_answer` for any message of a conversation, not only its latest: Reply, Reply
+     * all and Forward on the message with this `message_key` in `thread_id`, on every kind of
+     * account: its `MailMessage::row_id`, or its `key` for one without. With an account's own
+     * servers and with Microsoft, a message's key changes when it moves to another folder and
+     * its row id does not: only by its row id is one found that moved since the thread was
+     * read. The answer still joins the conversation. A
+     * message its thread no longer has is `not_found`, never another one answered in its
+     * place. From the device when the thread is kept with its messages; else network.
+     */
+open func startAnswerTo(accountId: String, threadId: String, messageKey: String, kind: AnswerKind, dateText: String)throws  -> DraftStart  {
+    return try  FfiConverterTypeDraftStart_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_start_answer_to(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(messageKey),
+        FfiConverterTypeAnswerKind_lower(kind),
+        FfiConverterString.lower(dateText),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * `apply` on a row that stands for several accounts' copies of an email
+     * (`ThreadRow::copies`), or on several such rows at once (their copies together): done
+     * to each copy, in its own account, as the Mac does. A copy already starred, read and
+     * so on is left alone and is not in the answer, so Undo leaves it as it was. One
+     * outcome for each other copy, in order; an account that cannot be opened or that
+     * refuses never holds up the others. Offline, each waits in its account's queue.
+     * Keep the answer for Undo (`undo_on_copies`). Snooze and the labels are one account's:
+     * snooze the row's own thread, and the other copies leave the list until it wakes.
+     * Network.
+     */
+open func applyToCopies(copies: [RowCopy], action: ThreadAction) -> [CopyOutcome]  {
+    return try!  FfiConverterSequenceTypeCopyOutcome.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_apply_to_copies(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeRowCopy.lower(copies),
+        FfiConverterTypeThreadAction_lower(action),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The same for rows the app put together itself: every account's messages one row each
+     * (`messages_page` of each account's `mailbox`, with conversations off), each with its
+     * `account_id`. `rows` come back as they are, newest first, while
+     * `Preferences::deduplicate_mail` is off or for a mailbox that is not an inbox. Conversations'
+     * rows are combined where they are listed already (`every_mailbox`). Disk.
+     */
+open func combineRows(mailbox: Mailbox, rows: [ThreadRow]) -> CombinedRows  {
+    return try!  FfiConverterTypeCombinedRows_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_combine_rows(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterSequenceTypeThreadRow.lower(rows),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Which copy of an email a reply to it goes from (`start_answer` with its account and
+     * thread): the account the email was sent to, by its To, else the one it was delivered
+     * to, else the copy shown (the first). `None` only for no copies. The first copy's
+     * messages must have been read (`cached_thread`), else it is that one. Disk.
+     */
+open func copyToAnswer(copies: [RowCopy]) -> RowCopy?  {
+    return try!  FfiConverterOptionTypeRowCopy.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_copy_to_answer(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeRowCopy.lower(copies),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How many unread emails All inboxes counts more than once when the accounts' unread
+     * is added up, as kept: take it off that sum (`AllInboxesPage::duplicate_unread` says
+     * it for a page just listed). 0 while `Preferences::deduplicate_mail` is off. Disk.
+     */
+open func duplicateUnread() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_duplicate_unread(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Undoes what `apply_to_copies` did, on each copy it changed (not those that failed),
+     * with one tap. Nothing for an action without an Undo (`undo_action`). Network.
+     */
+open func undoOnCopies(done: [CopyOutcome]) -> [CopyOutcome]  {
+    return try!  FfiConverterSequenceTypeCopyOutcome.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_undo_on_copies(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeCopyOutcome.lower(done),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Asks the provider for the account's profile photo (Gmail's profile, Microsoft
      * Graph's `/me/photo`), and keeps what it answered for `kept_account_photo`. When it
      * has none, the photo on the user's own card in Apple Contacts shows (read on the
@@ -3187,6 +3744,26 @@ open func addImapAccount(email: String, servers: MailServers, password: String)t
         FfiConverterString.lower(email),
         FfiConverterTypeMailServers_lower(servers),
         FfiConverterString.lower(password),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * `add_imap_account` for servers whose outgoing one signs in with a name and password of
+     * its own (`MailServers::smtp_username`, `smtp_password`), as some relays do. Both are
+     * kept in the Keychain. A name there without a password is `invalid`, and so is that
+     * sign-in when the server refuses it, with words to show (`SignedOut` stays the
+     * account's own). Without a name `smtp_password` is not used. Network.
+     */
+open func addImapAccountWithSmtpPassword(email: String, servers: MailServers, password: String, smtpPassword: String?)throws  -> Account  {
+    return try  FfiConverterTypeAccount_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_add_imap_account_with_smtp_password(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(email),
+        FfiConverterTypeMailServers_lower(servers),
+        FfiConverterString.lower(password),
+        FfiConverterOptionString.lower(smtpPassword),uniffiCallStatus
     )
 })
 }
@@ -3273,7 +3850,10 @@ open func aliasSignature(accountId: String, address: String) -> AliasSignatureCh
     
     /**
      * Done, star, read and the like. Offline, it waits in the account's queue and is made
-     * once the server can be reached (`catch_up`), as on the Mac. Network.
+     * once the server can be reached (`catch_up`), as on the Mac. So does one on a thread
+     * that has a change waiting already, also online: an Undo is made after what it undoes
+     * (`Queued`; call `catch_up`). The kept counts (`cached_counts`, `badge_count`) follow
+     * what the server took, and at once the Undo that waits of the last of those. Network.
      */
 open func apply(accountId: String, threadId: String, action: ThreadAction)throws  -> ActionOutcome  {
     return try  FfiConverterTypeActionOutcome_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3290,7 +3870,7 @@ open func apply(accountId: String, threadId: String, action: ThreadAction)throws
     /**
      * `apply` for many threads at once (a selection): sent in a few requests where the
      * server can, with one outcome for each thread, in order. Those that could not go out
-     * for the connection wait in the queue together. Send a few hundred at most at a
+     * for the connection, or that have a change waiting already, wait in the queue. Send a few hundred at most at a
      * time, so the app can show progress and stop between batches. Network.
      */
 open func applyMany(accountId: String, threadIds: [String], action: ThreadAction)throws  -> [ThreadOutcome]  {
@@ -3325,7 +3905,10 @@ open func avatarSources() -> [AvatarSource]  {
      * (`badge_all_folders`) each account's unread in its own folders and labels as
      * `count_unread_elsewhere` last counted it; 0 when the badge is off. As on the Mac,
      * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
-     * muted or kept off the badge (`hide_space_from_badge`). Disk.
+     * muted or kept off the badge (`hide_space_from_badge`). With
+     * `Preferences::deduplicate_mail` on, the same email in several of their inboxes counts
+     * once, as far as the inboxes kept show it. Mail that waits in the Screener does not
+     * count. Disk.
      */
 open func badgeCount()throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3467,7 +4050,10 @@ open func cancelSignIn(requestId: String)  {try! rustCall() {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. Network.
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
+     * notification named, or that was read there, is not named again. Mail that waits in the
+     * Screener (`set_screener`) is not named nor counted. Network.
      */
 open func checkForChanges(accountId: String, cursor: String?)throws  -> SyncResult  {
     return try  FfiConverterTypeSyncResult_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3496,9 +4082,9 @@ open func chosenAccountPicture(accountId: String)throws  -> Data?  {
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -3541,14 +4127,14 @@ open func clearAvatarCache()throws   {try rustCallWithError(FfiConverterTypeNimb
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */
 open func clearKeptMail()  {try! rustCall() {
         uniffiCallStatus in
@@ -3588,7 +4174,7 @@ open func countUnreadElsewhere(accountId: String)throws  -> UInt32  {
      * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
      * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
      * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
-     * `CATEGORY_SOCIAL`.
+     * `CATEGORY_SOCIAL`. Mail that waits in the Screener is in none of these.
      */
 open func counts(accountId: String, labelIds: [String])throws  -> [LabelCount]  {
     return try  FfiConverterSequenceTypeLabelCount.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3635,7 +4221,8 @@ open func createTag(accountId: String, name: String)throws  -> Label  {
 }
     
     /**
-     * Network.
+     * Deletes a draft, and takes it off the send-later list if it is there. `Invalid`, with
+     * nothing deleted, while it is being sent. Network.
      */
 open func deleteDraft(accountId: String, draftId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3648,7 +4235,11 @@ open func deleteDraft(accountId: String, draftId: String)throws   {try rustCallW
 }
     
     /**
-     * Deletes a label; the mail stays. Network.
+     * Deletes a label. The mail it was on stays, except in an IMAP folder: the server
+     * deletes the folder with the messages in it, for good, and they do not go to Trash.
+     * Warn before, or move them out first. Gmail and Proton Mail over IMAP keep them in All
+     * Mail. An IMAP tag is only taken off its messages, and JMAP files what the label alone
+     * held in Archive. Network.
      */
 open func deleteLabel(accountId: String, labelId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3673,7 +4264,8 @@ open func deleteSignature(signatureId: String)throws   {try rustCallWithError(Ff
 }
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
 open func deleteThread(accountId: String, threadId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3888,7 +4480,7 @@ open func importGmailSignature(accountId: String, address: String)throws  -> Str
     
     /**
      * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
-     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * keywords, also one that is `folders_only`; never Gmail or Proton Mail Bridge): its
      * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
      * like without moving anything, and made with `create_tag`. Offer them as labels and
      * its folders in Move to. Opens the account; no network of its own (`false` until its
@@ -4103,7 +4695,7 @@ open func relabelMany(accountId: String, threadIds: [String], add: [String], rem
     
     /**
      * Removes an account from this device: its sign-in, its stored mail and its
-     * signatures, and with the last account Apple Contacts as handed over
+     * signatures, its conversations' notes, and with the last account Apple Contacts as handed over
      * (`set_system_contacts`). A Google sign-in is ended at Google first
      * (`accounts::sign_out`). Disk and Keychain; network (Google, best effort).
      */
@@ -4151,7 +4743,20 @@ open func renameLabel(accountId: String, labelId: String, name: String)throws   
     
     /**
      * Saves a draft, new or over `draft_id`. Where it is now: its id, and the thread
-     * Drafts lists it in. Network.
+     * Drafts lists it in. One to send later stays so: its entry on the send-later list
+     * follows it to its new id (IMAP and JMAP give one at each save), with its time and the
+     * new subject; should the list not be written, `SavedDraft::stale_schedule` says so.
+     * When this edit takes someone out, moves them to another field or changes the
+     * protection, the entry leaves the list before the save and is put back after it, so
+     * the version before never goes: should the app end in between, it is in Drafts, not
+     * scheduled, and should the list not be written then, `SavedDraft::unscheduled` says so.
+     * One that could not be sent as it is now (`schedule_send` would refuse it) is taken off
+     * that list before it is saved, so no version of it goes by itself:
+     * `SavedDraft::unscheduled` says so. When the save fails (`Offline`, say), it stays on
+     * the list as last saved only if its recipients and protection are still the same, as
+     * `schedule_send` has it: after an error, `scheduled_sends` says.
+     * `Invalid`, with nothing saved, while that message is being sent: ask again in a
+     * moment (`NotFound` then says it went). Network.
      */
 open func saveDraft(accountId: String, draftId: String?, message: OutgoingMessage)throws  -> SavedDraft  {
     return try  FfiConverterTypeSavedDraft_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4168,7 +4773,9 @@ open func saveDraft(accountId: String, draftId: String?, message: OutgoingMessag
     /**
      * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
      * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
-     * Network.
+     * `has:note` alone or with words finds the conversations with a note (`note`) that has
+     * them, without asking the server's search; plain words also find conversations by
+     * their notes, added to the first page. Network.
      */
 open func search(accountId: String, query: String, page: String?, limit: UInt32)throws  -> ThreadPage  {
     return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4511,7 +5118,10 @@ open func unsnooze(accountId: String, threadId: String)throws   {try rustCallWit
      * of the old one; the account keeps its id, its stored mail, its signatures and
      * whatever waits to be sent. A refused password is `SignedOut` for this account, and
      * the old one is kept. Not for Gmail or Microsoft accounts, which sign in again in
-     * the browser. Network.
+     * the browser. An account whose outgoing server signs in apart
+     * (`Account::smtp_username`) and has no password kept for it (just brought by a backup,
+     * say) is `invalid`, before either server is asked: ask for it, and call
+     * `update_imap_passwords`. Network.
      */
 open func updateImapPassword(accountId: String, password: String)throws  -> Account  {
     return try  FfiConverterTypeAccount_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4520,6 +5130,24 @@ open func updateImapPassword(accountId: String, password: String)throws  -> Acco
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),
         FfiConverterString.lower(password),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * `update_imap_password` for an account whose outgoing server has a sign-in of its own
+     * (`Account::smtp_username`), with that server's password too: `None` keeps (and checks)
+     * the one kept, and is `invalid`, before either server is asked, when none is. A refused one is `invalid`, with words to show, and both old ones are
+     * kept. For any other account `smtp_password` is not used. Network and Keychain.
+     */
+open func updateImapPasswords(accountId: String, password: String, smtpPassword: String?)throws  -> Account  {
+    return try  FfiConverterTypeAccount_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_update_imap_passwords(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(password),
+        FfiConverterOptionString.lower(smtpPassword),uniffiCallStatus
     )
 })
 }
@@ -4569,6 +5197,174 @@ open func wakeDue(accountId: String)throws  -> [SnoozedThread]  {
     uniffi_nimbra_ffi_fn_method_engine_wake_due(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+open func applyFilter(accountId: String, filter: MailFilter)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_apply_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+open func countFilterMatches(accountId: String, query: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_count_filter_matches(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(query),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+open func deleteFilter(accountId: String, filterId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_delete_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(filterId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+open func filterProblem(accountId: String, filter: MailFilter)throws  -> FilterProblem?  {
+    return try  FfiConverterOptionTypeFilterProblem.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_filter_problem(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+open func filters(accountId: String)throws  -> [MailFilter]  {
+    return try  FfiConverterSequenceTypeMailFilter.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_filters(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+open func moveFilter(accountId: String, filterId: String, to: UInt32)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_move_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(filterId),
+        FfiConverterUInt32.lower(to),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+open func saveFilter(accountId: String, filter: MailFilter)throws  -> MailFilter  {
+    return try  FfiConverterTypeMailFilter_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_save_filter(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailFilter_lower(filter),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+open func sweepFilters(accountId: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sweep_filters(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The groups of two or more among the `rows` the app lists in `mailbox`, in the order of
+     * each group's first: the rows whose every address, the account's own and its aliases
+     * aside, is the same one. A row whose sender is forged (`Authenticity::Fail`) is in
+     * none. `account_id`: the list's account, `None` where the rows name theirs
+     * (`ThreadRow::account_id`, All inboxes). An inbox, a label, All Mail, Done, Trash and
+     * Spam have groups, other mailboxes none. Call it when the list changes, not for each
+     * time it is drawn. Memory only.
+     */
+open func senderGroups(accountId: String?, mailbox: Mailbox, options: GroupOptions, rows: [ThreadRow]) -> [SenderGroup]  {
+    return try!  FfiConverterSequenceTypeSenderGroup.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sender_groups(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterTypeGroupOptions_lower(options),
+        FfiConverterSequenceTypeThreadRow.lower(rows),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * A page of an account's conversations with `address` in `mailbox`, newest first, to add
+     * to an open group: up to 30, found by the server's search and only those the group
+     * takes, each with its `account_id`. With `Preferences::conversations` off, messages
+     * one by one. `page` is the last `next_page`, `None` for the first. A page may be empty
+     * with a `next_page` after it: ask for that one once the user scrolls on. Some may be
+     * listed already. Not kept on the device. An address that is not one, and a mailbox
+     * that has no groups, find nothing. Network.
+     */
+open func senderThreads(accountId: String, mailbox: Mailbox, address: String, unreadOnly: Bool, page: String?)throws  -> ThreadPage  {
+    return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sender_threads(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterString.lower(address),
+        FfiConverterBool.lower(unreadOnly),
+        FfiConverterOptionString.lower(page),uniffiCallStatus
     )
 })
 }
@@ -4667,7 +5463,9 @@ open func cachedCounts(accountId: String)throws  -> [LabelCount]  {
      * Every account's `mailbox` as kept, newest first, each row with its account: the
      * accounts of the Space shown (`space_accounts`). The inbox categories leave out the
      * accounts that have none, and Important the accounts with their own servers. Not for a
-     * label: labels are each account's own. Disk.
+     * label: labels are each account's own. With `Preferences::deduplicate_mail` on, the
+     * same email in several accounts' inboxes is one row (`ThreadRow::copies`), here and in
+     * `every_mailbox`. Disk.
      */
 open func cachedEveryMailbox(mailbox: Mailbox)throws  -> [ThreadRow]  {
     return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4791,7 +5589,8 @@ open func readThread(accountId: String, threadId: String)throws  -> MailThread  
      * with the changes made. Snoozed and Reminders also have the snoozes kept here.
      * `next_page` is where the page after those threads starts: hand it to `load_more`;
      * `None` when the server has no more. An inbox never lists blocked mail (in the
-     * Blocked label, or from a blocked sender), so it may hold fewer threads than a page,
+     * Blocked label, or from a blocked sender) nor mail that waits in the Screener
+     * (`screener_waiting`), so it may hold fewer threads than a page,
      * even none, with a `next_page` still after them. Nothing is kept when it fails.
      * Network.
      */
@@ -4885,7 +5684,8 @@ open func readMessage(accountId: String, rowId: String)throws  -> MailThread  {
      * `search`, one row for each message found rather than for its conversation, for a
      * list with conversations off: rows as `messages_page` gives them, newest first. The
      * same search words; nothing typed finds nothing, without the network. `limit` is 1 to
-     * 100. Network, as `messages_page` (IMAP: a search in each folder it looks in).
+     * 100. Conversations found by their notes are among them, as in `search`. Network,
+     * as `messages_page` (IMAP: a search in each folder it looks in).
      */
 open func searchMessages(accountId: String, query: String, page: String?, limit: UInt32)throws  -> ThreadPage  {
     return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4896,6 +5696,73 @@ open func searchMessages(accountId: String, query: String, page: String?, limit:
         FfiConverterString.lower(query),
         FfiConverterOptionString.lower(page),
         FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The note on a conversation, if it has one (`thread_id`: its row's `id`). Disk and
+     * Keychain the first time notes are asked for, then memory only. Notes that cannot be
+     * read (the Keychain is locked) are an error, never "no note".
+     */
+open func note(accountId: String, threadId: String)throws  -> ConversationNote?  {
+    return try  FfiConverterOptionTypeConversationNote.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_note(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Every note of an account, newest first: for its rows, and to list them. Disk and
+     * Keychain the first time, then memory only, as `note`.
+     */
+open func notes(accountId: String)throws  -> [ConversationNote]  {
+    return try  FfiConverterSequenceTypeConversationNote.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_notes(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's notes whose text or subject has every word of `query` (any case),
+     * newest first; all of them for a blank one. Disk and Keychain the first time, then
+     * memory only, as `note`.
+     */
+open func searchNotes(accountId: String, query: String)throws  -> [ConversationNote]  {
+    return try  FfiConverterSequenceTypeConversationNote.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_search_notes(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(query),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Writes the note on a conversation (one for each: it takes the place of the one
+     * there), or removes it when `text` is blank. `subject` is the conversation's, to list
+     * the note by. Trimmed, and cut at `note_max_chars`. Whether it changed. Kept encrypted
+     * on this device only, by account and thread: nobody else sees it. Written in the
+     * background: `flush` when the app leaves the foreground, as for everything else. Disk
+     * (Keychain the first time).
+     */
+open func setNote(accountId: String, threadId: String, text: String, subject: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_note(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(text),
+        FfiConverterString.lower(subject),uniffiCallStatus
     )
 })
 }
@@ -5303,6 +6170,112 @@ open func renewPush(accountId: String, target: PushTarget, registration: PushReg
 }
     
     /**
+     * Block, for a sender who waits: as `block_sender`, all of their threads that wait put
+     * away in the Blocked label. When it fails (offline, say) nobody is blocked and they
+     * wait for an answer again. Network.
+     */
+open func blockWaitingSender(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_block_waiting_sender(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * `screener_waiting`, once the inboxes were looked through again for who waits: for
+     * when the user opens the list. Offline, it is as it was. Network (nothing for an
+     * account whose Screener is off).
+     */
+open func checkScreener(accountId: String?)throws  -> [ThreadRow]  {
+    return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_check_screener(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Accept: the sender's mail reaches the inbox, what waited and from now on. It is in
+     * `cached_threads` at once, also offline. Disk.
+     */
+open func letSenderIn(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_let_sender_in(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Whether the account holds back mail from people the user does not know. Off until
+     * `set_screener`. Each device has its own, with its own answers: no server keeps them,
+     * and a settings backup does not carry them. Disk.
+     */
+open func screenerOn(accountId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_screener_on(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The conversations that wait for an answer, newest first: an account's, or with `nil`
+     * those of every account of the Space shown (`space_accounts`), each with its account.
+     * As last looked up: listing an inbox, `check_for_changes` and `check_screener` bring
+     * it up to date. They open and take actions as any other. Disk.
+     */
+open func screenerWaiting(accountId: String?)throws  -> [ThreadRow]  {
+    return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_screener_waiting(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the account's Screener on, for mail that comes from now on, or off: then what
+     * waited is in the inbox again, as unread as it was. The senders let in are kept for
+     * the next time. List the inbox again after. Disk.
+     */
+open func setScreener(accountId: String, on: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_screener(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(on),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Undoes `let_sender_in` or `block_waiting_sender`: the sender waits for an answer
+     * again, and blocked mail is back in the inbox on the server, as unread as it was. For
+     * the Undo offered right after an answer: once the app was closed, `invalid`. Network
+     * (after Accept it works offline too).
+     */
+open func undoSenderAnswer(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_undo_sender_answer(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
      * its new mail uses and what that asks for by default: for the composer's Sign and
      * Encrypt, and the account's Security settings. Keychain (the first time a run).
@@ -5384,7 +6357,9 @@ open func setDefaultProtection(accountId: String, sign: Bool, encrypt: Bool)thro
 }
     
     /**
-     * Takes a message off the send-later list. Its draft stays in Drafts. Disk.
+     * Takes a message off the send-later list. Its draft stays in Drafts. Nothing to do when
+     * it is not on it; `Invalid` when it is too late (it is being sent), with the entry as it
+     * was. Disk.
      */
 open func cancelScheduled(accountId: String, draftId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -5397,10 +6372,33 @@ open func cancelScheduled(accountId: String, draftId: String)throws   {try rustC
 }
     
     /**
+     * Cancels a message that waits to be sent (its undo time runs, or it waits for the
+     * connection), so it goes to Drafts instead, as the Mac's Cancel in Actions does. From
+     * here on it is never sent: it is written down as one for Drafts before anything else.
+     * `Waiting` when the server could not save the draft now (offline): it stays kept on
+     * the device, `catch_up` puts it in Drafts, and after a restart `unsent` does. Should the
+     * device have no room to write that down, `OutgoingSend::is_kept` is then false: it is
+     * still never sent, but quitting before it is in Drafts loses it, so say so.
+     * `NotWaiting` when it is too late (it is out, or sent): nothing changes. For Undo
+     * while the app still shows the message, `OutgoingSend::undo` gives it back instead.
+     * Network, after disk.
+     */
+open func cancelSend(send: OutgoingSend) -> CancelOutcome  {
+    return try!  FfiConverterTypeCancelOutcome_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_cancel_send(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeOutgoingSend_lower(send),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Back online (or `pending_work` said so): makes the changes that waited, in order,
      * then sends the messages that waited. Fails as offline while the server cannot be
      * reached. One the server answers but never takes is set aside after a few tries
-     * (`outbox::TRIES`): a change is counted as made, a message goes to Drafts. Network.
+     * (`outbox::TRIES`): a change is counted as made, a message goes to Drafts. Messages
+     * cancelled meanwhile (`cancel_send`) go to Drafts too. Network.
      */
 open func catchUp(accountId: String)throws  -> CatchUpResult  {
     return try  FfiConverterTypeCatchUpResult_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5449,8 +6447,11 @@ open func pendingWork(accountId: String)throws  -> PendingWork  {
      * Send: checks the message as the Mac does (its signing and encryption too:
      * `NimbraError::Protection`), keeps it on the device and hands it back, held.
      * `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or `undo`
-     * it before. `draft_id` is its saved draft, which sending uses up. Disk and
-     * Keychain.
+     * it before. `draft_id` is its saved draft, which sending uses up: one to be sent later
+     * leaves that list here, so it goes once (`undo` puts it back), and while it is being
+     * sent at its time this is `Invalid`. Bcc recipients who were sent a message of their own
+     * already, when it was sent at its time and the rest failed (S/MIME), are left out. An
+     * error means it is not on its way, and an entry it had is as it was. Disk and Keychain.
      */
 open func queueSend(accountId: String, message: OutgoingMessage, draftId: String?)throws  -> OutgoingSend  {
     return try  FfiConverterTypeOutgoingSend_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5465,8 +6466,44 @@ open func queueSend(accountId: String, message: OutgoingMessage, draftId: String
 }
     
     /**
+     * Change time: a message on the send-later list goes at `at_ms` instead. Its draft is not
+     * saved again and keeps its id. `Invalid` for a time that has passed and while it is
+     * being sent; `NotFound` when it is no longer on the list (sent, or taken off). On any
+     * error it keeps the time it had. Disk.
+     */
+open func reschedule(accountId: String, draftId: String, atMs: Int64)throws  -> ScheduledSend  {
+    return try  FfiConverterTypeScheduledSend_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_reschedule(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(draftId),
+        FfiConverterInt64.lower(atMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Send later: saves the draft and keeps it on the list for `at_ms`. The app sends what
-     * is due with `send_due`. Network.
+     * is due with `send_due`. One already on the list takes the new time in the same write,
+     * also when the save gives it another draft id, so it is there once. To change the time
+     * alone: `reschedule`. One whose edit takes someone out, moves them to another field or
+     * changes the protection leaves the list before the save and is put back after it: should
+     * the app end in between, it is in Drafts, not scheduled.
+     *
+     * On an error it is not scheduled for `at_ms`, and an entry it already had, which is of
+     * the message before this edit, is left as follows; `scheduled_sends` says how it ended.
+     * - `Protection`, and `Invalid` for the message itself (no recipient, nothing written,
+     * too large): taken off the list, nothing saved.
+     * - The save failed (`Offline`, `Busy`, the server's refusal): kept, for its old time,
+     * only if its recipients and protection are still those of the version last saved, by
+     * what the device keeps of it (for one scheduled by an earlier version, by the draft on
+     * the server). Taken off the list otherwise, and when that cannot be told.
+     * - `Invalid` as it is being sent: left alone, nothing saved.
+     * - The list itself could not be written: still there if the draft was not saved, or the
+     * edit only changed the text or added people; else taken off it.
+     *
+     * Network.
      */
 open func scheduleSend(accountId: String, message: OutgoingMessage, draftId: String?, atMs: Int64)throws  -> ScheduledSend  {
     return try  FfiConverterTypeScheduledSend_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5523,6 +6560,25 @@ open func sendDueWithReport(accountId: String)throws  -> [ScheduledReport]  {
     uniffi_nimbra_ffi_fn_method_engine_send_due_with_report(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Send now: sends one message on the send-later list, whatever its time, and nothing
+     * else, as `send_due_with_report` would: once at most, signed and encrypted as its draft
+     * says. What became of it once it left the list, or `None` when it was not on it any
+     * more (sent or taken off meanwhile). An error means it was not sent and stays on the
+     * list for the time it had: `Offline`, `Protection`, `Failed` with the server's refusal,
+     * or `Invalid` while it is being sent already. Network.
+     */
+open func sendScheduledNow(accountId: String, draftId: String)throws  -> ScheduledReport?  {
+    return try  FfiConverterOptionTypeScheduledReport.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_send_scheduled_now(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(draftId),uniffiCallStatus
     )
 })
 }
@@ -5633,7 +6689,7 @@ open func activeSpace() -> String  {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
@@ -5647,6 +6703,28 @@ open func addSpace(firstName: String, name: String, icon: String?, color: String
         FfiConverterString.lower(name),
         FfiConverterOptionString.lower(icon),
         FfiConverterOptionString.lower(color),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+open func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_make_space(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(firstName),
+        FfiConverterString.lower(name),
+        FfiConverterOptionString.lower(icon),
+        FfiConverterOptionString.lower(color),
+        FfiConverterSequenceString.lower(accountIds),uniffiCallStatus
     )
 })
 }
@@ -5682,8 +6760,8 @@ open func muteSpace(spaceId: String, muted: Bool)throws   {try rustCallWithError
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
 open func removeSpace(spaceId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -5735,8 +6813,8 @@ open func spaceDefaultAccount() -> String?  {
 }
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
 open func spaces() -> [Space]  {
     return try!  FfiConverterSequenceTypeSpace.lift(try! rustCall() {
@@ -5831,6 +6909,109 @@ open func systemContactsCount()throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_engine_system_contacts_count(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+open func deleteTemplate(templateId: String)throws  -> DeletedTemplate?  {
+    return try  FfiConverterOptionTypeDeletedTemplate.lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_delete_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+open func renameTemplate(templateId: String, name: String)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_rename_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+open func restoreTemplate(deleted: DeletedTemplate)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_restore_template(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeDeletedTemplate_lower(deleted),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place, and keeps its recipients. Without a name it is `untitled` (the app's
+     * "Untitled"). As it was kept. Disk.
+     */
+open func saveTemplate(name: String, untitled: String, subject: String, html: String)throws  -> MailTemplate  {
+    return try  FfiConverterTypeMailTemplate_lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_save_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(untitled),
+        FfiConverterString.lower(subject),
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Chooses who a message the template is put into also goes to: in each field only what
+     * is an address, each once. As it was kept; `nil` when there is no such one. Disk.
+     */
+open func setTemplateRecipients(templateId: String, to: [String], cc: [String], bcc: [String])throws  -> MailTemplate?  {
+    return try  FfiConverterOptionTypeMailTemplate.lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_template_recipients(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),
+        FfiConverterSequenceString.lower(to),
+        FfiConverterSequenceString.lower(cc),
+        FfiConverterSequenceString.lower(bcc),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+open func templateNamed(name: String) -> MailTemplate?  {
+    return try!  FfiConverterOptionTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_template_named(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+open func templates() -> [MailTemplate]  {
+    return try!  FfiConverterSequenceTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_templates(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -5976,7 +7157,13 @@ public protocol OutgoingSendProtocol: AnyObject, Sendable {
     
     /**
      * Undo send, or taking a refused message back to edit: nothing is left of it on the
-     * device. Whether it was taken back (not once it has left). Disk.
+     * device. Whether it was taken back (not once it has left). One that was to be sent
+     * later (`queue_send` took it off that list) is on the list again for its time, unless
+     * that has passed, or this message went to others or was protected in another way than
+     * the draft scheduled: `scheduled_sends` says. Bcc recipients who were sent a message of their
+     * own already (S/MIME, when sending the rest failed) are not in `message` any more, and
+     * are not sent another if its draft goes after all. Disk; network only for one scheduled by an
+     * earlier version.
      */
     func undo()  -> Bool
     
@@ -6165,7 +7352,13 @@ open func subject() -> String  {
     
     /**
      * Undo send, or taking a refused message back to edit: nothing is left of it on the
-     * device. Whether it was taken back (not once it has left). Disk.
+     * device. Whether it was taken back (not once it has left). One that was to be sent
+     * later (`queue_send` took it off that list) is on the list again for its time, unless
+     * that has passed, or this message went to others or was protected in another way than
+     * the draft scheduled: `scheduled_sends` says. Bcc recipients who were sent a message of their
+     * own already (S/MIME, when sending the rest failed) are not in `message` any more, and
+     * are not sent another if its draft goes after all. Disk; network only for one scheduled by an
+     * earlier version.
      */
 open func undo() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -6219,6 +7412,171 @@ public func FfiConverterTypeOutgoingSend_lift(_ handle: UInt64) throws -> Outgoi
 #endif
 @Sendable public func FfiConverterTypeOutgoingSend_lower(_ value: OutgoingSend) -> UInt64 {
     return FfiConverterTypeOutgoingSend.lower(value)
+}
+
+
+
+
+
+
+/**
+ * One scan. Make another for the next.
+ */
+public protocol PhoneSetupProtocol: AnyObject, Sendable {
+    
+    /**
+     * Ends `receive`, from another thread: it then fails with `Cancelled`, within two seconds.
+     */
+    func cancel() 
+    
+    /**
+     * The settings of the computer showing `code`, as a backup's bytes for
+     * `Engine::review_settings_backup` and `import_settings_backup`. `device_name` is what
+     * the computer shows this phone as. Changes nothing here. Local network: it blocks for
+     * over half a minute while the computer does not answer (the first time, iOS asks
+     * whether the app may use the local network meanwhile), and as long again on a slow
+     * network: never on the main thread.
+     */
+    func receive(code: String, deviceName: String) throws  -> Data
+    
+}
+/**
+ * One scan. Make another for the next.
+ */
+open class PhoneSetup: PhoneSetupProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_nimbra_ffi_fn_clone_phonesetup(self.handle, $0) }
+    }
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_constructor_phonesetup_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_nimbra_ffi_fn_free_phonesetup(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Ends `receive`, from another thread: it then fails with `Cancelled`, within two seconds.
+     */
+open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_phonesetup_cancel(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The settings of the computer showing `code`, as a backup's bytes for
+     * `Engine::review_settings_backup` and `import_settings_backup`. `device_name` is what
+     * the computer shows this phone as. Changes nothing here. Local network: it blocks for
+     * over half a minute while the computer does not answer (the first time, iOS asks
+     * whether the app may use the local network meanwhile), and as long again on a slow
+     * network: never on the main thread.
+     */
+open func receive(code: String, deviceName: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypePhoneSetupError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_phonesetup_receive(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(code),
+        FfiConverterString.lower(deviceName),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePhoneSetup: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = PhoneSetup
+
+    public static func lift(_ handle: UInt64) throws -> PhoneSetup {
+        return PhoneSetup(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: PhoneSetup) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PhoneSetup {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: PhoneSetup, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePhoneSetup_lift(_ handle: UInt64) throws -> PhoneSetup {
+    return try FfiConverterTypePhoneSetup.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePhoneSetup_lower(_ value: PhoneSetup) -> UInt64 {
+    return FfiConverterTypePhoneSetup.lower(value)
 }
 
 
@@ -6947,6 +8305,29 @@ public struct Account: Equatable, Hashable {
      * address, in the order added. Empty for any other kind of account.
      */
     public var sharedMailboxes: [String]
+    /**
+     * "Your name": the name mail from the account's own address goes out with on an account
+     * with its own servers, a Microsoft or a JMAP account; empty sends the bare address. A
+     * Gmail account ignores it (Gmail puts on the name from its own settings). An alias has
+     * its own (`Alias::name`). Set with `Engine::set_account_name`.
+     */
+    public var name: String
+    /**
+     * The address chosen for new mail to start from (`Engine::set_default_from`): its own
+     * or an alias's; empty for the provider's choice.
+     */
+    public var defaultFrom: String
+    /**
+     * The address a new message from it starts from: `default_from`, else the alias Gmail
+     * starts new mail from, else its own address.
+     */
+    public var newMailFrom: String
+    /**
+     * The user name its outgoing server signs in with, when it has a sign-in of its own
+     * (`MailServers::smtp_username`): Sign in again asks for that server's password too
+     * (`Engine::update_imap_passwords`). `None`: the account's own sign-in.
+     */
+    public var smtpUsername: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7003,7 +8384,26 @@ public struct Account: Equatable, Hashable {
         /**
          * The Microsoft 365 shared mailboxes it opens (`Engine::add_shared_mailbox`), by
          * address, in the order added. Empty for any other kind of account.
-         */sharedMailboxes: [String] = []) {
+         */sharedMailboxes: [String] = [], 
+        /**
+         * "Your name": the name mail from the account's own address goes out with on an account
+         * with its own servers, a Microsoft or a JMAP account; empty sends the bare address. A
+         * Gmail account ignores it (Gmail puts on the name from its own settings). An alias has
+         * its own (`Alias::name`). Set with `Engine::set_account_name`.
+         */name: String = "", 
+        /**
+         * The address chosen for new mail to start from (`Engine::set_default_from`): its own
+         * or an alias's; empty for the provider's choice.
+         */defaultFrom: String = "", 
+        /**
+         * The address a new message from it starts from: `default_from`, else the alias Gmail
+         * starts new mail from, else its own address.
+         */newMailFrom: String = "", 
+        /**
+         * The user name its outgoing server signs in with, when it has a sign-in of its own
+         * (`MailServers::smtp_username`): Sign in again asks for that server's password too
+         * (`Engine::update_imap_passwords`). `None`: the account's own sign-in.
+         */smtpUsername: String? = nil) {
         self.id = id
         self.email = email
         self.kind = kind
@@ -7020,6 +8420,10 @@ public struct Account: Equatable, Hashable {
         self.muted = muted
         self.alwaysBcc = alwaysBcc
         self.sharedMailboxes = sharedMailboxes
+        self.name = name
+        self.defaultFrom = defaultFrom
+        self.newMailFrom = newMailFrom
+        self.smtpUsername = smtpUsername
     }
 
     
@@ -7053,7 +8457,11 @@ public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
                 off: FfiConverterBool.read(from: &buf), 
                 muted: FfiConverterBool.read(from: &buf), 
                 alwaysBcc: FfiConverterSequenceString.read(from: &buf), 
-                sharedMailboxes: FfiConverterSequenceString.read(from: &buf)
+                sharedMailboxes: FfiConverterSequenceString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                defaultFrom: FfiConverterString.read(from: &buf), 
+                newMailFrom: FfiConverterString.read(from: &buf), 
+                smtpUsername: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -7074,6 +8482,10 @@ public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
         FfiConverterBool.write(value.muted, into: &buf)
         FfiConverterSequenceString.write(value.alwaysBcc, into: &buf)
         FfiConverterSequenceString.write(value.sharedMailboxes, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.defaultFrom, into: &buf)
+        FfiConverterString.write(value.newMailFrom, into: &buf)
+        FfiConverterOptionString.write(value.smtpUsername, into: &buf)
     }
 }
 
@@ -7481,6 +8893,12 @@ public struct AllInboxesPage: Equatable, Hashable {
      * Accounts that could not be listed (left out). All of them failing is an error.
      */
     public var failedAccounts: UInt32
+    /**
+     * While the same email in several accounts is one row (`Preferences::deduplicate_mail`):
+     * how many of the unread counted in `unread` are such copies (or copies of an email
+     * snoozed in another account), to take off their sum for All inboxes' own count.
+     */
+    public var duplicateUnread: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7491,10 +8909,16 @@ public struct AllInboxesPage: Equatable, Hashable {
          */unread: [LabelCount], 
         /**
          * Accounts that could not be listed (left out). All of them failing is an error.
-         */failedAccounts: UInt32) {
+         */failedAccounts: UInt32, 
+        /**
+         * While the same email in several accounts is one row (`Preferences::deduplicate_mail`):
+         * how many of the unread counted in `unread` are such copies (or copies of an email
+         * snoozed in another account), to take off their sum for All inboxes' own count.
+         */duplicateUnread: UInt32 = UInt32(0)) {
         self.threads = threads
         self.unread = unread
         self.failedAccounts = failedAccounts
+        self.duplicateUnread = duplicateUnread
     }
 
     
@@ -7515,7 +8939,8 @@ public struct FfiConverterTypeAllInboxesPage: FfiConverterRustBuffer {
             try AllInboxesPage(
                 threads: FfiConverterSequenceTypeThreadRow.read(from: &buf), 
                 unread: FfiConverterSequenceTypeLabelCount.read(from: &buf), 
-                failedAccounts: FfiConverterUInt32.read(from: &buf)
+                failedAccounts: FfiConverterUInt32.read(from: &buf), 
+                duplicateUnread: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -7523,6 +8948,7 @@ public struct FfiConverterTypeAllInboxesPage: FfiConverterRustBuffer {
         FfiConverterSequenceTypeThreadRow.write(value.threads, into: &buf)
         FfiConverterSequenceTypeLabelCount.write(value.unread, into: &buf)
         FfiConverterUInt32.write(value.failedAccounts, into: &buf)
+        FfiConverterUInt32.write(value.duplicateUnread, into: &buf)
     }
 }
 
@@ -7753,9 +9179,36 @@ public struct BackupReview: Equatable, Hashable {
     public var missing: [String]
     /**
      * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-     * yours."); 0 when it has fewer than two, and the device's are left as they are.
+     * yours."); 0 when it has none, and the device's are left as they are.
      */
     public var spaces: UInt32
+    /**
+     * How many of the file's notes cannot be read (damaged, or another version's): they are
+     * left out, and everything else is imported.
+     */
+    public var unreadableNotes: UInt32
+    /**
+     * How many filters it adds to the accounts, after their own: the ones an account has
+     * already are not added again.
+     */
+    public var filters: UInt32
+    /**
+     * How many of those move mail to Trash: worth saying before the user goes ahead.
+     */
+    public var trashFilters: UInt32
+    /**
+     * How many of the file's filters are left out: not valid, more than an account keeps
+     * (200), or, after an import, those of an account whose store could not be written.
+     */
+    public var filtersLeftOut: UInt32
+    /**
+     * How many templates it adds after this device's own, which stay.
+     */
+    public var templates: UInt32
+    /**
+     * How many of the file's templates are left out: not valid, or more than are kept.
+     */
+    public var templatesLeftOut: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7775,12 +9228,39 @@ public struct BackupReview: Equatable, Hashable {
          */missing: [String], 
         /**
          * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-         * yours."); 0 when it has fewer than two, and the device's are left as they are.
-         */spaces: UInt32 = UInt32(0)) {
+         * yours."); 0 when it has none, and the device's are left as they are.
+         */spaces: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's notes cannot be read (damaged, or another version's): they are
+         * left out, and everything else is imported.
+         */unreadableNotes: UInt32 = UInt32(0), 
+        /**
+         * How many filters it adds to the accounts, after their own: the ones an account has
+         * already are not added again.
+         */filters: UInt32 = UInt32(0), 
+        /**
+         * How many of those move mail to Trash: worth saying before the user goes ahead.
+         */trashFilters: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's filters are left out: not valid, more than an account keeps
+         * (200), or, after an import, those of an account whose store could not be written.
+         */filtersLeftOut: UInt32 = UInt32(0), 
+        /**
+         * How many templates it adds after this device's own, which stay.
+         */templates: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's templates are left out: not valid, or more than are kept.
+         */templatesLeftOut: UInt32 = UInt32(0)) {
         self.accounts = accounts
         self.added = added
         self.missing = missing
         self.spaces = spaces
+        self.unreadableNotes = unreadableNotes
+        self.filters = filters
+        self.trashFilters = trashFilters
+        self.filtersLeftOut = filtersLeftOut
+        self.templates = templates
+        self.templatesLeftOut = templatesLeftOut
     }
 
     
@@ -7802,7 +9282,13 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
                 accounts: FfiConverterSequenceString.read(from: &buf), 
                 added: FfiConverterSequenceString.read(from: &buf), 
                 missing: FfiConverterSequenceString.read(from: &buf), 
-                spaces: FfiConverterUInt32.read(from: &buf)
+                spaces: FfiConverterUInt32.read(from: &buf), 
+                unreadableNotes: FfiConverterUInt32.read(from: &buf), 
+                filters: FfiConverterUInt32.read(from: &buf), 
+                trashFilters: FfiConverterUInt32.read(from: &buf), 
+                filtersLeftOut: FfiConverterUInt32.read(from: &buf), 
+                templates: FfiConverterUInt32.read(from: &buf), 
+                templatesLeftOut: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -7811,6 +9297,12 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.added, into: &buf)
         FfiConverterSequenceString.write(value.missing, into: &buf)
         FfiConverterUInt32.write(value.spaces, into: &buf)
+        FfiConverterUInt32.write(value.unreadableNotes, into: &buf)
+        FfiConverterUInt32.write(value.filters, into: &buf)
+        FfiConverterUInt32.write(value.trashFilters, into: &buf)
+        FfiConverterUInt32.write(value.filtersLeftOut, into: &buf)
+        FfiConverterUInt32.write(value.templates, into: &buf)
+        FfiConverterUInt32.write(value.templatesLeftOut, into: &buf)
     }
 }
 
@@ -7907,6 +9399,10 @@ public struct CatchUpResult: Equatable, Hashable {
      * `SavedLocally`. `None`: each was filed, or none was sent.
      */
     public var sentCopy: SentCopy?
+    /**
+     * Messages cancelled while waiting (`Engine::cancel_send`) that are in Drafts now.
+     */
+    public var calledBack: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7917,12 +9413,16 @@ public struct CatchUpResult: Equatable, Hashable {
         /**
          * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
          * `SavedLocally`. `None`: each was filed, or none was sent.
-         */sentCopy: SentCopy? = nil) {
+         */sentCopy: SentCopy? = nil, 
+        /**
+         * Messages cancelled while waiting (`Engine::cancel_send`) that are in Drafts now.
+         */calledBack: UInt32 = UInt32(0)) {
         self.changes = changes
         self.sent = sent
         self.movedToDrafts = movedToDrafts
         self.done = done
         self.sentCopy = sentCopy
+        self.calledBack = calledBack
     }
 
     
@@ -7945,7 +9445,8 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
                 sent: FfiConverterUInt32.read(from: &buf), 
                 movedToDrafts: FfiConverterSequenceTypeMovedToDrafts.read(from: &buf), 
                 done: FfiConverterBool.read(from: &buf), 
-                sentCopy: FfiConverterOptionTypeSentCopy.read(from: &buf)
+                sentCopy: FfiConverterOptionTypeSentCopy.read(from: &buf), 
+                calledBack: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -7955,6 +9456,7 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
         FfiConverterSequenceTypeMovedToDrafts.write(value.movedToDrafts, into: &buf)
         FfiConverterBool.write(value.done, into: &buf)
         FfiConverterOptionTypeSentCopy.write(value.sentCopy, into: &buf)
+        FfiConverterUInt32.write(value.calledBack, into: &buf)
     }
 }
 
@@ -7971,6 +9473,75 @@ public func FfiConverterTypeCatchUpResult_lift(_ buf: RustBuffer) throws -> Catc
 #endif
 @Sendable public func FfiConverterTypeCatchUpResult_lower(_ value: CatchUpResult) -> RustBuffer {
     return FfiConverterTypeCatchUpResult.lower(value)
+}
+
+
+/**
+ * Rows with the same email in several accounts as one (`Engine::combine_rows`).
+ */
+public struct CombinedRows: Equatable, Hashable {
+    /**
+     * Newest first.
+     */
+    public var threads: [ThreadRow]
+    /**
+     * How many unread copies are not shown, as `AllInboxesPage::duplicate_unread`.
+     */
+    public var duplicateUnread: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Newest first.
+         */threads: [ThreadRow], 
+        /**
+         * How many unread copies are not shown, as `AllInboxesPage::duplicate_unread`.
+         */duplicateUnread: UInt32) {
+        self.threads = threads
+        self.duplicateUnread = duplicateUnread
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CombinedRows: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCombinedRows: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CombinedRows {
+        return
+            try CombinedRows(
+                threads: FfiConverterSequenceTypeThreadRow.read(from: &buf), 
+                duplicateUnread: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CombinedRows, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeThreadRow.write(value.threads, into: &buf)
+        FfiConverterUInt32.write(value.duplicateUnread, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCombinedRows_lift(_ buf: RustBuffer) throws -> CombinedRows {
+    return try FfiConverterTypeCombinedRows.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCombinedRows_lower(_ value: CombinedRows) -> RustBuffer {
+    return FfiConverterTypeCombinedRows.lower(value)
 }
 
 
@@ -8032,6 +9603,225 @@ public func FfiConverterTypeContactEmail_lift(_ buf: RustBuffer) throws -> Conta
 }
 
 
+/**
+ * The note on a conversation.
+ */
+public struct ConversationNote: Equatable, Hashable {
+    /**
+     * The conversation (or the message listed on its own) it is on: its row's `id`.
+     */
+    public var threadId: String
+    public var text: String
+    /**
+     * The conversation's subject when the note was written, to list the notes by; empty for
+     * one from a backup.
+     */
+    public var subject: String
+    /**
+     * When it was last written, ms since 1970.
+     */
+    public var updatedMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The conversation (or the message listed on its own) it is on: its row's `id`.
+         */threadId: String, text: String, 
+        /**
+         * The conversation's subject when the note was written, to list the notes by; empty for
+         * one from a backup.
+         */subject: String, 
+        /**
+         * When it was last written, ms since 1970.
+         */updatedMs: Int64) {
+        self.threadId = threadId
+        self.text = text
+        self.subject = subject
+        self.updatedMs = updatedMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConversationNote: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConversationNote: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConversationNote {
+        return
+            try ConversationNote(
+                threadId: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                updatedMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConversationNote, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterInt64.write(value.updatedMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConversationNote_lift(_ buf: RustBuffer) throws -> ConversationNote {
+    return try FfiConverterTypeConversationNote.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConversationNote_lower(_ value: ConversationNote) -> RustBuffer {
+    return FfiConverterTypeConversationNote.lower(value)
+}
+
+
+/**
+ * What became of one copy (`Engine::apply_to_copies`), to hand back to `undo_on_copies`.
+ */
+public struct CopyOutcome: Equatable, Hashable {
+    public var accountId: String
+    public var threadId: String
+    /**
+     * What was asked of it.
+     */
+    public var action: ThreadAction
+    public var outcome: ThreadOutcome
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountId: String, threadId: String, 
+        /**
+         * What was asked of it.
+         */action: ThreadAction, outcome: ThreadOutcome) {
+        self.accountId = accountId
+        self.threadId = threadId
+        self.action = action
+        self.outcome = outcome
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CopyOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCopyOutcome: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CopyOutcome {
+        return
+            try CopyOutcome(
+                accountId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf), 
+                action: FfiConverterTypeThreadAction.read(from: &buf), 
+                outcome: FfiConverterTypeThreadOutcome.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CopyOutcome, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.accountId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterTypeThreadAction.write(value.action, into: &buf)
+        FfiConverterTypeThreadOutcome.write(value.outcome, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCopyOutcome_lift(_ buf: RustBuffer) throws -> CopyOutcome {
+    return try FfiConverterTypeCopyOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCopyOutcome_lower(_ value: CopyOutcome) -> RustBuffer {
+    return FfiConverterTypeCopyOutcome.lower(value)
+}
+
+
+/**
+ * A template deleted, for `Engine::restore_template`.
+ */
+public struct DeletedTemplate: Equatable, Hashable {
+    /**
+     * Its place in the list, from 0.
+     */
+    public var place: UInt32
+    public var template: MailTemplate
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its place in the list, from 0.
+         */place: UInt32, template: MailTemplate) {
+        self.place = place
+        self.template = template
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DeletedTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeletedTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeletedTemplate {
+        return
+            try DeletedTemplate(
+                place: FfiConverterUInt32.read(from: &buf), 
+                template: FfiConverterTypeMailTemplate.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeletedTemplate, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.place, into: &buf)
+        FfiConverterTypeMailTemplate.write(value.template, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeletedTemplate_lift(_ buf: RustBuffer) throws -> DeletedTemplate {
+    return try FfiConverterTypeDeletedTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDeletedTemplate_lower(_ value: DeletedTemplate) -> RustBuffer {
+    return FfiConverterTypeDeletedTemplate.lower(value)
+}
+
+
 public struct DraftMessage: Equatable, Hashable {
     /**
      * Stays the same across saves: open it again with `draft(draft_id:)`.
@@ -8066,6 +9856,10 @@ public struct DraftMessage: Equatable, Hashable {
      * neither.
      */
     public var protection: MessageProtection?
+    /**
+     * Saved as of high importance, to send it so (`OutgoingMessage::urgent`).
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8089,7 +9883,10 @@ public struct DraftMessage: Equatable, Hashable {
         /**
          * The signing and encryption it was saved asking for, to send it with; `None` for
          * neither.
-         */protection: MessageProtection? = nil) {
+         */protection: MessageProtection? = nil, 
+        /**
+         * Saved as of high importance, to send it so (`OutgoingMessage::urgent`).
+         */urgent: Bool = false) {
         self.id = id
         self.threadId = threadId
         self.to = to
@@ -8103,6 +9900,7 @@ public struct DraftMessage: Equatable, Hashable {
         self.reply = reply
         self.from = from
         self.protection = protection
+        self.urgent = urgent
     }
 
     
@@ -8133,7 +9931,8 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
                 attachments: FfiConverterSequenceTypeAttachmentInfo.read(from: &buf), 
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
                 from: FfiConverterOptionTypePerson.read(from: &buf), 
-                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8151,6 +9950,7 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypeReplyRef.write(value.reply, into: &buf)
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
         FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 
@@ -8582,6 +10382,75 @@ public func FfiConverterTypeFoundPerson_lift(_ buf: RustBuffer) throws -> FoundP
 #endif
 @Sendable public func FfiConverterTypeFoundPerson_lower(_ value: FoundPerson) -> RustBuffer {
     return FfiConverterTypeFoundPerson.lower(value)
+}
+
+
+/**
+ * Which conversations a group counts.
+ */
+public struct GroupOptions: Equatable, Hashable {
+    /**
+     * Only the unread ones (the Unread filter).
+     */
+    public var unreadOnly: Bool
+    /**
+     * Not the starred ones, which keep rows of their own (Starred first).
+     */
+    public var starredApart: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Only the unread ones (the Unread filter).
+         */unreadOnly: Bool = false, 
+        /**
+         * Not the starred ones, which keep rows of their own (Starred first).
+         */starredApart: Bool = false) {
+        self.unreadOnly = unreadOnly
+        self.starredApart = starredApart
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension GroupOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeGroupOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GroupOptions {
+        return
+            try GroupOptions(
+                unreadOnly: FfiConverterBool.read(from: &buf), 
+                starredApart: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: GroupOptions, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.unreadOnly, into: &buf)
+        FfiConverterBool.write(value.starredApart, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeGroupOptions_lift(_ buf: RustBuffer) throws -> GroupOptions {
+    return try FfiConverterTypeGroupOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeGroupOptions_lower(_ value: GroupOptions) -> RustBuffer {
+    return FfiConverterTypeGroupOptions.lower(value)
 }
 
 
@@ -9164,6 +11033,131 @@ public func FfiConverterTypeLinkedMessage_lift(_ buf: RustBuffer) throws -> Link
 }
 
 
+/**
+ * A filter, with what it does to a new message its search matches.
+ */
+public struct MailFilter: Equatable, Hashable {
+    /**
+     * Empty for a new one: `save_filter` gives it its id.
+     */
+    public var id: String
+    /**
+     * The search, as typed in the search field.
+     */
+    public var query: String
+    /**
+     * Skip the inbox.
+     */
+    public var archive: Bool
+    public var markRead: Bool
+    public var star: Bool
+    /**
+     * The labels to add, by id, where a message can have several (Gmail, JMAP).
+     */
+    public var labelIds: [String]
+    /**
+     * The folder to move to, by id, on an account whose mail is in one folder at a time
+     * (IMAP). It leaves the inbox.
+     */
+    public var moveTo: String?
+    public var trash: Bool
+    /**
+     * When it was made (ms since the epoch): mail from before is left as it is. Kept by
+     * the engine, whatever is given here.
+     */
+    public var madeMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Empty for a new one: `save_filter` gives it its id.
+         */id: String, 
+        /**
+         * The search, as typed in the search field.
+         */query: String, 
+        /**
+         * Skip the inbox.
+         */archive: Bool = false, markRead: Bool = false, star: Bool = false, 
+        /**
+         * The labels to add, by id, where a message can have several (Gmail, JMAP).
+         */labelIds: [String] = [], 
+        /**
+         * The folder to move to, by id, on an account whose mail is in one folder at a time
+         * (IMAP). It leaves the inbox.
+         */moveTo: String? = nil, trash: Bool = false, 
+        /**
+         * When it was made (ms since the epoch): mail from before is left as it is. Kept by
+         * the engine, whatever is given here.
+         */madeMs: Int64 = Int64(0)) {
+        self.id = id
+        self.query = query
+        self.archive = archive
+        self.markRead = markRead
+        self.star = star
+        self.labelIds = labelIds
+        self.moveTo = moveTo
+        self.trash = trash
+        self.madeMs = madeMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MailFilter: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailFilter: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailFilter {
+        return
+            try MailFilter(
+                id: FfiConverterString.read(from: &buf), 
+                query: FfiConverterString.read(from: &buf), 
+                archive: FfiConverterBool.read(from: &buf), 
+                markRead: FfiConverterBool.read(from: &buf), 
+                star: FfiConverterBool.read(from: &buf), 
+                labelIds: FfiConverterSequenceString.read(from: &buf), 
+                moveTo: FfiConverterOptionString.read(from: &buf), 
+                trash: FfiConverterBool.read(from: &buf), 
+                madeMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailFilter, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.query, into: &buf)
+        FfiConverterBool.write(value.archive, into: &buf)
+        FfiConverterBool.write(value.markRead, into: &buf)
+        FfiConverterBool.write(value.star, into: &buf)
+        FfiConverterSequenceString.write(value.labelIds, into: &buf)
+        FfiConverterOptionString.write(value.moveTo, into: &buf)
+        FfiConverterBool.write(value.trash, into: &buf)
+        FfiConverterInt64.write(value.madeMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailFilter_lift(_ buf: RustBuffer) throws -> MailFilter {
+    return try FfiConverterTypeMailFilter.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMailFilter_lower(_ value: MailFilter) -> RustBuffer {
+    return FfiConverterTypeMailFilter.lower(value)
+}
+
+
 public struct MailMessage: Equatable, Hashable {
     /**
      * The provider's id of the message (Gmail's message id, the IMAP or JMAP key), as its
@@ -9252,6 +11246,27 @@ public struct MailMessage: Equatable, Hashable {
      * before it said, until its thread is read again.
      */
     public var draft: Bool
+    /**
+     * `unsubscribe` can be asked with one press, without opening the list's page
+     * (`leave_mailing_list`): the list takes it (RFC 8058) at a public https address, and
+     * the sender is not known to be forged. False for a message kept before it said.
+     */
+    public var oneClick: Bool
+    /**
+     * Where its trailing quoted history starts, as an index into `blocks`: fold the blocks
+     * from there behind "•••", as the Mac's reader does. `None` when it has none to fold
+     * (a message that is all quote shows whole), as when the history is left out of
+     * `blocks` already: Gmail's own quote, and in plain text "On …, Ana wrote:" with its
+     * "> " lines.
+     */
+    public var quotedFrom: UInt32?
+    /**
+     * Its own row's id (as `messages_page` lists it), for `start_answer`, `read_message` and
+     * the changes that take a row's id. `None` when the server gives no way to name it (an
+     * IMAP or Microsoft message without a Message-ID; `start_answer_to` still answers it),
+     * when it was kept by an earlier version, and for a file opened as a message.
+     */
+    public var rowId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9318,7 +11333,25 @@ public struct MailMessage: Equatable, Hashable {
          * Written but not sent, whoever wrote it (Nimbra, an assistant, another mail app):
          * show it as a draft to edit, not as mail that went out. False for a message kept
          * before it said, until its thread is read again.
-         */draft: Bool = false) {
+         */draft: Bool = false, 
+        /**
+         * `unsubscribe` can be asked with one press, without opening the list's page
+         * (`leave_mailing_list`): the list takes it (RFC 8058) at a public https address, and
+         * the sender is not known to be forged. False for a message kept before it said.
+         */oneClick: Bool = false, 
+        /**
+         * Where its trailing quoted history starts, as an index into `blocks`: fold the blocks
+         * from there behind "•••", as the Mac's reader does. `None` when it has none to fold
+         * (a message that is all quote shows whole), as when the history is left out of
+         * `blocks` already: Gmail's own quote, and in plain text "On …, Ana wrote:" with its
+         * "> " lines.
+         */quotedFrom: UInt32? = nil, 
+        /**
+         * Its own row's id (as `messages_page` lists it), for `start_answer`, `read_message` and
+         * the changes that take a row's id. `None` when the server gives no way to name it (an
+         * IMAP or Microsoft message without a Message-ID; `start_answer_to` still answers it),
+         * when it was kept by an earlier version, and for a file opened as a message.
+         */rowId: String? = nil) {
         self.key = key
         self.from = from
         self.to = to
@@ -9343,6 +11376,9 @@ public struct MailMessage: Equatable, Hashable {
         self.security = security
         self.protectedSubject = protectedSubject
         self.draft = draft
+        self.oneClick = oneClick
+        self.quotedFrom = quotedFrom
+        self.rowId = rowId
     }
 
     
@@ -9384,7 +11420,10 @@ public struct FfiConverterTypeMailMessage: FfiConverterRustBuffer {
                 unread: FfiConverterBool.read(from: &buf), 
                 security: FfiConverterOptionTypeMessageSecurity.read(from: &buf), 
                 protectedSubject: FfiConverterOptionString.read(from: &buf), 
-                draft: FfiConverterBool.read(from: &buf)
+                draft: FfiConverterBool.read(from: &buf), 
+                oneClick: FfiConverterBool.read(from: &buf), 
+                quotedFrom: FfiConverterOptionUInt32.read(from: &buf), 
+                rowId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -9413,6 +11452,9 @@ public struct FfiConverterTypeMailMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypeMessageSecurity.write(value.security, into: &buf)
         FfiConverterOptionString.write(value.protectedSubject, into: &buf)
         FfiConverterBool.write(value.draft, into: &buf)
+        FfiConverterBool.write(value.oneClick, into: &buf)
+        FfiConverterOptionUInt32.write(value.quotedFrom, into: &buf)
+        FfiConverterOptionString.write(value.rowId, into: &buf)
     }
 }
 
@@ -9497,16 +11539,28 @@ public struct MailServers: Equatable, Hashable {
     public var username: String
     public var imap: MailServer
     public var smtp: MailServer
+    /**
+     * The user name for the outgoing server when it signs in apart from the account (its
+     * password: `Engine::add_imap_account_with_smtp_password`); `None` or blank for the
+     * account's own sign-in.
+     */
+    public var smtpUsername: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * The name to sign in with (often the address).
-         */username: String, imap: MailServer, smtp: MailServer) {
+         */username: String, imap: MailServer, smtp: MailServer, 
+        /**
+         * The user name for the outgoing server when it signs in apart from the account (its
+         * password: `Engine::add_imap_account_with_smtp_password`); `None` or blank for the
+         * account's own sign-in.
+         */smtpUsername: String? = nil) {
         self.username = username
         self.imap = imap
         self.smtp = smtp
+        self.smtpUsername = smtpUsername
     }
 
     
@@ -9527,7 +11581,8 @@ public struct FfiConverterTypeMailServers: FfiConverterRustBuffer {
             try MailServers(
                 username: FfiConverterString.read(from: &buf), 
                 imap: FfiConverterTypeMailServer.read(from: &buf), 
-                smtp: FfiConverterTypeMailServer.read(from: &buf)
+                smtp: FfiConverterTypeMailServer.read(from: &buf), 
+                smtpUsername: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -9535,6 +11590,7 @@ public struct FfiConverterTypeMailServers: FfiConverterRustBuffer {
         FfiConverterString.write(value.username, into: &buf)
         FfiConverterTypeMailServer.write(value.imap, into: &buf)
         FfiConverterTypeMailServer.write(value.smtp, into: &buf)
+        FfiConverterOptionString.write(value.smtpUsername, into: &buf)
     }
 }
 
@@ -9551,6 +11607,103 @@ public func FfiConverterTypeMailServers_lift(_ buf: RustBuffer) throws -> MailSe
 #endif
 @Sendable public func FfiConverterTypeMailServers_lower(_ value: MailServers) -> RustBuffer {
     return FfiConverterTypeMailServers.lower(value)
+}
+
+
+/**
+ * A message saved to start others from: its subject (may be empty) and its text, with its
+ * formatting and pictures. Never its attachments, signature or quote. Its recipients are
+ * only those chosen for it (`Engine::set_template_recipients`).
+ */
+public struct MailTemplate: Equatable, Hashable {
+    public var id: String
+    /**
+     * What it is listed as: never empty, and no other template's (case aside).
+     */
+    public var name: String
+    public var subject: String
+    /**
+     * Cleaned, as a signature is: it goes in the composer as it is.
+     */
+    public var html: String
+    /**
+     * Who a message it is put into also goes to: add those it does not have yet.
+     */
+    public var to: [String]
+    public var cc: [String]
+    public var bcc: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, 
+        /**
+         * What it is listed as: never empty, and no other template's (case aside).
+         */name: String, subject: String, 
+        /**
+         * Cleaned, as a signature is: it goes in the composer as it is.
+         */html: String, 
+        /**
+         * Who a message it is put into also goes to: add those it does not have yet.
+         */to: [String] = [], cc: [String] = [], bcc: [String] = []) {
+        self.id = id
+        self.name = name
+        self.subject = subject
+        self.html = html
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MailTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailTemplate {
+        return
+            try MailTemplate(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                html: FfiConverterString.read(from: &buf), 
+                to: FfiConverterSequenceString.read(from: &buf), 
+                cc: FfiConverterSequenceString.read(from: &buf), 
+                bcc: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailTemplate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterString.write(value.html, into: &buf)
+        FfiConverterSequenceString.write(value.to, into: &buf)
+        FfiConverterSequenceString.write(value.cc, into: &buf)
+        FfiConverterSequenceString.write(value.bcc, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailTemplate_lift(_ buf: RustBuffer) throws -> MailTemplate {
+    return try FfiConverterTypeMailTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMailTemplate_lower(_ value: MailTemplate) -> RustBuffer {
+    return FfiConverterTypeMailTemplate.lower(value)
 }
 
 
@@ -10119,6 +12272,73 @@ public func FfiConverterTypeMxRecord_lift(_ buf: RustBuffer) throws -> MxRecord 
 
 
 /**
+ * A link in a note (`note_links`). `start` and `end` are UTF-8 byte offsets into its text.
+ */
+public struct NoteLink: Equatable, Hashable {
+    public var start: UInt32
+    public var end: UInt32
+    /**
+     * Where it goes: http, https, mailto or a link to an email, as `TextSpan::link`.
+     */
+    public var link: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(start: UInt32, end: UInt32, 
+        /**
+         * Where it goes: http, https, mailto or a link to an email, as `TextSpan::link`.
+         */link: String) {
+        self.start = start
+        self.end = end
+        self.link = link
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NoteLink: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNoteLink: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NoteLink {
+        return
+            try NoteLink(
+                start: FfiConverterUInt32.read(from: &buf), 
+                end: FfiConverterUInt32.read(from: &buf), 
+                link: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NoteLink, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.start, into: &buf)
+        FfiConverterUInt32.write(value.end, into: &buf)
+        FfiConverterString.write(value.link, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNoteLink_lift(_ buf: RustBuffer) throws -> NoteLink {
+    return try FfiConverterTypeNoteLink.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNoteLink_lower(_ value: NoteLink) -> RustBuffer {
+    return FfiConverterTypeNoteLink.lower(value)
+}
+
+
+/**
  * A key, as the user is shown it: the account's own, or one in the key book.
  */
 public struct OpenPgpKey: Equatable, Hashable {
@@ -10354,6 +12574,10 @@ public struct OutgoingMessage: Equatable, Hashable {
      * encrypted to the sender alone.
      */
     public var protection: MessageProtection?
+    /**
+     * Of high importance, which the recipient's app marks.
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10378,7 +12602,10 @@ public struct OutgoingMessage: Equatable, Hashable {
          * which the account can, and its default). `None`: neither. Sending refuses what
          * cannot be done (`NimbraError::Protection`); a draft asking to be encrypted is saved
          * encrypted to the sender alone.
-         */protection: MessageProtection? = nil) {
+         */protection: MessageProtection? = nil, 
+        /**
+         * Of high importance, which the recipient's app marks.
+         */urgent: Bool = false) {
         self.to = to
         self.cc = cc
         self.bcc = bcc
@@ -10391,6 +12618,7 @@ public struct OutgoingMessage: Equatable, Hashable {
         self.from = from
         self.replyTo = replyTo
         self.protection = protection
+        self.urgent = urgent
     }
 
     
@@ -10420,7 +12648,8 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
                 from: FfiConverterOptionTypePerson.read(from: &buf), 
                 replyTo: FfiConverterOptionTypePerson.read(from: &buf), 
-                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -10437,6 +12666,7 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
         FfiConverterOptionTypePerson.write(value.replyTo, into: &buf)
         FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 
@@ -10597,6 +12827,9 @@ public func FfiConverterTypePaletteColor_lift(_ buf: RustBuffer) throws -> Palet
  */
 public struct PendingWork: Equatable, Hashable {
     public var queuedChanges: UInt32
+    /**
+     * Messages that wait to be sent, and cancelled ones that wait to be in Drafts.
+     */
     public var waitingMessages: UInt32
     /**
      * The soonest snooze, send later or retry (ms since 1970); `None`: nothing is due.
@@ -10605,7 +12838,10 @@ public struct PendingWork: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(queuedChanges: UInt32, waitingMessages: UInt32, 
+    public init(queuedChanges: UInt32, 
+        /**
+         * Messages that wait to be sent, and cancelled ones that wait to be in Drafts.
+         */waitingMessages: UInt32, 
         /**
          * The soonest snooze, send later or retry (ms since 1970); `None`: nothing is due.
          */nextDeadlineMs: Int64?) {
@@ -10815,6 +13051,26 @@ public struct Preferences: Equatable, Hashable {
      * text. Off unless turned on.
      */
     public var attachmentsAbove: Bool
+    /**
+     * The same email in several accounts is one row in every account's inboxes
+     * (`ThreadRow::copies`), counts once on the badge, and is told about once. Only one whose
+     * sender both providers vouch for (`Authenticity::Pass`). Off unless turned on.
+     */
+    public var deduplicateMail: Bool
+    /**
+     * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+     * unless turned on.
+     */
+    public var groupBySender: Bool
+    /**
+     * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
+     * `note_default_color()`. Another colour is taken as `None`.
+     */
+    public var noteColor: String?
+    /**
+     * Notes show only in their conversation, not under its row. Off unless turned on.
+     */
+    public var hideRowNotes: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10888,7 +13144,23 @@ public struct Preferences: Equatable, Hashable {
         /**
          * A message's attachments show between its sender and its text, rather than under its
          * text. Off unless turned on.
-         */attachmentsAbove: Bool = false) {
+         */attachmentsAbove: Bool = false, 
+        /**
+         * The same email in several accounts is one row in every account's inboxes
+         * (`ThreadRow::copies`), counts once on the badge, and is told about once. Only one whose
+         * sender both providers vouch for (`Authenticity::Pass`). Off unless turned on.
+         */deduplicateMail: Bool = false, 
+        /**
+         * Conversations with one person or service share a row (`Engine::sender_groups`). Off
+         * unless turned on.
+         */groupBySender: Bool = false, 
+        /**
+         * The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
+         * `note_default_color()`. Another colour is taken as `None`.
+         */noteColor: String? = nil, 
+        /**
+         * Notes show only in their conversation, not under its row. Off unless turned on.
+         */hideRowNotes: Bool = false) {
         self.notifications = notifications
         self.originalView = originalView
         self.loadImages = loadImages
@@ -10911,6 +13183,10 @@ public struct Preferences: Equatable, Hashable {
         self.readerImages = readerImages
         self.conversations = conversations
         self.attachmentsAbove = attachmentsAbove
+        self.deduplicateMail = deduplicateMail
+        self.groupBySender = groupBySender
+        self.noteColor = noteColor
+        self.hideRowNotes = hideRowNotes
     }
 
     
@@ -10950,7 +13226,11 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
                 notifyAllFolders: FfiConverterBool.read(from: &buf), 
                 readerImages: FfiConverterBool.read(from: &buf), 
                 conversations: FfiConverterBool.read(from: &buf), 
-                attachmentsAbove: FfiConverterBool.read(from: &buf)
+                attachmentsAbove: FfiConverterBool.read(from: &buf), 
+                deduplicateMail: FfiConverterBool.read(from: &buf), 
+                groupBySender: FfiConverterBool.read(from: &buf), 
+                noteColor: FfiConverterOptionString.read(from: &buf), 
+                hideRowNotes: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -10977,6 +13257,10 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
         FfiConverterBool.write(value.readerImages, into: &buf)
         FfiConverterBool.write(value.conversations, into: &buf)
         FfiConverterBool.write(value.attachmentsAbove, into: &buf)
+        FfiConverterBool.write(value.deduplicateMail, into: &buf)
+        FfiConverterBool.write(value.groupBySender, into: &buf)
+        FfiConverterOptionString.write(value.noteColor, into: &buf)
+        FfiConverterBool.write(value.hideRowNotes, into: &buf)
     }
 }
 
@@ -11446,6 +13730,75 @@ public func FfiConverterTypePushTarget_lift(_ buf: RustBuffer) throws -> PushTar
 }
 
 
+/**
+ * An email's HTML in two pages (`split_quoted_html`).
+ */
+public struct QuotedHtml: Equatable, Hashable {
+    /**
+     * The email without its trailing history.
+     */
+    public var written: String
+    /**
+     * The history alone.
+     */
+    public var quoted: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The email without its trailing history.
+         */written: String, 
+        /**
+         * The history alone.
+         */quoted: String) {
+        self.written = written
+        self.quoted = quoted
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension QuotedHtml: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeQuotedHtml: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QuotedHtml {
+        return
+            try QuotedHtml(
+                written: FfiConverterString.read(from: &buf), 
+                quoted: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QuotedHtml, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.written, into: &buf)
+        FfiConverterString.write(value.quoted, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQuotedHtml_lift(_ buf: RustBuffer) throws -> QuotedHtml {
+    return try FfiConverterTypeQuotedHtml.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeQuotedHtml_lower(_ value: QuotedHtml) -> RustBuffer {
+    return FfiConverterTypeQuotedHtml.lower(value)
+}
+
+
 public struct ReplyRef: Equatable, Hashable {
     public var threadId: String
     /**
@@ -11608,6 +13961,77 @@ public func FfiConverterTypeRoleFolder_lift(_ buf: RustBuffer) throws -> RoleFol
 
 
 /**
+ * One account's copy of an email that several accounts have (`ThreadRow::copies`).
+ */
+public struct RowCopy: Equatable, Hashable {
+    public var accountId: String
+    public var threadId: String
+    /**
+     * This copy's own state (the row's is that of all of them).
+     */
+    public var unread: Bool
+    public var starred: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountId: String, threadId: String, 
+        /**
+         * This copy's own state (the row's is that of all of them).
+         */unread: Bool, starred: Bool) {
+        self.accountId = accountId
+        self.threadId = threadId
+        self.unread = unread
+        self.starred = starred
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RowCopy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRowCopy: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RowCopy {
+        return
+            try RowCopy(
+                accountId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf), 
+                unread: FfiConverterBool.read(from: &buf), 
+                starred: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RowCopy, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.accountId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterBool.write(value.unread, into: &buf)
+        FfiConverterBool.write(value.starred, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRowCopy_lift(_ buf: RustBuffer) throws -> RowCopy {
+    return try FfiConverterTypeRowCopy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRowCopy_lower(_ value: RowCopy) -> RustBuffer {
+    return FfiConverterTypeRowCopy.lower(value)
+}
+
+
+/**
  * Where a draft is once saved (`save_draft`). Gmail gives a draft a new message at every
  * save and, for one that is not a reply, often a new thread: Drafts lists it under
  * `thread_id` from then on (empty where the provider did not say), and `id` stays.
@@ -11616,13 +14040,43 @@ public struct SavedDraft: Equatable, Hashable {
     public var id: String
     public var messageId: String
     public var threadId: String
+    /**
+     * `None` but for a message to send later whose draft was saved while the send-later
+     * list could not be written (the disk is full, say): the entry the list still has. When
+     * its `draft_id` is not `id`, that draft is gone and the message will not be sent by
+     * itself: call `schedule_send` with `id` and the entry's `at_ms`, then
+     * `cancel_scheduled` with the entry's `draft_id`, and tell the user if that fails.
+     */
+    public var staleSchedule: ScheduledSend?
+    /**
+     * It was to be sent later and is not any more: what was saved cannot be sent as it is (no
+     * recipient, too large, no key for the protection it asks for), it was taken off the list
+     * meanwhile, or it could not be put back on it after an edit of who it goes to or how it
+     * is protected (the disk is full, say). Say so; `schedule_send` with `id` schedules it once it can go.
+     */
+    public var unscheduled: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, messageId: String, threadId: String) {
+    public init(id: String, messageId: String, threadId: String, 
+        /**
+         * `None` but for a message to send later whose draft was saved while the send-later
+         * list could not be written (the disk is full, say): the entry the list still has. When
+         * its `draft_id` is not `id`, that draft is gone and the message will not be sent by
+         * itself: call `schedule_send` with `id` and the entry's `at_ms`, then
+         * `cancel_scheduled` with the entry's `draft_id`, and tell the user if that fails.
+         */staleSchedule: ScheduledSend? = nil, 
+        /**
+         * It was to be sent later and is not any more: what was saved cannot be sent as it is (no
+         * recipient, too large, no key for the protection it asks for), it was taken off the list
+         * meanwhile, or it could not be put back on it after an edit of who it goes to or how it
+         * is protected (the disk is full, say). Say so; `schedule_send` with `id` schedules it once it can go.
+         */unscheduled: Bool = false) {
         self.id = id
         self.messageId = messageId
         self.threadId = threadId
+        self.staleSchedule = staleSchedule
+        self.unscheduled = unscheduled
     }
 
     
@@ -11643,7 +14097,9 @@ public struct FfiConverterTypeSavedDraft: FfiConverterRustBuffer {
             try SavedDraft(
                 id: FfiConverterString.read(from: &buf), 
                 messageId: FfiConverterString.read(from: &buf), 
-                threadId: FfiConverterString.read(from: &buf)
+                threadId: FfiConverterString.read(from: &buf), 
+                staleSchedule: FfiConverterOptionTypeScheduledSend.read(from: &buf), 
+                unscheduled: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -11651,6 +14107,8 @@ public struct FfiConverterTypeSavedDraft: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.messageId, into: &buf)
         FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterOptionTypeScheduledSend.write(value.staleSchedule, into: &buf)
+        FfiConverterBool.write(value.unscheduled, into: &buf)
     }
 }
 
@@ -11947,6 +14405,75 @@ public func FfiConverterTypeSendLaterTime_lift(_ buf: RustBuffer) throws -> Send
 
 
 /**
+ * The conversations with one person or service, which share a row.
+ */
+public struct SenderGroup: Equatable, Hashable {
+    /**
+     * The address they are all with, in lower case.
+     */
+    public var sender: String
+    /**
+     * Two or more, in the order of the list.
+     */
+    public var threads: [ThreadRow]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The address they are all with, in lower case.
+         */sender: String, 
+        /**
+         * Two or more, in the order of the list.
+         */threads: [ThreadRow]) {
+        self.sender = sender
+        self.threads = threads
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SenderGroup: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSenderGroup: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SenderGroup {
+        return
+            try SenderGroup(
+                sender: FfiConverterString.read(from: &buf), 
+                threads: FfiConverterSequenceTypeThreadRow.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SenderGroup, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sender, into: &buf)
+        FfiConverterSequenceTypeThreadRow.write(value.threads, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSenderGroup_lift(_ buf: RustBuffer) throws -> SenderGroup {
+    return try FfiConverterTypeSenderGroup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSenderGroup_lower(_ value: SenderGroup) -> RustBuffer {
+    return FfiConverterTypeSenderGroup.lower(value)
+}
+
+
+/**
  * A sender's picture, as it is shown: a bitmap of at most 2048 pixels a side (an SVG
  * logo or icon is drawn into a PNG of the size asked).
  */
@@ -12229,18 +14756,28 @@ public struct SignatureInfo: Equatable, Hashable {
      */
     public var html: String
     public var isDefault: Bool
+    /**
+     * Every account can use it, not only `account_id` ("Use in every account"), each with a
+     * default of its own. Set with `Engine::set_signature_shared`.
+     */
+    public var shared: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(id: String, accountId: String, name: String, 
         /**
          * Already cleaned: safe to show and send.
-         */html: String, isDefault: Bool) {
+         */html: String, isDefault: Bool, 
+        /**
+         * Every account can use it, not only `account_id` ("Use in every account"), each with a
+         * default of its own. Set with `Engine::set_signature_shared`.
+         */shared: Bool = false) {
         self.id = id
         self.accountId = accountId
         self.name = name
         self.html = html
         self.isDefault = isDefault
+        self.shared = shared
     }
 
     
@@ -12263,7 +14800,8 @@ public struct FfiConverterTypeSignatureInfo: FfiConverterRustBuffer {
                 accountId: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 html: FfiConverterString.read(from: &buf), 
-                isDefault: FfiConverterBool.read(from: &buf)
+                isDefault: FfiConverterBool.read(from: &buf), 
+                shared: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -12273,6 +14811,7 @@ public struct FfiConverterTypeSignatureInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.html, into: &buf)
         FfiConverterBool.write(value.isDefault, into: &buf)
+        FfiConverterBool.write(value.shared, into: &buf)
     }
 }
 
@@ -12953,6 +15492,11 @@ public struct TextSpan: Equatable, Hashable {
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     public var link: String?
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    public var phone: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -12960,13 +15504,18 @@ public struct TextSpan: Equatable, Hashable {
         /**
          * Already limited to http, https, mailto and links to an email (`parse_message_link`
          * reads them): open those with `Engine::find_linked_message`, never in a browser.
-         */link: String?) {
+         */link: String?, 
+        /**
+         * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+         * number and ask before opening it.
+         */phone: String? = nil) {
         self.start = start
         self.end = end
         self.bold = bold
         self.italic = italic
         self.code = code
         self.link = link
+        self.phone = phone
     }
 
     
@@ -12990,7 +15539,8 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
                 bold: FfiConverterBool.read(from: &buf), 
                 italic: FfiConverterBool.read(from: &buf), 
                 code: FfiConverterBool.read(from: &buf), 
-                link: FfiConverterOptionString.read(from: &buf)
+                link: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -13001,6 +15551,7 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
         FfiConverterBool.write(value.italic, into: &buf)
         FfiConverterBool.write(value.code, into: &buf)
         FfiConverterOptionString.write(value.link, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
     }
 }
 
@@ -13170,6 +15721,29 @@ public struct ThreadRow: Equatable, Hashable {
      * `apply` and the like take to change only that message. `None` for a conversation.
      */
     public var messageKey: String?
+    /**
+     * The latest message's Message-ID, when known: with the sender, what tells the same
+     * email in another account (`Engine::combine_rows`).
+     */
+    public var latestMessageId: String?
+    /**
+     * The accounts' copies this row stands for, the one shown first, when several accounts
+     * have the email and `Preferences::deduplicate_mail` is on; empty for any other row.
+     * `unread`, `starred`, `has_attachments`, `has_invite` and `timestamp_ms` are then of
+     * all of them together. Change them with `Engine::apply_to_copies`, and answer from
+     * `Engine::copy_to_answer`.
+     */
+    public var copies: [RowCopy]
+    /**
+     * The address of everyone any of its messages was written to (To and Cc), at most 10,
+     * for `Engine::sender_groups`. Empty for a row kept before it was.
+     */
+    public var writtenTo: [String]
+    /**
+     * The latest message's sender marked it as of high importance. False for a row kept
+     * before it was read.
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -13228,7 +15802,26 @@ public struct ThreadRow: Equatable, Hashable {
          * A message listed on its own (`Engine::messages_page`, conversations off): the
          * provider's id of the message; its `id` is then the row's (`message_row_id`), which
          * `apply` and the like take to change only that message. `None` for a conversation.
-         */messageKey: String? = nil) {
+         */messageKey: String? = nil, 
+        /**
+         * The latest message's Message-ID, when known: with the sender, what tells the same
+         * email in another account (`Engine::combine_rows`).
+         */latestMessageId: String? = nil, 
+        /**
+         * The accounts' copies this row stands for, the one shown first, when several accounts
+         * have the email and `Preferences::deduplicate_mail` is on; empty for any other row.
+         * `unread`, `starred`, `has_attachments`, `has_invite` and `timestamp_ms` are then of
+         * all of them together. Change them with `Engine::apply_to_copies`, and answer from
+         * `Engine::copy_to_answer`.
+         */copies: [RowCopy] = [], 
+        /**
+         * The address of everyone any of its messages was written to (To and Cc), at most 10,
+         * for `Engine::sender_groups`. Empty for a row kept before it was.
+         */writtenTo: [String] = [], 
+        /**
+         * The latest message's sender marked it as of high importance. False for a row kept
+         * before it was read.
+         */urgent: Bool = false) {
         self.id = id
         self.accountId = accountId
         self.sender = sender
@@ -13250,6 +15843,10 @@ public struct ThreadRow: Equatable, Hashable {
         self.senders = senders
         self.recipients = recipients
         self.messageKey = messageKey
+        self.latestMessageId = latestMessageId
+        self.copies = copies
+        self.writtenTo = writtenTo
+        self.urgent = urgent
     }
 
     
@@ -13288,7 +15885,11 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
                 draft: FfiConverterBool.read(from: &buf), 
                 senders: FfiConverterSequenceTypePerson.read(from: &buf), 
                 recipients: FfiConverterSequenceTypePerson.read(from: &buf), 
-                messageKey: FfiConverterOptionString.read(from: &buf)
+                messageKey: FfiConverterOptionString.read(from: &buf), 
+                latestMessageId: FfiConverterOptionString.read(from: &buf), 
+                copies: FfiConverterSequenceTypeRowCopy.read(from: &buf), 
+                writtenTo: FfiConverterSequenceString.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -13314,6 +15915,10 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
         FfiConverterSequenceTypePerson.write(value.senders, into: &buf)
         FfiConverterSequenceTypePerson.write(value.recipients, into: &buf)
         FfiConverterOptionString.write(value.messageKey, into: &buf)
+        FfiConverterOptionString.write(value.latestMessageId, into: &buf)
+        FfiConverterSequenceTypeRowCopy.write(value.copies, into: &buf)
+        FfiConverterSequenceString.write(value.writtenTo, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 
@@ -14200,6 +16805,94 @@ public func FfiConverterTypeBlockKind_lift(_ buf: RustBuffer) throws -> BlockKin
 
 
 /**
+ * What became of a message cancelled while it waited (`Engine::cancel_send`).
+ */
+
+public enum CancelOutcome: Equatable, Hashable {
+    
+    /**
+     * It is in Drafts.
+     */
+    case inDrafts(draftId: String
+    )
+    /**
+     * It will not be sent, and goes to Drafts once the server can be reached.
+     */
+    case waiting
+    /**
+     * It was not waiting: it is on its way, or sent.
+     */
+    case notWaiting
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CancelOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCancelOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = CancelOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CancelOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .inDrafts(draftId: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .waiting
+        
+        case 3: return .notWaiting
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CancelOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .inDrafts(draftId):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(draftId, into: &buf)
+            
+        
+        case .waiting:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notWaiting:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCancelOutcome_lift(_ buf: RustBuffer) throws -> CancelOutcome {
+    return try FfiConverterTypeCancelOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCancelOutcome_lower(_ value: CancelOutcome) -> RustBuffer {
+    return FfiConverterTypeCancelOutcome.lower(value)
+}
+
+
+
+/**
  * How an account's inbox is divided (`Engine::set_category_style`).
  */
 
@@ -14629,6 +17322,112 @@ public func FfiConverterTypeEncryptionState_lift(_ buf: RustBuffer) throws -> En
 #endif
 @Sendable public func FfiConverterTypeEncryptionState_lower(_ value: EncryptionState) -> RustBuffer {
     return FfiConverterTypeEncryptionState.lower(value)
+}
+
+
+
+/**
+ * Why a filter cannot be saved (`Engine::filter_problem`), for the app to say in its
+ * language.
+ */
+
+public enum FilterProblem: Equatable, Hashable {
+    
+    /**
+     * Its words are no search (none, too long, or not understood).
+     */
+    case notASearch
+    /**
+     * It has a word only Gmail's own search knows, which cannot be judged on this device.
+     */
+    case onlyGmailKnows
+    /**
+     * Nothing in it tells some new mail from the rest: every message would match.
+     */
+    case matchesEverything
+    /**
+     * It does nothing.
+     */
+    case noAction
+    /**
+     * The account has as many filters as it keeps (200).
+     */
+    case tooMany
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FilterProblem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterProblem: FfiConverterRustBuffer {
+    typealias SwiftType = FilterProblem
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterProblem {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notASearch
+        
+        case 2: return .onlyGmailKnows
+        
+        case 3: return .matchesEverything
+        
+        case 4: return .noAction
+        
+        case 5: return .tooMany
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FilterProblem, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notASearch:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .onlyGmailKnows:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .matchesEverything:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .noAction:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .tooMany:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterProblem_lift(_ buf: RustBuffer) throws -> FilterProblem {
+    return try FfiConverterTypeFilterProblem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterProblem_lower(_ value: FilterProblem) -> RustBuffer {
+    return FfiConverterTypeFilterProblem.lower(value)
 }
 
 
@@ -15203,6 +18002,82 @@ public func FfiConverterTypeLeftBehind_lift(_ buf: RustBuffer) throws -> LeftBeh
 #endif
 @Sendable public func FfiConverterTypeLeftBehind_lower(_ value: LeftBehind) -> RustBuffer {
     return FfiConverterTypeLeftBehind.lower(value)
+}
+
+
+
+/**
+ * What a list said to `leave_mailing_list`.
+ */
+
+public enum LeftList: Equatable, Hashable {
+    
+    /**
+     * It took the request.
+     */
+    case left
+    /**
+     * It did not (or its address may not be asked): offer its page instead
+     * (`unsubscribe_action`), which may still do it.
+     */
+    case refused
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LeftList: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLeftList: FfiConverterRustBuffer {
+    typealias SwiftType = LeftList
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LeftList {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .left
+        
+        case 2: return .refused
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LeftList, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .left:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .refused:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLeftList_lift(_ buf: RustBuffer) throws -> LeftList {
+    return try FfiConverterTypeLeftList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLeftList_lower(_ value: LeftList) -> RustBuffer {
+    return FfiConverterTypeLeftList.lower(value)
 }
 
 
@@ -16198,6 +19073,121 @@ public func FfiConverterTypeOpenPgpKeyTrust_lift(_ buf: RustBuffer) throws -> Op
 
 
 /**
+ * Why the settings did not come, for the app to say in its own words.
+ */
+public 
+enum PhoneSetupError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * Not a code from Nimbra on a computer.
+     */
+    case NotACode
+    /**
+     * Made by a newer version of Nimbra: update this app.
+     */
+    case Newer
+    /**
+     * The computer did not answer: not on the same Wi-Fi, a network that keeps devices
+     * apart, local network access refused in the system's settings, or an expired code.
+     */
+    case NotFound
+    /**
+     * The computer answered but the settings did not come: the code was already used, or the
+     * connection was lost. A new code is needed if this one was used.
+     */
+    case Interrupted
+    /**
+     * `cancel` was called.
+     */
+    case Cancelled
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension PhoneSetupError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePhoneSetupError: FfiConverterRustBuffer {
+    typealias SwiftType = PhoneSetupError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PhoneSetupError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .NotACode
+        case 2: return .Newer
+        case 3: return .NotFound
+        case 4: return .Interrupted
+        case 5: return .Cancelled
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PhoneSetupError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .NotACode:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .Newer:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .NotFound:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .Interrupted:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .Cancelled:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePhoneSetupError_lift(_ buf: RustBuffer) throws -> PhoneSetupError {
+    return try FfiConverterTypePhoneSetupError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePhoneSetupError_lower(_ value: PhoneSetupError) -> RustBuffer {
+    return FfiConverterTypePhoneSetupError.lower(value)
+}
+
+
+/**
  * Why a message cannot be signed or encrypted as it asks (`NimbraError::Protection`,
  * `Engine::protection_problem`). Nothing was sent or saved.
  */
@@ -16534,7 +19524,8 @@ public enum ScheduledOutcome: Equatable, Hashable {
      */
     case unknown
     /**
-     * Its draft is gone: sent already, or deleted. It left the list.
+     * Its draft is gone: sent already, deleted, or taken by a message on its way that has it
+     * (`Engine::unsent`). It left the list.
      */
     case gone
 
@@ -18152,6 +21143,132 @@ public func FfiConverterTypeSplitCategory_lift(_ buf: RustBuffer) throws -> Spli
 
 
 /**
+ * Why a template was not saved, for the app to say in its language.
+ */
+public 
+enum TemplateError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * Nothing is written in it.
+     */
+    case Empty
+    /**
+     * Over 1 MB, its pictures included.
+     */
+    case TooLarge
+    /**
+     * It fits, but not beside the others: together they would be over 2 MB.
+     */
+    case NoRoom
+    /**
+     * There are as many as are kept (100).
+     */
+    case Full
+    /**
+     * Another template has the name.
+     */
+    case NameTaken
+    /**
+     * The settings could not be written.
+     */
+    case Failed(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension TemplateError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTemplateError: FfiConverterRustBuffer {
+    typealias SwiftType = TemplateError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TemplateError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Empty
+        case 2: return .TooLarge
+        case 3: return .NoRoom
+        case 4: return .Full
+        case 5: return .NameTaken
+        case 6: return .Failed(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TemplateError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Empty:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .TooLarge:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .NoRoom:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .Full:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .NameTaken:
+            writeInt(&buf, Int32(5))
+        
+        
+        case let .Failed(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTemplateError_lift(_ buf: RustBuffer) throws -> TemplateError {
+    return try FfiConverterTypeTemplateError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTemplateError_lower(_ value: TemplateError) -> RustBuffer {
+    return FfiConverterTypeTemplateError.lower(value)
+}
+
+
+/**
  * The size of mail text in the reader, from smallest to largest. The Mac draws them at
  * 13.5, 15, 17 and 19 points.
  */
@@ -18444,6 +21561,105 @@ public func FfiConverterTypeThreadOutcome_lift(_ buf: RustBuffer) throws -> Thre
 #endif
 @Sendable public func FfiConverterTypeThreadOutcome_lower(_ value: ThreadOutcome) -> RustBuffer {
     return FfiConverterTypeThreadOutcome.lower(value)
+}
+
+
+
+/**
+ * A JMAP server's address as typed (`typed_jmap_server`).
+ */
+
+public enum TypedJmapServer: Equatable, Hashable {
+    
+    /**
+     * The session URL to add the account with, once the user agreed to its host
+     * (`jmap_foreign_host`).
+     */
+    case session(url: String
+    )
+    /**
+     * Nothing was typed.
+     */
+    case empty
+    /**
+     * Not https: a password or token never goes there.
+     */
+    case notHttps
+    /**
+     * Not a server's address.
+     */
+    case invalid
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension TypedJmapServer: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTypedJmapServer: FfiConverterRustBuffer {
+    typealias SwiftType = TypedJmapServer
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TypedJmapServer {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .session(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .empty
+        
+        case 3: return .notHttps
+        
+        case 4: return .invalid
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TypedJmapServer, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .session(url):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case .empty:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notHttps:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .invalid:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTypedJmapServer_lift(_ buf: RustBuffer) throws -> TypedJmapServer {
+    return try FfiConverterTypeTypedJmapServer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTypedJmapServer_lower(_ value: TypedJmapServer) -> RustBuffer {
+    return FfiConverterTypeTypedJmapServer.lower(value)
 }
 
 
@@ -18754,6 +21970,54 @@ fileprivate struct FfiConverterOptionTypeSecretStore: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeConversationNote: FfiConverterRustBuffer {
+    typealias SwiftType = ConversationNote?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeConversationNote.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeConversationNote.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeDeletedTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = DeletedTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeDeletedTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeDeletedTemplate.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeDraftQuote: FfiConverterRustBuffer {
     typealias SwiftType = DraftQuote?
 
@@ -18866,6 +22130,30 @@ fileprivate struct FfiConverterOptionTypeMailMessage: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMailMessage.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = MailTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMailTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMailTemplate.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -19114,6 +22402,30 @@ fileprivate struct FfiConverterOptionTypePushRegistration: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeQuotedHtml: FfiConverterRustBuffer {
+    typealias SwiftType = QuotedHtml?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeQuotedHtml.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeQuotedHtml.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeReplyRef: FfiConverterRustBuffer {
     typealias SwiftType = ReplyRef?
 
@@ -19130,6 +22442,78 @@ fileprivate struct FfiConverterOptionTypeReplyRef: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeReplyRef.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRowCopy: FfiConverterRustBuffer {
+    typealias SwiftType = RowCopy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRowCopy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRowCopy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeScheduledReport: FfiConverterRustBuffer {
+    typealias SwiftType = ScheduledReport?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeScheduledReport.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeScheduledReport.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeScheduledSend: FfiConverterRustBuffer {
+    typealias SwiftType = ScheduledSend?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeScheduledSend.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeScheduledSend.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -19322,6 +22706,30 @@ fileprivate struct FfiConverterOptionTypeDiscovery: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeDiscovery.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFilterProblem: FfiConverterRustBuffer {
+    typealias SwiftType = FilterProblem?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFilterProblem.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFilterProblem.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -19771,6 +23179,56 @@ fileprivate struct FfiConverterSequenceTypeContactEmail: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeConversationNote: FfiConverterRustBuffer {
+    typealias SwiftType = [ConversationNote]
+
+    public static func write(_ value: [ConversationNote], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConversationNote.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConversationNote] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConversationNote]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConversationNote.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCopyOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = [CopyOutcome]
+
+    public static func write(_ value: [CopyOutcome], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCopyOutcome.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CopyOutcome] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CopyOutcome]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCopyOutcome.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFoundPerson: FfiConverterRustBuffer {
     typealias SwiftType = [FoundPerson]
 
@@ -19871,6 +23329,31 @@ fileprivate struct FfiConverterSequenceTypeLabelCount: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMailFilter: FfiConverterRustBuffer {
+    typealias SwiftType = [MailFilter]
+
+    public static func write(_ value: [MailFilter], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMailFilter.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MailFilter] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MailFilter]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMailFilter.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer {
     typealias SwiftType = [MailMessage]
 
@@ -19888,6 +23371,31 @@ fileprivate struct FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMailMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = [MailTemplate]
+
+    public static func write(_ value: [MailTemplate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMailTemplate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MailTemplate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MailTemplate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMailTemplate.read(from: &buf))
         }
         return seq
     }
@@ -19963,6 +23471,31 @@ fileprivate struct FfiConverterSequenceTypeMxRecord: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMxRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNoteLink: FfiConverterRustBuffer {
+    typealias SwiftType = [NoteLink]
+
+    public static func write(_ value: [NoteLink], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNoteLink.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NoteLink] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NoteLink]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNoteLink.read(from: &buf))
         }
         return seq
     }
@@ -20121,6 +23654,31 @@ fileprivate struct FfiConverterSequenceTypeRoleFolder: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeRowCopy: FfiConverterRustBuffer {
+    typealias SwiftType = [RowCopy]
+
+    public static func write(_ value: [RowCopy], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRowCopy.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RowCopy] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RowCopy]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRowCopy.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeScheduledReport: FfiConverterRustBuffer {
     typealias SwiftType = [ScheduledReport]
 
@@ -20188,6 +23746,31 @@ fileprivate struct FfiConverterSequenceTypeSendLaterTime: FfiConverterRustBuffer
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeSendLaterTime.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeSenderGroup: FfiConverterRustBuffer {
+    typealias SwiftType = [SenderGroup]
+
+    public static func write(_ value: [SenderGroup], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSenderGroup.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SenderGroup] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SenderGroup]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSenderGroup.read(from: &buf))
         }
         return seq
     }
@@ -20750,6 +24333,20 @@ public func snoozeTimes() -> [SnoozeTime]  {
 })
 }
 /**
+ * The JMAP session URL for a server typed in, for `Engine::add_jmap_account` and
+ * `add_jmap_password_account` when `Engine::discover_jmap` found none (or the wrong one), as
+ * the Mac reads it: a host, "mail.example.com:8443" or an https URL. One without a path gets
+ * `/.well-known/jmap`. Memory only.
+ */
+public func typedJmapServer(typed: String) -> TypedJmapServer  {
+    return try!  FfiConverterTypeTypedJmapServer_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_typed_jmap_server(
+        FfiConverterString.lower(typed),uniffiCallStatus
+    )
+})
+}
+/**
  * The action that undoes `action`, if there is one (Undo after Done is Move to Inbox).
  * Memory only.
  */
@@ -20879,6 +24476,22 @@ public func isNimbraLink(text: String) -> Bool  {
 })
 }
 /**
+ * Leaves a mailing list with one press: asks the list itself (RFC 8058), at the message's
+ * `unsubscribe`, without opening its page. **Only when the user presses Unsubscribe on that
+ * message, never by itself**, and only for one whose `MailMessage::one_click` is true: the
+ * sender chose the address, and asking it tells them the mail was read. It is held to that:
+ * https on a public host only, no cookie or sign-in sent, no redirect followed. `offline`
+ * when the list could not be reached. Network.
+ */
+public func leaveMailingList(link: String)throws  -> LeftList  {
+    return try  FfiConverterTypeLeftList_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_leave_mailing_list(
+        FfiConverterString.lower(link),uniffiCallStatus
+    )
+})
+}
+/**
  * The `nimbra://message/…` link to the email with this Message-ID (with or without its
  * angle brackets), to copy and open again in Nimbra on any device that has it; `None`
  * when it is not a Message-ID. The link names the email only: opening one only ever shows
@@ -20992,6 +24605,51 @@ public func snoozeTextExamples(english: Bool, brief: Bool) -> String  {
 })
 }
 /**
+ * The colour notes have until another is chosen (`Preferences::note_color`), as `#rrggbb`:
+ * the yellow of `color_palette()`. Memory only.
+ */
+public func noteDefaultColor() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_note_default_color(uniffiCallStatus
+    )
+})
+}
+/**
+ * A note on one line, as a list row shows it: its lines run on with a dot between them.
+ * Memory only.
+ */
+public func noteLine(text: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_note_line(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
+ * The links in a note, in order: web and email addresses, found as in plain-text mail.
+ * Memory only.
+ */
+public func noteLinks(text: String) -> [NoteLink]  {
+    return try!  FfiConverterSequenceTypeNoteLink.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_note_links(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
+ * The longest note kept, in characters: what is past it is cut. Memory only.
+ */
+public func noteMaxChars() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_note_max_chars(uniffiCallStatus
+    )
+})
+}
+/**
  * Whether an attachment's type is an OpenPGP key someone sent (`application/pgp-keys`):
  * offer Add key under its message (`add_attached_openpgp_key`) for an account with a key
  * of its own. Memory only.
@@ -21001,6 +24659,18 @@ public func isOpenpgpKeyFile(mime: String) -> Bool  {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_func_is_openpgp_key_file(
         FfiConverterString.lower(mime),uniffiCallStatus
+    )
+})
+}
+/**
+ * Whether a scanned text is a computer's code, of any version: pass over every other code
+ * the camera sees. Memory only.
+ */
+public func isPhoneSetupCode(text: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_is_phone_setup_code(
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -21017,6 +24687,55 @@ public func useSharedFolder(folder: String)throws   {try rustCallWithError(FfiCo
         FfiConverterString.lower(folder),uniffiCallStatus
     )
 }
+}
+/**
+ * The word that says a file comes with a message, when what was written has one ("attached",
+ * "Anhang"), for the question before it goes with none (`Preferences::attachment_reminder`).
+ * `language` is the app's, as a language tag ("de", "pt-BR", "zh-Hant-TW"); the English words
+ * are looked for too. Give it only what was typed, without the signature and the quote.
+ * Memory only.
+ */
+public func mentionsAttachment(written: String, language: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_mentions_attachment(
+        FfiConverterString.lower(written),
+        FfiConverterString.lower(language),uniffiCallStatus
+    )
+})
+}
+/**
+ * The sign-in or verification code a message gives, for a card with Copy code under the
+ * subject, as the Mac shows it for a conversation's latest message (`subject` is the
+ * conversation's): 4 to 8 digits, or 6 to 8 capital letters
+ * and digits ("4F7A92C1"), it names as a code, in any language Nimbra speaks. `None`
+ * when it gives none or two different ones, and always for a message in Spam, one that
+ * failed its sender check (`Authenticity::Fail`) and the account's own. Copy it only when
+ * the user taps. Leave the card out while Spam or Drafts is shown. Read here: nothing is
+ * sent anywhere. Memory only.
+ */
+public func signInCode(subject: String, message: MailMessage) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_sign_in_code(
+        FfiConverterString.lower(subject),
+        FfiConverterTypeMailMessage_lower(message),uniffiCallStatus
+    )
+})
+}
+/**
+ * The email's HTML without its trailing history (what `MailMessage::quoted_from` folds in
+ * the reader), and that history alone, for the original view's "•••". `None` when it has
+ * none: show all of it. Both are still the sender's HTML, for the same locked-down web
+ * view. Memory only; parses the whole email, so call it off the main thread.
+ */
+public func splitQuotedHtml(html: String) -> QuotedHtml?  {
+    return try!  FfiConverterOptionTypeQuotedHtml.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_split_quoted_html(
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+})
 }
 /**
  * The times Send later offers from now. Memory only.
@@ -21155,6 +24874,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_snooze_times() != 49777) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_typed_jmap_server() != 22454) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_undo_action() != 19290) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21185,6 +24907,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_is_nimbra_link() != 62243) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_leave_mailing_list() != 54632) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_message_link() != 60545) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21209,10 +24934,34 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_snooze_text_examples() != 32921) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_note_default_color() != 38388) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_note_line() != 12783) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_note_links() != 51342) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_note_max_chars() != 41958) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_is_openpgp_key_file() != 37096) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_is_phone_setup_code() != 23890) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_use_shared_folder() != 1751) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_mentions_attachment() != 59349) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_sign_in_code() != 7274) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_split_quoted_html() != 20268) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_func_send_later_times() != 41834) {
@@ -21263,13 +25012,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_role_folders() != 51350) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_account_name() != 36999) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_always_bcc() != 13976) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_avatar_color() != 45859) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_default_from() != 14684) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_role_folder() != 56920) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_signature_shared() != 16621) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_turn_account_off() != 15681) {
@@ -21278,13 +25036,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_turn_account_on() != 18276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_export_settings() != 57551) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_export_settings() != 44545) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() != 7120) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() != 59809) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 15843) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 53960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() != 8538) {
@@ -21308,6 +25066,24 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_start_answer() != 20709) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_start_answer_to() != 63448) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply_to_copies() != 30988) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_combine_rows() != 15313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_copy_to_answer() != 15563) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_duplicate_unread() != 25176) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_undo_on_copies() != 62552) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_account_photo() != 65432) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21318,6 +25094,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_add_imap_account() != 59495) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_imap_account_with_smtp_password() != 20507) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_add_jmap_account() != 18779) {
@@ -21332,16 +25111,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_alias_signature() != 57237) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_apply() != 56858) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply() != 21805) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_apply_many() != 62823) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply_many() != 28805) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_avatar_sources() != 27559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 51018) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 20246) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_begin_google_sign_in() != 22136) {
@@ -21365,13 +25144,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() != 46164) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 20174) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 19880) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() != 26318) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() != 61814) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_picture() != 11674) {
@@ -21380,13 +25159,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_clear_avatar_cache() != 2087) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() != 24597) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() != 16697) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_count_unread_elsewhere() != 43971) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 57660) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 38578) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_create_label() != 37073) {
@@ -21395,16 +25174,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_create_tag() != 12145) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_delete_draft() != 54643) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_draft() != 331) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_delete_label() != 31199) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_label() != 37208) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_delete_signature() != 58118) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 47410) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 16871) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() != 15548) {
@@ -21443,7 +25222,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_import_gmail_signature() != 22459) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_keeps_tags() != 29413) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_keeps_tags() != 15813) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_kept_account_photo() != 12275) {
@@ -21482,7 +25261,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_relabel_many() != 63193) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_remove_account() != 19448) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_account() != 44739) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_remove_alias() != 10695) {
@@ -21491,10 +25270,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_rename_label() != 64902) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_save_draft() != 13909) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_draft() != 49151) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_search() != 19124) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_search() != 6806) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_sender_picture() != 63247) {
@@ -21557,7 +25336,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_unsnooze() != 38640) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_update_imap_password() != 12633) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_update_imap_password() != 63732) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_update_imap_passwords() != 10499) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_update_jmap_token() != 17388) {
@@ -21567,6 +25349,36 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_wake_due() != 52554) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply_filter() != 55113) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches() != 9653) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_filter() != 25742) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_filter_problem() != 21216) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_filters() != 53772) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_move_filter() != 48903) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_filter() != 43449) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() != 14360) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sender_groups() != 55032) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sender_threads() != 45855) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() != 45754) {
@@ -21584,7 +25396,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_counts() != 424) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_cached_every_mailbox() != 13853) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_cached_every_mailbox() != 59578) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_thread() != 43404) {
@@ -21605,7 +25417,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_read_thread() != 31198) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_mailbox() != 61458) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_mailbox() != 8412) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_search_attachment_facts() != 8277) {
@@ -21620,7 +25432,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_read_message() != 37646) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_search_messages() != 9683) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_search_messages() != 59208) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_note() != 2192) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_notes() != 29700) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_search_notes() != 64004) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_note() != 14297) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_add_attached_openpgp_key() != 41589) {
@@ -21698,6 +25522,27 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_renew_push() != 41384) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_block_waiting_sender() != 7649) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_screener() != 49223) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_let_sender_in() != 51567) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_screener_on() != 49111) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_screener_waiting() != 5140) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_screener() != 5208) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_undo_sender_answer() != 8724) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_account_security() != 33911) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21713,10 +25558,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_set_default_protection() != 8790) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_cancel_scheduled() != 22653) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_cancel_scheduled() != 16787) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_catch_up() != 11260) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_cancel_send() != 14691) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_catch_up() != 29231) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_file_sent_copies() != 37490) {
@@ -21725,10 +25573,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_pending_work() != 54464) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_queue_send() != 14636) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_queue_send() != 31712) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_schedule_send() != 43306) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_reschedule() != 37469) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_schedule_send() != 2460) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_scheduled_sends() != 31601) {
@@ -21738,6 +25589,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_send_due_with_report() != 50095) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_send_scheduled_now() != 13862) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_unsent() != 56495) {
@@ -21761,7 +25615,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_active_space() != 15915) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 7382) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 43122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_make_space() != 15034) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_move_space() != 64742) {
@@ -21770,7 +25627,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_mute_space() != 62980) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 42496) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 63433) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_account_space() != 45364) {
@@ -21782,7 +25639,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_space_default_account() != 19507) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 55571) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 8312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_switch_space() != 58112) {
@@ -21803,10 +25660,37 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_system_contacts_count() != 32832) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_template() != 12350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_rename_template() != 52270) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_restore_template() != 59409) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_template() != 44274) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_template_recipients() != 36225) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_template_named() != 50770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_templates() != 32775) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_check_interval_seconds() != 15347) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_watch() != 41545) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_phonesetup_cancel() != 11312) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_phonesetup_receive() != 54964) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_pushpeek_peek_gmail() != 23684) {
@@ -21857,7 +25741,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_outgoingsend_subject() != 39023) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_outgoingsend_undo() != 64646) {
+    if (uniffi_nimbra_ffi_checksum_method_outgoingsend_undo() != 51039) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_changewatch_cancel() != 12391) {
@@ -21867,6 +25751,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_constructor_engine_new() != 64115) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_constructor_phonesetup_new() != 23229) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_constructor_pushpeek_new() != 35778) {

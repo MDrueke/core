@@ -412,15 +412,16 @@ pub fn own_account<'a>(
 /// Forgets the mail kept on the device for an account, as Settings › Privacy clears it:
 /// every record of its store (after what was handed to its writer before), and the rows
 /// its connection keeps in memory. The mail on the server, the sign-in and the store's key
-/// stay; what is kept is downloaded again as needed. What the store also held goes with
-/// it: the snoozes and reminders kept on the device, changes and messages waiting for the
-/// connection, the blocked senders, the addresses learnt for suggestions and the photos
-/// from the provider and Gravatar; the picture the user chose stays.
+/// stay; what is kept is downloaded again as needed. What the user asked for and no server
+/// has stays too: the snoozes and reminders kept on the device, changes and messages
+/// waiting for the connection, and messages to send later. The blocked senders, the
+/// addresses learnt for suggestions and the photos from the provider and Gravatar go; the
+/// picture the user chose and the Screener's answers stay (`screener::clear_mail_soon`).
 pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     // The picture the user chose is theirs, not kept mail: written back after the clear
     // (the store's writer keeps the order).
     let chosen = store.load::<Kept>(CHOSEN_PHOTO);
-    store.clear_soon();
+    crate::screener::clear_mail_soon(store);
     if let Some(chosen) = chosen {
         store.save_soon(CHOSEN_PHOTO, chosen);
     }
@@ -428,14 +429,15 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     client.forget_rows();
 }
 
-/// Takes an account out of the settings: its entry, its signatures, its label colours, its
-/// own "Keep mail on this Mac for", its S/MIME and OpenPGP defaults and chosen standard,
+/// Takes an account out of the settings: its entry, its signatures, its label colours and muted
+/// labels, its own "Keep mail on this Mac for", its S/MIME and OpenPGP defaults and chosen standard,
 /// its Always Bcc, and its place as the default account. The last account on going, the first one turned off comes on.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
     settings.off_accounts.remove(id);
     settings.keep_one_on();
     settings.muted_accounts.remove(id);
+    settings.muted_labels.remove(id);
     settings.inbox_categories.remove(id);
     settings.important_only.remove(id);
     settings.sort_on_gmail.remove(id);

@@ -7,6 +7,448 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Breaking
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 
+## [0.1.150] - 2027-01-02
+
+### Added
+
+- **A snooze can leave its conversation in the inbox.** `Snooze` has a new field `keep` (`kept_in_place`): a reminder that puts nothing away. At its time the conversation is unread in the inbox, also when someone replied meanwhile, unless it waits for a reply (`no_reply`); one in Trash or Spam is left there. `snooze::wake_item` brings back a kept snooze of either kind, and `Snooze::is_reminder` says whether it is listed in Reminders. Lists written before read as they were. **Breaking** for code that builds a `Snooze` field by field: set `keep` to `false`, or use `Snooze::new`. Thanks, [wbonis](https://github.com/wbonis).
+- **A setting for snoozes that stay in the inbox.** `Settings::snooze_keeps`, off unless turned on, and kept in a backup: an app's Snooze menu opens with "Keep in inbox" on. Thanks, [wbonis](https://github.com/wbonis).
+- **Settings backups carry each account's labels hidden from the sidebar** (`hidden:labels:<account>` in `sidebar_order`), in `AccountBackup::sidebar_hidden_labels`, apart from its label order. Written only when some are hidden: an older backup, or a phone's, leaves this device's alone. **Breaking** for code that builds an `AccountBackup` as a struct literal: add `sidebar_hidden_labels: None` or `..Default::default()`. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **High importance.** A message can be sent and saved as a draft as of high importance (`Outgoing::urgent`, `OutgoingMessage.urgent`): it goes out with `Importance: high` and `X-Priority: 1`, which other mail apps mark. A draft opened again still has it (`Draft::urgent`, `DraftMessage.urgent`). A row says when its conversation's latest message came so (`Summary::urgent`, `listing::Row::urgent`, `ThreadRow.urgent`), on every kind of account. Rows kept from before say nothing until they are listed again. **Breaking** for code that builds these structs field by field. Thanks, [sb4m](https://github.com/sb4m).
+
+### Changed
+
+- **Web addresses in an email are found three to four times faster** (`rich::find_urls`, `link_bare_urls`, `from_html`): words without a dot are passed over at once. Thanks, [sb4m](https://github.com/sb4m).
+- **Mail is sorted for less work as it is kept.** The phrases that tell a notification from a newsletter (`sorting::hints`) are looked for together in one pass over a subject, instead of one after another: 112 µs down to 0.3 µs a message. They were a sixth of the writing time of a first sync. Thanks, [sb4m](https://github.com/sb4m).
+- **Mail is indexed for search with less work.** The index gathers 4 MB of new words in memory before it writes them, not 1 MB, so it has fewer pieces to merge: filling a large mailbox takes about a tenth less time, and a search right after it half as long. Thanks, [sb4m](https://github.com/sb4m).
+- **A first fill writes the search index far less.** Listing makes an entry for each conversation, and keeping its messages replaces it: each time a tenth of a large piece was replaced, all of it was written again. Now half of it is (`SEARCH_DELETE_MERGE`). Keeping 30,000 conversations takes 6.6 s of writing instead of 11, and no write holds the database for more than 130 ms instead of 500. Databases already there take it at their next opening. Thanks, [sb4m](https://github.com/sb4m).
+- **Listing a large account writes less.** Each conversation listed made the search index write the few words it had gathered, then merge the many small parts that left. A page's rows are now all kept first, and its words written together: 44,000 conversations take 1.5 s to write instead of 2.0, and no page holds the mail database for more than 50 ms instead of 115. Thanks, [sb4m](https://github.com/sb4m).
+- **An IMAP change no longer waits for a whole look at the account.** A look for new mail held the account's connection until every folder due was read, and deleting, marking or moving mail reached the server only after it. The connection is now let go between two folders and given in the order it was asked for, so a change, or a message opened in a shared mailbox, waits for one folder at most. Thanks, [sb4m](https://github.com/sb4m).
+- **The mail kept takes less than half the room on the disk.** Each conversation's messages and their HTML are compressed together: 6,000 conversations, two thirds of them HTML, go from 103 MB to 45 MB, and writing them takes a quarter less time. Mail already kept is read as it is, and compressed when it is next kept. An earlier version opens the database and fetches again what it cannot read. Thanks, [sb4m](https://github.com/sb4m).
+- **New mail shows first on an IMAP server without CONDSTORE**, such as Outlook's. Each look read the flags of every message of the inbox before it gave the new ones, which takes a minute in a large mailbox, and an app that stopped waiting lost them until the next look. New mail is now given as soon as it is read. The flags of the newest 200 messages are read at every look, and those of the older ones, 1,000 at a time, at least a minute apart: a message read or starred elsewhere further down shows a little later than before. Thanks, [sb4m](https://github.com/sb4m).
+- **Gmail over IMAP answers sooner.** Gmail's servers move every folder's HIGHESTMODSEQ with any change in the account, so one message read or moved opened every indexed folder and read the flags of all its messages again, on the connection actions wait for: 10 to 30 seconds on a large account. The flags are no longer read whole there: each CHANGEDSINCE answer is asked for again for two minutes, so a change it left out still comes. A folder where only HIGHESTMODSEQ moved waits for its look every five minutes, except the Inbox, All Mail and the one open. What the Inbox or All Mail says changed goes to the message's copies in the other folders at once. Measured and reported by [rafaeliribarrem](https://github.com/rafaeliribarrem) in [#440](https://github.com/nimbra-mail/core/issues/440). Thanks, [sb4m](https://github.com/sb4m).
+- **A large mailbox over IMAP takes about half the memory.** The index has an entry for every message, each with its own copy of its sender, its recipients, its domain and its labels, though most messages share them with thousands of others. Each is now kept once (`imap_mail::alike`). An index of 273,000 messages takes 160 MB instead of 317. What is on disk is unchanged. Thanks, [sb4m](https://github.com/sb4m).
+
+### Fixed
+
+- **Mail opens at once after keeping it for a shorter time.** Giving the freed space back (`VACUUM`) went in the queue every read waits for, so on a large mailbox the next list or conversation took seconds. It now goes after every other write, and reads no longer wait for it. Part of [#299](https://github.com/nimbra-mail/core/issues/299). Thanks, [nils-fl](https://github.com/nils-fl).
+- **A search with no words is answered from the kept mail.** `is:unread`, `is:starred`, `in:inbox`, `in:<label>`, `before:` and `after:`, alone or together, found nothing offline: `kept_query` needed a word to look up. Rows are now read newest first, narrowed in SQL where one part says it, and settled each by its own columns; the messages are never read for them. `can_search` and `answers_whole` say yes for them. `in:done`, `filename:` and the like still need a word. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The docs of `delete_label` say what happens to the mail.** They said it stays, but an IMAP folder is deleted with the messages in it, and they do not go to Trash: an app should warn first or move them out. Nothing changes in what the call does. Reported by [lin4in](https://github.com/lin4in) in [desktop#1877](https://github.com/nimbra-mail/desktop/issues/1877). Thanks, [wbonis](https://github.com/wbonis).
+
+## [0.1.149] - 2027-01-01
+
+### Fixed
+
+- **A search can be up to 2000 characters long**, up from 500 (`query::MAX_LEN`). A smart mailbox with a dozen conditions was past the old limit. A search that is still too long now says so, where it said "Type something to search for." Reported by [NarsEsp](https://github.com/NarsEsp) in [desktop#1772](https://github.com/nimbra-mail/desktop/issues/1772). Thanks, [sb4m](https://github.com/sb4m).
+
+## [0.1.148] - 2026-12-31
+
+### Fixed
+
+- **Sign-ins are saved and read after the Linux keyring restarts.** The engine kept one Secret Service session for as long as the app ran, and GNOME Keyring or KWallet, started again meanwhile, refused it: adding an account failed with "The session wrapping the secret does not exist" until the app was started again. A use refused for its session now opens a new one and is made once more. `scripts/test-keyring-restart.sh` tests it against a throwaway GNOME Keyring. Reported in [desktop#1765](https://github.com/nimbra-mail/desktop/issues/1765). Thanks, [dg417](https://github.com/dg417).
+- **A tag stays listed when the last message loses it**, until it is deleted. A folder's FLAGS keep its keyword on most IMAP servers, but Zoho's list none, so the tag was gone and could not be put on again without making it anew. One deleted and then put on a message again counts as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **An old conversation with a draft is listed in its mailbox.** `mailstore::page` left out a conversation dated before the window the mail is kept for, but kept for its unsent draft or a reply sent since, when the store had all of the mailbox: with nothing else in it, the inbox came back empty and at its end. The same could happen for one check as the background fill finished listing All Mail. It now comes from the server, as other mail past the window does.
+
+## [0.1.147] - 2026-12-31
+
+### Added
+
+- **A template can have recipients.** `settings::Template` and `MailTemplate` have new fields `to`, `cc` and `bcc`, chosen with `set_template_recipients` (`setTemplateRecipients`): the app adds them to a message the template is put into. `save_template` works as before and leaves the recipients a template has. A backup carries them. Settings files without them still read, and an older version leaves them out when it saves. **Breaking** for code that builds a `settings::Template` as a struct literal: add `..Default::default()`. Thanks, [janosmiko](https://github.com/janosmiko).
+
+### Fixed
+
+- **Tags on Zoho.** Zoho Mail keeps tags as IMAP keywords and finds them in a search, but they were left out because it keeps each message in one folder. They are now listed after its folders, and put on and taken off without moving anything, as on any other IMAP server that lets a client make keywords. The same goes for a server seen to move a message it was asked to copy, whose tags showed but could not be changed. A Zoho account already set up has every message's flags read once more, for the tags they have. Apple Mail's `JunkRecorded` is no longer taken for a tag. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A change made as the connection drops waits in the queue** for accounts over IMAP. `apply` and `apply_many` failed with "You're offline."; they now answer `Queued`, and `catch_up` makes it. The same goes for a change Gmail refuses over IMAP because too much was asked at once, which `catch_up` dropped from the queue. For every kind of account, when one failure ends a change to many threads, all of them wait, not only the first. Reported in [desktop#1713](https://github.com/nimbra-mail/desktop/issues/1713). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Tags on iCloud stay on their messages.** iCloud keeps tags (IMAP keywords) but answers a search for one with nothing, so opening a tag's mailbox showed it empty and took the tag off every message on that device, though the server still had it. A tag's messages are now read from the messages' flags there, and on any server caught missing one it has. Searching for a tag (`label:`), alone or with other words, finds them, and renaming or deleting a tag on iCloud reaches the messages too. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Dependencies with known flaws are updated.** On Linux, `zbus` 5.19.2 and `zvariant` 5.15.2: another local program could cut the app off from D-Bus, where the sign-ins are kept, or use up its memory with one message (RUSTSEC-2026-0724, 0740 and 0741). `html2text` 0.17.5 escapes the links it writes in an email's plain text (RUSTSEC-2026-0736).
+
+## [0.1.146] - 2026-12-31
+
+### Added
+
+- **Phone links in mail reach the reader.** `rich::Span` and `TextSpan` have a new field `phone`: the `tel:` or `sms:` link of a piece of text, as the email wrote it. It is apart from `link`, so an app that opens every `link` does nothing new until it reads `phone`, and it is to show the number and ask first. Links with `*` or `#`, plain or encoded, are left out: they can change a phone's settings. **Breaking** for code that builds a `rich::Span` as a struct literal: add `phone: None`. Mail kept before has none until it is read again. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **A Gmail account takes a message from another account.** `Provider::import_message` now works for accounts signed in with Google: `messages.insert` with the label, UNREAD and STARRED, dated by the message's Date header, in the thread of the message it answers when the mailbox has that one. Gmail keeps a message once, so the same message already in the mailbox (not in Spam or Trash) gets the label instead of a second copy. It is not told as new mail. A whole message is now read up to Gmail's largest size (`download` with `ORIGINAL` stopped at 10 MB). Thanks, [kurrat](https://github.com/kurrat).
+- **A JMAP account takes a message from another account.** `Provider::import_message` now works over JMAP too (Fastmail, Stalwart): the message is uploaded and imported into the mailbox with `$seen`, `$flagged` and `receivedAt` as it was read, starred and received. The mailbox is looked in first, also by sender and subject for servers that do not search the Message-ID, and what is found is compared whole, so asking again makes no second copy. Where the server keeps one copy of a message in the account (`alreadyExists`), that one is put in the mailbox too, out of Trash and Spam. It is not told as new mail. A shared account's mailbox refuses with `OtherMailbox`. Thanks, [kurrat](https://github.com/kurrat).
+
+### Fixed
+
+- **A suggested person is never shown under someone else's address.** A sender can write any text as their name, an email address too, so a suggestion could read as an address the user knows while the mail went to the sender's own. A name that holds an address other than the person's own is no longer kept, shown or matched (`suggest`, `rank`, `people`, `name_of`), also where it was kept before. Thanks, [kurrat](https://github.com/kurrat).
+
+## [0.1.145] - 2026-12-30
+
+### Changed
+
+- **A search of the kept mail finds words near those typed**: without a plural ending ("invoices" finds "invoice"), two words written as one and one as two ("super nova" and "supernova"), and files by their names. With few conversations found by then, also words with the one typed inside them ("star" finds "Superstar"), and with none, those a letter or two away. Words that only have it inside are left out when they would push what was typed off the first page. A phrase in quotes is searched as it is, and so is a word after `+`. The index is the one there is: no mail is indexed again. Its words are listed the first time one is misspelt, then kept in the mail database. Thanks, [sb4m](https://github.com/sb4m).
+
+### Fixed
+
+- **A divided inbox's category counts follow what is done to its mail.** Done, Undo, read and moves count the inbox's categories again with the inbox, in the same request, when the account's inbox is divided: `cached_counts` kept them as they were until the next refresh. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **An Undo made offline counts at once.** When it reverses the last change the server took, `apply` puts the inbox's kept count and its categories' back as they were, so `badge_count` no longer stays one too low until the connection returns. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **A search in a large mailbox no longer reads every email it finds.** Counting the results, or a search with `is:unread` and the like, read each one whole with its HTML: gigabytes for a common word. What a conversation's row says is now enough, 4 s down to 0.07 s for 20,000 conversations of 60 KB. Thanks, [sb4m](https://github.com/sb4m).
+- **A search hardly waits while mail is being kept.** It waited up to 10 seconds an account for the writes under way; it now finds what is there after 150 ms. Thanks, [sb4m](https://github.com/sb4m).
+- **A search with a word beside an `OR` is answered from the kept mail** ("quote lyon OR paris"). The index took it for a mistake in the query and found nothing. Thanks, [sb4m](https://github.com/sb4m).
+- **A search for people or subjects with an `OR` is answered from the kept mail** ("to:ann OR cc:ann"). Only the servers were asked, so it was slower to answer and found nothing offline. Thanks, [sb4m](https://github.com/sb4m).
+- **A search for who mail is to is quick from the second time on**, also after a restart. It read every message of each conversation found, each time, to see who was in To and Cc. What it needs of them is now kept beside them, in the mail database: 0.7 s, then 0.02 s, for 1,000 conversations of 400 KB. Thanks, [sb4m](https://github.com/sb4m).
+
+## [0.1.144] - 2026-12-30
+
+### Added
+
+- **A message from one account can be put into a folder of another.** `Provider::import_message` takes a whole message (as `download` gives it with `ORIGINAL`), a label and what the message keeps of where it was (`mail::Carried`: unread, starred, the date received), and answers with its row id there. For apps that move or copy mail between two accounts: nothing on a server does that. Over IMAP (Microsoft accounts too) it looks for the message in the folder first, so asking again after a lost answer makes no second copy, then sends an APPEND with the flags and the date, and looks again: it answers `Ok` only for a message seen in that folder, not marked as deleted, as an app may take the original away next. A Message-ID alone does not make two messages the same: their sender, subject, date and body are compared too. It is not reported as new mail. A shared mailbox's folder is refused (`OtherMailbox`), as are a message without a Message-ID (`NoMessageId`) and one the server took but did not keep there (`NotKept`). Accounts on the Gmail API and JMAP answer `NoImport` for now. `Provider::carried` says what a message would keep, by its key: over IMAP its own flags and the date the server received it, from the index; `None` elsewhere. Thanks, [kurrat](https://github.com/kurrat).
+- `screener::let_through` lets one thread past Gatekeeper, for mail the user put in the inbox by hand. Its sender still has to be let in.
+
+## [0.1.143] - 2026-12-30
+
+### Fixed
+
+- The first page of each mailbox kept by an earlier version, by `listing::refresh` or in a `MailStore` (All Mail aside), is listed afresh once, so that its conversations of several messages join their sender's group without waiting for new mail. Thanks, [dvasyliev](https://github.com/dvasyliev).
+- A kept label deleted on the server no longer stops an account from syncing when its kept mailboxes are listed again.
+
+## [0.1.142] - 2026-12-30
+
+### Breaking
+
+- `mail::Cast` has a new public field, `written_to`: code that builds one names it, or ends with `..Cast::default()`. The Swift and Kotlin APIs only gain fields with defaults.
+
+### Added
+
+- **A mailbox's conversations grouped by sender.** `grouping` says whom a conversation is with (`entry_of`, from the new `Cast::written_to`), which mailboxes are grouped (`groups_senders`), looks through the mail kept in a `MailStore` (`sender_rows`, `groups`) and finds a sender's older conversations on the server (`sender_page`). For the apps, `Engine::sender_groups` groups the rows a list shows, `Engine::sender_threads` pages through one sender's conversations, `ThreadRow` has `written_to`, and the preference is `Preferences::group_by_sender`, off at first and in the settings backup. Thanks, [dvasyliev](https://github.com/dvasyliev).
+
+### Fixed
+
+- People in spam are no longer suggested as recipients after a search that finds mail in Spam.
+
+## [0.1.141] - 2026-12-29
+
+### Breaking
+
+- `mail::Provider::done_is_archive` is now `done_label`, the one label Done is, where it is one, and `mail::View::takes_on` takes that label instead of a `bool`. The Swift and Kotlin APIs are unchanged.
+
+### Added
+
+- **`mail::AllMailHidden`** is the error for a change Gmail over IMAP can't make while All Mail is hidden from IMAP and no label is chosen to move the mail into. Done looked like it worked, and the mail stayed in the inbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`mail::when_stored`** calls back as soon as the server has a draft being saved, before an IMAP account takes the earlier save out and reads Drafts again, so an app can say it is saved. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Changed
+
+- **With a label chosen for Archive on Gmail, Done lists that label's mail alone**, as it does with a folder chosen on other servers, instead of every archived conversation. Mail archived without the label is still in All Mail. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **Done on Gmail over IMAP takes mail out of the inbox when All Mail is hidden from IMAP**, where a label is chosen for Archive. Gmail ignored the change and only added the label; the message is now moved into the label's folder, and Undo moves it back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A draft on an IMAP account saves while the account is being checked.** It waited for the check to end, which can take tens of seconds on a slow server; it now goes on a spare connection. A save of 3 seconds or more says in the log where the time went. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Sign-in codes with letters are found.** `codes` (`sign_in_code` in the Swift and Kotlin APIs) took only digits, so a message with "Código de acesso: 4F7A92C1" gave no code. It now also takes 6 to 8 capital letters and digits, some of each, in a sentence or on a line of their own, when they are named as a code to sign in with. Discount, booking, order and parcel codes are left out ([desktop#1602](https://github.com/nimbra-mail/desktop/issues/1602)). Thanks, [alexandrmartins](https://github.com/alexandrmartins), for the report.
+
+## [0.1.140] - 2026-12-29
+
+### Breaking
+
+- `query::What` has `Word`, `List`, `DeliveredTo`, `Larger` and `Smaller`, so an exhaustive `match` on it must take them in, and `mail::Message` has `list` (its List-Id) and `size`, so code that builds a `Message` must fill them.
+
+### Added
+
+- **Brackets in searches and filters.** `( )` keeps words together and `{ }` finds any of them, and a key or a `-` before either goes to each word in it: `subject:(a b)`, `-{a b}`. A search that comes to more than 64 groups is an error. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`list:`, `deliveredto:`, `larger:` (or `size:`), `smaller:` and `+word` on every account**, not only Gmail, and in filters. `+word` is that word whole in kept mail and filters; IMAP and JMAP servers also find words that start with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **Pictures embedded in an email show when their sender labels them wrongly.** A picture inside the message (`cid:`) showed only when it was labelled PNG, JPEG, GIF or WebP, so a biller's logo sent as `application/octet-stream`, or a photo as `image/jpg`, was missing. It is now told by its bytes. Kept mail with a picture left out is fetched again once. Thanks, El_Duderito (Discord), for the report.
+
+## [0.1.139] - 2026-12-29
+
+### Breaking
+
+- `mail::Summary` and `listing::Row` have `proof` (`mail::Proof`, the latest message's), and `scam::teaches` takes it, so code that builds a `Summary` or calls `teaches` must take it in. The Swift and Kotlin APIs are unchanged.
+
+### Fixed
+
+- **Your own replies stay in Sent when you file a conversation (IMAP).** Moving a conversation to a folder, or giving it a label, also put a copy of each reply you had sent in it, and of a draft, into that folder. Only the mail you received goes there now, and the folder still lists the conversation with your replies. Your own message is still filed when it is all that would be: a conversation of nothing else, or one message acted on alone. A copy an earlier version left in a folder stays with its conversation when it moves to another ([desktop#1561](https://github.com/nimbra-mail/desktop/issues/1561)). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Your own replies stay in Sent when a conversation comes back to the inbox (IMAP).** Once a conversation had been moved to a folder or given a label, undoing the move, or bringing it back from Done or a snooze, also put a copy of each reply you had sent in it into the inbox. A message counted as your own only while all its copies were in Sent or Drafts, and the copy in the folder ended that. It now counts as yours with a copy in Sent or Drafts, unless it also arrived: it is in the inbox or Archive, or is addressed to the account. Your own replies are no longer copied into Archive either when a change names it. Thanks, [kurrat](https://github.com/kurrat).
+- **Senders become familiar where the provider writes no DMARC result.** The history of senders (`scam::teaches`) learnt only from mail that passed DMARC, so on a server that records DKIM and SPF but not DMARC, no sender was ever known, and a shop that had written for years still got "You don't usually get email from". Mail that didn't fail now also counts when the account's own provider says DKIM or SPF passed for the From address's organisation (`Proof::Sender`), as DMARC asks. It is not marked verified anywhere else. Over IMAP, mail indexed before is read again once, newest first, a hundred messages of a folder at a look, but not in Sent, Drafts, Trash and Junk ([#422](https://github.com/nimbra-mail/core/issues/422)). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A reply begun in Zoho Mail keeps its signature over the quote.** A draft another app wrote, whose quote has no block of a known kind, was taken as all the user's own words, so a signature went under the quoted message. `composing::draft_parts` now splits it where the reader folds it: what was written, its signature, then the quote. Zoho's "---- On … wrote ----" is folded in the reader too. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Fewer notifications among the newsletters (IMAP, JMAP).** A service that sends its notices as it sends its offers, in bulk, had them all filed in Newsletters. A subject about a transfer, an address to confirm, a sign-in link, a contract signed, a deposit or new terms now puts the message in Notifications, as an order or a receipt does. So does a sender's address made for notices (`notifications@`, `alerts@`, `billing@`, `security@`), which are filed with a list's mail, so they are not Important. A subject that sells still keeps the message in Newsletters. Mail already in the inbox is sorted again once. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.138] - 2026-12-29
+
+### Fixed
+
+- **A sync with many changes finishes.** `mailstore::sync` reads and keeps the changed conversations ten at a time, and one cut short goes on where it stopped. It started over each time, so an account with more changes than one check has the time for (a Gmail account opened after hours away, or held back by Gmail's rate limit) never caught up, and its background download waited behind it.
+
+## [0.1.137] - 2026-12-29
+
+### Added
+
+- **Notes follow their conversations.** `notes::follow` moves the private notes on conversations that have another id now (`Provider::threads_now`, over IMAP) to it, so they stay on their rows. The Swift and Kotlin engines do it at each mailbox refresh; a Rust app calls it after a check.
+- `mail::TooLarge` says that a message is larger than the engine reads, where it was `MayHaveArrived` ("check your connection"). Asking again gives the same.
+
+### Fixed
+
+- **Gmail conversations over 10 MB open.** They failed as if the connection had, each time. A conversation is now read in one answer up to 32 MB, and past that one message at a time. The background download keeps them too.
+- **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. Once everything else is kept, the fill reads those inbox conversations again, once, newest first. What is kept stays until its new copy is here, so nothing is missing offline meanwhile. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Gmail over IMAP groups conversations as Gmail does**, by its own conversation number (`X-GM-THRID`). They were grouped by the messages' headers, so mail Gmail keeps together, such as notifications with the same subject, was listed as separate conversations, and some it keeps apart as one. Mail indexed before is grouped again once, at the next check. A conversation made of several opens by any id they had, and a change still waiting under one of those ids is made only to the messages it had. Thanks, [quer3q](https://github.com/quer3q).
+- **A look at an IMAP account that changes more than its feed holds** (5000) now expires the feed (`HistoryExpired`), so the lists are read afresh. Its first changes were left out without a word.
+
+## [0.1.136] - 2026-12-28
+
+### Added
+
+- `MailStore::subscriptions`: the senders of the newsletters and offers kept, with how many of their messages were opened (`note_opened_soon`, for the messages shown in full, counted from `opens_since`), how to leave them, and what is still in the inbox. `is_list_suspect` says whether the message that tells how is one the reader warns about. Mail kept before is put in its index by the background fill (`settle_lists`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Fixed
+
+- A list preview built from the message itself (IMAP) stops before the sender's signature: at the `-- ` line in plain text, and at the element that Nimbra, Gmail, Thunderbird, Outlook and Zoho mark it with in HTML. A signature inside a quote cuts nothing, and a message that is only a signature still shows it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.135] - 2026-12-28
+
+### Breaking
+
+- `notifying::new_important_mail` takes the account's muted labels as its last argument (`Settings::muted_labels_of`; an empty set for none). The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Labels and folders whose new mail never notifies.** `Settings::mute_label`, `is_label_muted` and `muted_labels_of` keep them for each account, and `notifying::told` says whether a conversation notifies: never with a muted label, in the inbox too. Unread counts and badges are unchanged. `Engine::check_for_changes` follows them, renaming a label or folder keeps its mute, and backups carry them. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.134] - 2026-12-27
+
+### Breaking
+
+- `mail::Message` and `listing::Header` have four new fields, `signers`, `enforced`, `proof` and `on_list`: Rust code that builds them must set them. The Swift and Kotlin APIs are unchanged. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- **Warnings about scam and look-alike mail, worked out on the device.** `scam::check` weighs a message against itself and the senders the account already has mail from, with no list of brands and no network: `Strong` for a disguise, `Quiet` for what an honest sender rarely does. It never says that a message is safe. `Provider` gains `senders`, `trust_sender`, `report_sender`, `unreport_sender` and `learn_kept`. What is learnt is kept in the account's encrypted store, and clearing the kept mail forgets it, except the senders the user trusted or reported. An older version drops those choices when it next saves the contacts. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- The mail store no longer plans the same query again for each conversation (SQLite's query planner stability guarantee is on). In a test with 15 accounts, a first sync took about 16% less time and a third less processor time, and reading a conversation from the store about 40% less time.
+- A DMARC result for a company's domain now also counts for mail from its subdomains, as Gmail writes it. Mail that Microsoft judged genuine itself (`compauth=pass`) no longer counts as failed when forwarding broke its DMARC. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- A sender whose name has a comma and no quotes around it (`Park, Jane <jane@acme.com>`) keeps their address. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.133] - 2026-12-27
+
+### Added
+
+- `Backfill::start_eager` fills an IMAP account whose host sets no limit without pausing between steps, and fetches the next messages while the last are written. After a slow-down or a lost connection it goes at the usual pace for ten minutes. `start` and `start_adaptive` keep their pace.
+- **New Space, the same in every app.** `Settings::make_space` and, in the Swift and Kotlin API, `Engine::make_space` make a Space with its accounts in one call. The first one made comes with "Personal" only for the accounts left out of it, and stands alone when there are none. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Changed
+
+- The background download over IMAP asks for many messages at once and lists older mail in larger batches, with far fewer round trips, and lets other work use its connection between requests.
+- Older mail is kept with less work: what search needs is made ready before the database is written, and the background fill's messages are written behind everything else, so lists and changes no longer queue behind them.
+- Accounts filling side by side no longer wait on each other for SQLite's count of the memory it uses, which is now off.
+
+### Fixed
+
+- A folder renumbered by the server during the background download could leave a conversation with another message's text.
+- A flag changed while older messages were being indexed could be lost.
+- Indexing a large mailbox no longer fills the change feed, which made every mailbox be listed again.
+- A refused extra connection, or Cyrus's limit on open connections, no longer signs the account out.
+- The background fill no longer says it is done while conversations are still to come, and a busy account no longer makes it pass conversations over until its next run.
+- Pausing the fill no longer cuts short the wait a server asked for.
+- Messages that arrived before an error, a pause or a lost connection are kept, not always downloaded again, and cut-off answers count towards the daily limit.
+- After the first download, the files of all kept mail are no longer read a second time.
+- Mail kept after "clear kept mail" is no longer dropped and downloaded again the next time the app opens.
+- A draft saved again while the background fill was downloading it is no longer kept with its old text.
+- A conversation listed before its oldest message was found no longer loses its downloaded text at the next sync (`start_eager`).
+- A preview made longer after the download no longer makes an IMAP conversation lose its downloaded text.
+- Conversations in a folder the server renumbers during the background download are asked for again in the same run (`start_eager`).
+- Short or empty previews are filled in while older mail is still downloading, and those a lost connection interrupted are tried again.
+- A server that never gives older messages by their position no longer stops an IMAP folder's older mail from being found.
+- A mail server that sends far more than it announced can no longer fill the memory: one answer is read up to 256 MiB.
+- **Deleting a Space no longer deletes the only other one.** One Space can now stand alone, with every account in it: `Settings::spaces_on` is true from one, `remove_space` clears the Spaces only with the last, and a settings backup carries a lone Space. In the Swift and Kotlin API, `Engine::spaces` can now list a single one. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.132] - 2026-12-26
+
+### Added
+
+- **iOS and Android can hold back mail from people the user does not know** (Gatekeeper in the macOS app, `screener` in the engine). `Engine::set_screener` turns it on for an account and `screener_on` says whether it is; `screener_waiting` lists the conversations that wait and `check_screener` looks for them again; `let_sender_in`, `block_waiting_sender` and `undo_sender_answer` answer a sender and take the answer back. What waits is left out of the inbox lists, `counts`, `cached_counts`, `badge_count` and `check_for_changes`. Off until the app turns it on, and nothing changes until then. Each device has its own answers. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **iOS and Android can have filters.** `Engine::filters`, `save_filter`, `delete_filter` and `move_filter` keep an account's; `filter_problem` says why one cannot be saved, `count_filter_matches` how many messages it matches now, and `apply_filter` does it to those. `check_for_changes` already sends new mail through them; `sweep_filters` catches up on what came while the app was closed. A settings backup carries them both ways, and `BackupReview` says how many are added (`filters`), move mail to Trash (`trash_filters`) or are left out (`filters_left_out`). Each device has its own. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **iOS and Android can have composer templates.** `Engine::templates`, `template_named`, `save_template`, `rename_template`, `delete_template` and `restore_template`; `TemplateError` says why one is refused. `BackupReview::templates` says how many a settings backup adds, and `templates_left_out` how many it cannot. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `listing::show_again` puts conversations let in back in the kept inbox lists, and `screener::changed` tells the Screener what the user did to mail that waits.
+- **Set up a phone from a computer.** `phone_setup::Offer` shows a code to scan and hands the settings to one phone over the local network, sealed with a key only the code has, within two minutes and without a server. `PhoneSetup::receive` fetches them on the phone, as a backup for `import_settings_backup`: no password or sign-in is ever in it. `backup::only_accounts` leaves out the accounts the user did not pick, and everything set up for them. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **An index of every file attached to kept mail.** `MailStore::files` lists them newest first, filtered by kind (`mail::FileKind`), sender and name, in any script; `file_kinds` and `file_senders` count them. Drafts, Trash and Spam are left out, and a file its replies carry again is listed once. Mail kept before is added by the background fill (`settle_files`), or by the app when it opens the list. `View::Files` names the list. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `blocking::block_and_tell` says which conversations a block took from the inbox, and `blocking::put_back` puts them back.
+
+### Changed
+
+- **Importing a settings backup on iOS and Android adds its filters**, which act on mail that comes from then on, some of them moving it to Trash (`BackupReview::trash_filters`). They were left out before.
+- Exporting the settings on iOS and Android fails when an account's filters cannot be read, rather than leaving them out without a word.
+
+### Breaking
+
+- `mail::View` has `Files`, so code that matches it must take it in. The Swift and Kotlin APIs are unchanged.
+
+### Fixed
+
+- **A reply stays in its conversation on IMAP accounts** when it names only the message it answers, or was found before it: it was listed as a conversation of its own. Conversations already split are joined once, at the first launch. A joined conversation still opens and changes by the id it had, so a snooze, a reminder or a change made offline is not lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.131] - 2026-12-26
+
+### Added
+
+- **`filters` sorts new mail that matches a search, on every kind of account**: skip the inbox, mark read, star, add labels, move to a folder, or Trash. Each account keeps its own filters on the device (`filters::save`, up to 200), and clearing the kept mail leaves them. `blocking::screen` now applies them to new mail, one message at a time, never to the rest of its conversation; `filters::sweep` catches up on what came while the app was closed, and `filters::apply_to` does one to mail already there: single messages, or whole conversations. Nothing changes for an account without filters. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Composer templates.** `Settings::save_template` keeps a message's subject and text, with its formatting and pictures, to start others from; `rename_template`, `delete_template` and `restore_template` manage them. Up to 100, of 1 MB each and 2 MB together. `TemplateError` says which limit was met, and a picture too large for one is refused rather than left out. They are kept in the settings and go into a settings backup; importing one adds the templates the device doesn't have and keeps its own (another of the same name comes in as "Name 2"), and `backup::Plan::templates` says how many. iOS and Android keep templates from a backup but don't show them yet. An older version leaves them out when it saves its settings. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The same email in several accounts as one row.** With `Preferences::deduplicate_mail` on, every account's inbox shows it once (`ThreadRow::copies`), it counts once on the badge (`AllInboxesPage::duplicate_unread`, `Engine::duplicate_unread`) and `check_for_changes` names it once. `apply_to_copies` does an action in each account and `undo_on_copies` undoes it, `copy_to_answer` says which account to reply from, and `combine_rows` does the same for lists of single messages. In the engine: `listing::combine_copies`, `listing::reply_account` and `Settings::account_rank`.
+- **Private notes on conversations.** The desktop app's `notes` module, reading and writing the same record: one note for each conversation, encrypted on the device and never sent. `Engine::note`, `notes`, `search_notes` and `set_note`; `search` and `search_messages` find conversations by their notes and take `has:note`; a settings backup carries them; removing an account forgets them. Notes that cannot be read are an error, and are never written over.
+- **Sign-in codes.** `sign_in_code` gives the code a message brings, in every language the desktop app reads, and none for Spam, mail that failed its sender check or the account's own mail. In the engine: `codes`.
+- **Quoted history.** `MailMessage::quoted_from` says where a message's quoted history starts, and `split_quoted_html` cuts its HTML there. In the engine: `quoted`.
+- **The missing attachment check.** `mentions_attachment` finds the word that speaks of an attachment, in the app's language and in English. In the engine: `attachment_words`.
+- **One-press unsubscribe.** `MailMessage::one_click` says when a list takes it, and `leave_mailing_list` asks the list, only at a public https address.
+- **Cancel a waiting message.** `Engine::cancel_send` puts a message that waits to be sent in Drafts and never sends it, also when Drafts can only be reached later (`CatchUpResult::called_back`) or after a restart.
+- **A separate sign-in for the outgoing server.** `MailServers::smtp_username` with `add_imap_account_with_smtp_password` and `update_imap_passwords`; `Account::smtp_username` says which accounts have one.
+- `Engine::start_answer_to` replies to or forwards any message of a conversation, by its `MailMessage::key`, on every kind of account.
+- `MailMessage::row_id` is the id of the message's own row, for `start_answer` and the other calls that take one, on every kind of account. In the engine: `Provider::message_row_of`.
+- **Change the time of a scheduled message, or send it now.** `Engine::reschedule` changes the time alone, without saving the draft again. `Engine::send_scheduled_now` sends that one message and nothing else that is due; one that is refused keeps its time. In the engine: `scheduled::hold`, which keeps a message from being sent while its draft is saved or its entry changed.
+- `Engine::set_account_name` sets the name mail is sent with (`Account::name`), `set_default_from` the address new mail starts from (`Account::default_from`, `new_mail_from`), and `set_signature_shared` lets every account use a signature (`SignatureInfo::shared`).
+- `typed_jmap_server` turns a JMAP server typed by hand into its session URL. In the engine: `jmap::normalize_jmap_url`.
+- **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper. Clearing the kept mail keeps the answers (`screener::clear_mail_soon`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `mail::Summary::arrived_ms` and `listing::Row::arrived_ms` say when the server took in a conversation's newest message, whatever the message's own date says.
+- **A settings backup can carry each account's filters.** `backup::export_with` writes them, `Backup::plan_with` says how many an import would add and how many of those move mail to Trash, and `Backup::add_filters`, called after `apply`, adds the ones an account doesn't have. Its own stay, importing again adds nothing, and mail already there is left as it is. `export`, `plan` and `apply` alone leave filters out. `filters::checked` says whether a filter can be saved, before it is.
+
+### Breaking
+
+- `Settings` and `Backup` have a new field, `templates`. The Swift and Kotlin APIs are unchanged.
+- `mail::View` has `Screener`, `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`, and `mail::Summary` has `arrived_ms`, so code that matches or builds them must take them in. The Swift and Kotlin APIs are unchanged.
+- `backup::AccountBackup` has a new field, `filters`, and `backup::Plan` has two, `filters` and `templates`. The Swift and Kotlin APIs are unchanged.
+
+### Fixed
+
+- **A scheduled message whose draft is edited is still sent.** On IMAP, Microsoft and JMAP accounts a saved draft gets a new id, and the send-later list kept the old one: at its time the message was reported gone and never sent. `Engine::save_draft` now moves the entry to the new id, with the same time and the new subject, and `SavedDraft::stale_schedule` says when the list could not be written. While the message is being sent, the save is refused.
+- **A scheduled message edited into one that cannot be sent never goes as it was before the edit.** Without a recipient, too large, or with no key for the protection it asks for, `Engine::save_draft` takes it off the send-later list before saving (`SavedDraft::unscheduled`), and `schedule_send` before it refuses.
+- **A scheduled message never goes to someone removed from it.** When its draft could not be saved (offline, say), the version from before the edit stayed scheduled. Now it does only if its recipients and protection are the same; otherwise it is taken off the send-later list. An edit that takes someone out, moves them to another field or changes the protection takes the message off the list before the draft is saved and puts it back after: should the app end in between, it is in Drafts, not scheduled. What the scheduled version goes to is kept on the device beside its entry, encrypted, so this holds offline too. In the engine: `scheduled::Audience`, `Hold::set_aside`.
+- **Undo send puts a schedule back only for the same recipients and protection** as the message just taken back. In the engine: `scheduled::Released`.
+- Importing a settings backup keeps the outgoing server's own user name, and signing in asks for that server's own password.
+- An email is one row with its copies when its sender is verified in each account. Mail from a provider that does not check senders is not combined. In the engine: `mail::EmailKey`.
+- **Undo made before the offline queue went out holds.** `Engine::apply`, `apply_many` and `undo_on_copies` put a change on a thread that has one waiting after it, where the older one was made last and undid it. In the engine: `outbox::queue_behind`.
+- **A cancelled message is never sent after a restart**, also when the disk was full as it was cancelled: `OutgoingSend::is_kept` then says it is not kept.
+- `OutgoingSend::undo` never says a message was taken back that is leaving at that moment. In the engine: `Job::take_back`.
+- **A scheduled message sent by hand is never lost to a crash, nor sent twice after one.** `Engine::queue_send` keeps the message before its schedule goes, and at the next launch the message kept is the one that goes.
+- **Hidden recipients of an encrypted message (S/MIME) who were sent theirs never get another** when the rest failed at its time and it is then sent by hand, taken back, edited or cancelled. In the engine: `scheduled::served`.
+- `Engine::cancel_scheduled` says when it is too late (`Invalid`), where it said the message was cancelled while it was being sent.
+- **Notes are no longer lost or brought back** when two are changed at once, and a removed account's notes go even if they could not be read as it was removed (`notes::load_for`).
+- One unreadable note in a settings backup no longer leaves out all of them: `BackupReview::unreadable_notes` counts those skipped.
+- An account removed while its new password is checked leaves no password behind, and when a new password cannot be kept, the outgoing server's old one stays.
+- `Engine::start_answer_to` also takes a message's `row_id`, which finds one that moved to another folder since it was read (IMAP and Microsoft).
+- Clearing the kept mail no longer forgets which hidden recipients of a scheduled encrypted message were already sent theirs.
+- **A scheduled message is on the list once.** `schedule_send` for one already scheduled replaces its entry, where a new draft id left both. `delete_draft` and `queue_send` take the draft's entry off, and `OutgoingSend::undo` puts it back.
+- A message moved to a later time, or taken off the list, just as the due ones are sent (`Engine::send_due`) no longer goes with them.
+- **Mail from the apps carries the account's name.** `Engine` sent mail from an account's own address without the name kept for it (one brought by a Mac's backup, say); it now goes out with it, as from the desktop app. Gmail puts on its own, as before.
+
+## [0.1.130] - 2026-12-25
+
+### Added
+
+- `MailStore::search_count` says how many conversations of the kept mail a search finds. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `sending::Job::call_back` stops a message that waits to be sent, and `save_draft` puts it in Drafts, saying why when it can't. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- **A JMAP check that brings nothing new writes nothing to disk.** It wrote the account's whole index each time. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The people learnt from mail received are saved every 10 seconds at most**, not two or three times for each message. Someone the user writes to is still saved at once. In a full book, a new stranger no longer has the inbox's mail sorted again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Opening a label for the first time is faster with a lot of kept mail**, and so is the count of the mail kept. Both read a small index instead of every conversation's row: with 58,823 conversations, 0.15 s instead of 2.5 s for the label. The index is made the first time the store opens. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The first download of a mailbox writes less to disk.** The messages of a step are kept together, up to about 1 MB at a time, instead of in a write for each conversation: 20 MB instead of 73 MB in 12 seconds of a large mailbox's download. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Listing and downloading a large IMAP mailbox takes less processor time.** The copies of a page's conversations are found in one pass over the index, not one pass for each. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A check of a large IMAP mailbox no longer writes its whole index again.** What changed since the last whole write is kept in a record of its own, `imap-index-changes`. With 100,000 messages, one change took 182 ms to save, and now takes 2.5 ms. An older version still opens the index. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Searching a common word in the kept mail is faster.** Matches are taken newest first until the page is full, instead of all of them being sorted: with 58,823 conversations, 17 ms instead of 87 ms for "the". A search given up on (`quota::unless`) stops. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **On IMAP servers other than Gmail, Done shows only what is in the Archive folder.** Mail filed in another folder joined it once it was read or answered, and stayed there. What joined it before is taken out at the next check. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP accounts, searching for `has:attachment` finds the messages with files, not with pictures.** A signature's logo counted as a file, and a file sent from Apple Mail could be missed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search for `has:attachment` is answered from the mail kept on the device**, by the files each message really has. It always asked the server, whose guess counted a signature's logo. Mail kept before is looked through once. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A draft opened again keeps its files.** From its second save on, a file attached before could be lost, and the message sent without it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP accounts, a draft no longer shows twice** after the connection dropped while it was saved or discarded. The copy left behind is taken out at the next save. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, a draft is not lost when the server refuses to save it**, as when the mailbox is full. The saved one was deleted all the same. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, a draft already sent or discarded on another device is not sent again.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, a draft is no longer kept twice** when the server's answer to a save was lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.129] - 2026-12-25
+
+### Breaking
+
+- `scheduled::SendReport` has a new case, `Refused(why)`, so code that matches it must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp` has a new field, `not_made`, so code that builds one must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- `Store::clear_mail_soon` clears an account's kept mail and leaves what no server has. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- A scheduled message the server refuses says why (`SendReport::Refused`), where it was tried again in silence. It stays on the schedule. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- Clearing the mail kept on the device leaves messages waiting to be sent, messages to send later, changes waiting for the connection, snoozes and reminders. They were deleted with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- A record that the disk would not give is no longer replaced by an empty one with the newest change alone (the offline queue, the send-later list). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash: a reply that came since, or the user's own message in Sent. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, a move or a delete never lands on another message.** After a folder was numbered anew on the server (moved to another server, or made again), Archive or Delete could take whichever message had the old number. The engine now looks again first. It also makes sure that a message is still in its other folder before it deletes an extra copy, which another mail program could have moved there meanwhile, and it no longer takes such a move for a server that keeps each message in one folder. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Deleting on an IMAP server without UIDPLUS leaves alone what another mail program only marked as deleted.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.128] - 2026-12-25
+
+### Added
+
+- `MailStore::search_after`: the next page of a search of the kept mail, after the last thread of the page before. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `Query::with_me`: `me` in `from:`, `to:`, `cc:` and `bcc:` as the account's own addresses. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **A narrowed search of the kept mail finds older matches too.** `MailStore::search` settled `is:`, `from:`, `in:` or a date on the newest few matches of its words only, so "invoice is:starred" could find nothing. It now goes on until the page is full or the mail ends. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search of an IMAP folder goes past its newest 200 matches.** Each page after the first now takes the next 200 the index does not have, so a long answer lists all of them (#360). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`from:me` and `to:me` find your own mail on IMAP and JMAP.** "me" was searched for as text, so it found anyone whose name or address has it, and missed the account's own address. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Each Bcc recipient of S/MIME encrypted mail is sent a message of their own.** `sending::Job` and Send later send theirs first, then the message to everyone else. If one can't be sent, only those not yet sent to are left to try again. `Provider::send_message` and the other direct calls refuse to send such mail together. OpenPGP mail is sent as before.
+
+## [0.1.127] - 2026-12-25
+
+### Changed
+
+- **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
+
+### Fixed
+
+- **Gmail's requests keep to the limit Google has set since May 2026.** The engine still counted by the old one (250 units a second, 10 for a conversation), so it could ask for far more than the 6,000 units a minute an account now has, and Gmail answered `rateLimitExceeded`. A conversation now counts 40 units, 120 with its messages, and each account stays under 5,700 a minute, with room for a burst of 2,400: opening a mailbox is as quick as before, and the first download of a large one is paced to what Google allows, instead of being refused and paused.
+- **An OpenPGP key is trusted only for the addresses it was verified for.** An address a kept key comes to later (a new User ID, or an `Autocrypt` header) starts as a first use: it is not `Trusted` in a signature, and does not replace the key already used for that address, until the user verifies or imports the key again. `openpgp::list` shows such a key as `Unverified`. Books already saved keep working. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The work a message's OpenPGP signatures can ask for is bounded.** One message's signatures are tried on 32 keys at most, and an encrypted message with more than 16 signatures is refused before it is read. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A small OpenPGP message can't unpack into signatures that fill the memory.** The signatures in a compressed message are now counted before they are kept, and one with more than 16, or with one over 1 MB, is refused.
+- **A removed Microsoft account's sign-in is not saved again.** A renewal that ended after the account was removed put its new refresh token back in the keychain. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Folder names and the mail host stay out of the log** when an IMAP message can't be read. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search no longer lists every email on servers that ignore its words.** QQ Mail's IMAP server appears to answer any search with the whole folder, which buried the right results. The engine now checks a doubtful answer once with a word no email has. Where that finds mail too, it searches what it has indexed instead (people, subjects and previews), and `search_count` answers `None`. A server that only trips over `CHARSET UTF-8` is searched without it.
+- **A slow IMAP server no longer gets slower with every check.** A check the app had given up on (`quota::unless`) still signed in and asked the server when its turn on the connection came, for up to two timeouts, so checks piled up for many minutes and held up new mail and waiting changes. It now ends without asking anything.
+
+## [0.1.126] - 2026-12-25
+
+### Breaking
+- `mail::Message` and `listing::Header` have a new public field, `one_click`, so code that builds one with a struct literal must add it. See Added.
+
+### Added
+- **A mailing list can be left in one click, without opening its page.** `one_click` says the list takes it (List-Unsubscribe-Post, RFC 8058), and `unsubscribe::leave(link)` asks the list with a POST, to a public https host only. Many of these addresses show an error when a browser opens them. The Swift and Kotlin API does not have it yet. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.125] - 2026-12-24
+
+### Breaking
+- **A reply sent no longer moves its conversation up the Inbox.** Every mailbox lists and dates a conversation by its newest received message, but Sent, Drafts and All Mail, which go by the newest message. `Summary` and `listing::Row` have the received one's time in `received_ms`, `Row` the newest one's in `newest_ms`, and `mail::shown_ms` gives the time a mailbox shows. A `Summary` built by hand needs the new field. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- **New mail shows sooner at launch on IMAP and Microsoft accounts.** `Provider::labels` gives the folders again when they were listed in the last 10 seconds, where a launch asked the server for them up to three times; a folder made, renamed or deleted here still shows at once. `fresh_labels` always asks, for when the user reloads.
+- **Less work in the background with a large mailbox.** Counting the mail kept on the device no longer looks at every conversation. With 20,000 conversations kept, that takes about 0.02 s of processor time at launch instead of 0.35 s, and as much less in each step of downloading older mail.
+- **A mail server that takes too long to answer is no longer called offline.** On IMAP and Microsoft accounts the error now has `mail::NoAnswer`, with the server's `host`, over `Offline`, which stays under it, so what is retried does not change. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+- **Mail that another mail program only marked as deleted is no longer erased.** On IMAP and Microsoft accounts, counting a folder's unread mail, looking for mail filed in it or trying to delete it could leave the folder with CLOSE, which makes the server remove every message marked `\Deleted` there for good. The engine now leaves a folder with UNSELECT or, where the server has none, opens it read-only before CLOSE, so nothing is removed.
+- **A draft saved on a slow connection is kept, once.** On IMAP and Microsoft accounts, a save whose answer never came failed as offline though the server had stored the draft, and saving again left two copies. The engine now looks for the draft before giving up, and the next save or send takes out a copy that turned up late. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.124] - 2026-12-24
 
 ### Added

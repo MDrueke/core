@@ -26,11 +26,21 @@ pub struct Settings {
     /// none. An alias not in here follows its account (`default_signature_from`).
     pub alias_signature:
         std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Messages saved to start others from (the composer's Templates), every account's,
+    /// in the order they were made. Their HTML is always `signature::clean_template`ed
+    /// before it is kept here (`save_template`). An older version passes over the field, and
+    /// leaves it out when it saves its settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<Template>,
     /// Notify about new mail in the inbox.
     pub notifications: bool,
     /// Local account ids whose new mail stays silent, even in All inboxes.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub muted_accounts: std::collections::BTreeSet<String>,
+    /// By local account id, its labels and folders (ids) whose new mail never notifies, in
+    /// the inbox too (`mute_label`, `notifying::told`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub muted_labels: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Local account ids turned off (`accounts::turn_off`): still listed in `accounts`, with
     /// their sign-ins and kept mail, but nothing checks, lists or sends from them until they
     /// are turned on again (`on_accounts`). An older version passes over the field and has
@@ -82,7 +92,7 @@ pub struct Settings {
     /// new messages are from it. `None`, or one signed out since: the first account.
     pub default_account: Option<String>,
     /// The Spaces accounts are grouped into, in the order they are shown. Empty: none, and
-    /// every account is in the one implicit Space. Never just one (`migrate`).
+    /// every account is in the one implicit Space. One alone holds every account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<Space>,
     /// The Space shown, by id. Empty or unknown: the first (`active_space_id`).
@@ -98,7 +108,8 @@ pub struct Settings {
     /// Sidebar sections folded away ("split", "mailbox", "labels").
     pub collapsed: Vec<String>,
     /// The sidebar's order, by section ("split", "mailbox", "labels:<account>"): mailbox
-    /// names or label ids, as dragged (`keyboard::Sidebar::section`).
+    /// names or label ids, as dragged (`keyboard::Sidebar::section`), plus per-account
+    /// labels hidden from the sidebar ("hidden:labels:<account>").
     pub sidebar_order: std::collections::HashMap<String, Vec<String>>,
     /// Mailboxes hidden from the sidebar, by name (`keyboard::view_name`).
     pub sidebar_hidden: Vec<String>,
@@ -128,6 +139,20 @@ pub struct Settings {
     /// A message's attachments show between its sender and its text, rather than under its
     /// text. Off unless turned on.
     pub attachments_above: bool,
+    /// In every account's inboxes, the same email in several accounts is one row
+    /// (`listing::combine_copies`), and what is done to it is done to each copy. Off unless
+    /// turned on. For the phone apps: the desktop app keeps its own beside its list's look,
+    /// so it is not among a backup's preferences.
+    pub deduplicate_mail: bool,
+    /// Conversations with one person or service share a row (`grouping`). Off unless turned
+    /// on. The phone apps', as `deduplicate_mail`.
+    pub group_by_sender: bool,
+    /// The notes' colour (`notes`), as `0xrrggbb` from the labels' colours; `None` for
+    /// yellow (`notes::YELLOW`). The phone apps', as `deduplicate_mail`.
+    pub note_color: Option<u32>,
+    /// Conversations' notes only in the conversation, not under their rows. The phone
+    /// apps', as `deduplicate_mail`.
+    pub hide_row_notes: bool,
     /// How often to check Gmail for new mail, in seconds.
     pub check_every: u32,
     /// How long a sent message can still be taken back, in seconds (0: sent at once).
@@ -140,6 +165,9 @@ pub struct Settings {
     /// Before a message goes (or is scheduled), it asks when what was written mentions an
     /// attachment and none is attached. On unless turned off.
     pub attachment_reminder: bool,
+    /// The Snooze menu opens with "Keep in inbox" on (`snooze::Snooze::keep`). Off unless
+    /// turned on.
+    pub snooze_keeps: bool,
     /// New messages, replies and forwards open in a window of their own rather than in the
     /// main window (desktop app). Off unless turned on.
     pub compose_in_window: bool,
@@ -275,6 +303,247 @@ pub struct Signature {
     /// signature's pictures are now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<SignaturePicture>,
+}
+
+/// A message saved to start others from: its subject (may be empty) and its text, with
+/// its formatting and pictures. Never its attachments, signature or quote. Its recipients
+/// are only those chosen for it (`Settings::set_template_recipients`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Template {
+    /// Random, and never reused.
+    pub id: String,
+    /// What it is listed as: never empty, and no other template's (case aside).
+    pub name: String,
+    pub subject: String,
+    pub html: String,
+    /// Who a message it is put into also goes to. An older version leaves these out when it
+    /// saves its settings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<String>,
+}
+
+/// The most templates kept.
+pub const MAX_TEMPLATES: usize = 100;
+/// The longest template name kept, in characters.
+pub const MAX_TEMPLATE_NAME: usize = 100;
+/// The longest template subject kept, in characters.
+pub const MAX_TEMPLATE_SUBJECT: usize = 998;
+/// The most one template's HTML may be (its pictures are in it).
+pub const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
+/// The most all templates' HTML may be together: they are kept with the settings, which are
+/// written whole on each change, and go into a backup.
+pub const MAX_TEMPLATES_BYTES: usize = 2 * 1024 * 1024;
+
+/// Why a template could not be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateError {
+    /// Nothing written, or nothing left once cleaned.
+    Empty,
+    /// Over `MAX_TEMPLATE_BYTES`.
+    TooLarge,
+    /// It fits, but not beside the others: together they would be over `MAX_TEMPLATES_BYTES`.
+    NoRoom,
+    /// `MAX_TEMPLATES` already.
+    Full,
+    /// Another template has the name (a rename).
+    NameTaken,
+}
+
+/// A template's name as kept: one line, spaces run together, at most
+/// `MAX_TEMPLATE_NAME` characters. Empty when nothing is left.
+pub fn template_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_TEMPLATE_NAME)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Each address trimmed, kept only when it is one (`mail::is_address`) and once, case
+/// aside, in the order given.
+fn each_address_once(addresses: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    addresses
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| crate::mail::is_address(a) && seen.insert(a.to_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
+impl Settings {
+    /// The template with `id`.
+    pub fn template(&self, id: &str) -> Option<&Template> {
+        self.templates.iter().find(|t| t.id == id)
+    }
+
+    /// The template named `name` (as `template_name` keeps it, case aside), if any.
+    pub fn template_named(&self, name: &str) -> Option<&Template> {
+        let name = template_name(name).to_lowercase();
+        self.templates
+            .iter()
+            .find(|t| t.name.to_lowercase() == name)
+    }
+
+    /// Saves a message as a template named `name`, and returns its id. A template of that
+    /// name (case aside) is replaced, keeping its id, place and recipients; else a new one
+    /// goes last.
+    /// A name left empty is "Untitled" (`untitled`, the app's translation).
+    pub fn save_template(
+        &mut self,
+        name: &str,
+        untitled: &str,
+        subject: &str,
+        html: &str,
+    ) -> Result<String, TemplateError> {
+        // Past what cleaning writes, it leaves out what does not fit (a large picture) and
+        // gives back the rest: too large, rather than saved without it.
+        if html.len() > 2 * MAX_TEMPLATE_BYTES - 64 * 1024 {
+            return Err(TemplateError::TooLarge);
+        }
+        let html = crate::signature::clean_template(html);
+        if html.len() > MAX_TEMPLATE_BYTES {
+            return Err(TemplateError::TooLarge);
+        }
+        let written = scraper::Html::parse_fragment(&html)
+            .root_element()
+            .text()
+            .any(|t| !t.trim().is_empty());
+        if !written && !html.contains("<img") {
+            return Err(TemplateError::Empty);
+        }
+        let name = Some(template_name(name))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| template_name(untitled));
+        let subject: String = subject
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_TEMPLATE_SUBJECT)
+            .collect();
+        let replaced = self.template_named(&name).map(|t| t.id.clone());
+        let others: usize = self
+            .templates
+            .iter()
+            .filter(|t| Some(&t.id) != replaced.as_ref())
+            .map(|t| t.html.len())
+            .sum();
+        if others + html.len() > MAX_TEMPLATES_BYTES {
+            return Err(TemplateError::NoRoom);
+        }
+        if let Some(id) = replaced {
+            let template = self
+                .templates
+                .iter_mut()
+                .find(|t| t.id == id)
+                .expect("found by name");
+            template.name = name;
+            template.subject = subject;
+            template.html = html;
+            return Ok(id);
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return Err(TemplateError::Full);
+        }
+        let id = self.new_template_id();
+        self.templates.push(Template {
+            id: id.clone(),
+            name,
+            subject,
+            html,
+            ..Template::default()
+        });
+        Ok(id)
+    }
+
+    /// Chooses who a message the template is put into also goes to: in each field the
+    /// addresses `set_always_bcc_of` would keep. Returns whether it changed.
+    pub fn set_template_recipients(
+        &mut self,
+        id: &str,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+    ) -> bool {
+        let Some(template) = self.templates.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let mut changed = false;
+        for (field, chosen) in [
+            (&mut template.to, to),
+            (&mut template.cc, cc),
+            (&mut template.bcc, bcc),
+        ] {
+            let kept = each_address_once(chosen);
+            if *field != kept {
+                *field = kept;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Renames a template. A name left empty changes nothing; one another template has is
+    /// refused.
+    pub fn rename_template(&mut self, id: &str, name: &str) -> Result<(), TemplateError> {
+        let name = template_name(name);
+        if name.is_empty() {
+            return Ok(());
+        }
+        if self.template_named(&name).is_some_and(|t| t.id != id) {
+            return Err(TemplateError::NameTaken);
+        }
+        if let Some(template) = self.templates.iter_mut().find(|t| t.id == id) {
+            template.name = name;
+        }
+        Ok(())
+    }
+
+    /// Deletes a template, and returns it with its place, for Undo (`restore_template`).
+    pub fn delete_template(&mut self, id: &str) -> Option<(usize, Template)> {
+        let at = self.templates.iter().position(|t| t.id == id)?;
+        Some((at, self.templates.remove(at)))
+    }
+
+    /// Puts a deleted template back in its place, or says why it cannot be: one of its name
+    /// (or id) has been made since, or there is no room for it any more.
+    pub fn restore_template(&mut self, at: usize, template: Template) -> Result<(), TemplateError> {
+        if self.template(&template.id).is_some() || self.template_named(&template.name).is_some() {
+            return Err(TemplateError::NameTaken);
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return Err(TemplateError::Full);
+        }
+        let others: usize = self.templates.iter().map(|t| t.html.len()).sum();
+        if others + template.html.len() > MAX_TEMPLATES_BYTES {
+            return Err(TemplateError::NoRoom);
+        }
+        let at = at.min(self.templates.len());
+        self.templates.insert(at, template);
+        Ok(())
+    }
+
+    fn new_template_id(&self) -> String {
+        let mut n = self.templates.len();
+        loop {
+            let id = crate::mail::random_hex(6).unwrap_or_else(|_| {
+                n += 1;
+                format!("t{n}")
+            });
+            if self.template(&id).is_none() {
+                return id;
+            }
+        }
+    }
 }
 
 impl Settings {
@@ -1346,8 +1615,10 @@ impl Default for Settings {
             signatures: Vec::new(),
             default_signature: Default::default(),
             alias_signature: Default::default(),
+            templates: Vec::new(),
             notifications: true,
             muted_accounts: Default::default(),
+            muted_labels: Default::default(),
             off_accounts: Default::default(),
             inbox_categories: Default::default(),
             important_only: Default::default(),
@@ -1381,11 +1652,16 @@ impl Default for Settings {
             mark_read: MarkRead::Open,
             space_next_unread: false,
             attachments_above: false,
+            deduplicate_mail: false,
+            group_by_sender: false,
+            note_color: None,
+            hide_row_notes: false,
             check_every: 30,
             undo_send: 6,
             quote_replies: true,
             done_after_answer: false,
             attachment_reminder: true,
+            snooze_keeps: false,
             compose_in_window: false,
             notify_sound: true,
             welcomed: false,
@@ -1450,6 +1726,38 @@ impl Settings {
         self.notifications
             && !self.muted_accounts.contains(id)
             && !(self.spaces_on() && self.muted_spaces.contains(self.space_of(id)))
+    }
+
+    /// The labels and folders of `account` whose new mail never notifies (`mute_label`).
+    pub fn muted_labels_of(&self, account: &str) -> std::collections::BTreeSet<String> {
+        self.muted_labels.get(account).cloned().unwrap_or_default()
+    }
+
+    /// Whether new mail with this label (or in this folder) of `account` stays silent.
+    pub fn is_label_muted(&self, account: &str, label: &str) -> bool {
+        self.muted_labels
+            .get(account)
+            .is_some_and(|labels| labels.contains(label))
+    }
+
+    /// Mutes or unmutes new mail with a label (or in a folder) of `account`. Whether it
+    /// changed.
+    pub fn mute_label(&mut self, account: &str, label: &str, muted: bool) -> bool {
+        if muted {
+            return self
+                .muted_labels
+                .entry(account.to_string())
+                .or_default()
+                .insert(label.to_string());
+        }
+        let Some(labels) = self.muted_labels.get_mut(account) else {
+            return false;
+        };
+        let removed = labels.remove(label);
+        if labels.is_empty() {
+            self.muted_labels.remove(account);
+        }
+        removed
     }
 
     /// Whether the account's Space lets its unread count on the app's badge: not when the
@@ -1554,6 +1862,19 @@ impl Settings {
             .or_else(|| self.on_accounts().next().map(|a| a.id.as_str()))
     }
 
+    /// How an account ranks when one of several accounts' copies of an email is shown for
+    /// all of them (`listing::deduplicate`): the default account first, then in their order,
+    /// one not here last.
+    pub fn account_rank(&self, account: &str) -> usize {
+        if self.default_account() == Some(account) {
+            return 0;
+        }
+        self.accounts
+            .iter()
+            .position(|a| a.id == account)
+            .map_or(usize::MAX, |i| 1 + i)
+    }
+
     /// The accounts that are on (all but those turned off), in their order: the ones to
     /// check, list, count, notify about and send from.
     pub fn on_accounts(&self) -> impl Iterator<Item = &AccountRef> {
@@ -1629,10 +1950,10 @@ impl Settings {
 }
 
 impl Settings {
-    /// Whether accounts are grouped into Spaces: two or more. With fewer, every account is in
-    /// the one implicit Space and nothing is scoped.
+    /// Whether accounts are grouped into Spaces: one or more (one alone holds every account).
+    /// With none, every account is in the one implicit Space and nothing is scoped.
     pub fn spaces_on(&self) -> bool {
-        self.spaces.len() >= 2
+        !self.spaces.is_empty()
     }
 
     fn space(&self, id: &str) -> Option<&Space> {
@@ -1731,6 +2052,33 @@ impl Settings {
         id
     }
 
+    /// Makes a Space at the end with `accounts` in it, and returns its id: New Space, the same
+    /// in every app. With no Spaces yet, the accounts left out go in a first one, named
+    /// `first_name`, with a house for icon; when none is left out, the new Space stands alone.
+    pub fn make_space(
+        &mut self,
+        first_name: &str,
+        name: &str,
+        icon: Option<String>,
+        color: Option<String>,
+        accounts: &[String],
+    ) -> String {
+        let first = self.spaces.is_empty();
+        let id = self.add_space(first_name, name, icon, color);
+        for account in accounts {
+            self.set_account_space(account, &id);
+        }
+        if first {
+            let rest = self.spaces[0].id.clone();
+            if self.accounts_in_space(&rest).next().is_none() {
+                self.remove_space(&rest);
+            } else {
+                self.update_space(&rest, None, Some(Some("house".into())), None);
+            }
+        }
+        id
+    }
+
     /// Changes what is given of a Space: its name (one left empty is not taken), its icon and
     /// its colour (`Some(None)` clears them).
     pub fn update_space(
@@ -1754,22 +2102,21 @@ impl Settings {
         }
     }
 
-    /// Removes a Space: its accounts go to the first one left, which is shown if it was. The
-    /// last Space is never removed. Down to one, there are no Spaces any more: `spaces`, each
-    /// account's Space, the one shown and the muted ones are cleared. Whether it was removed.
+    /// Removes a Space: its accounts go to the first one left, which is shown if it was. With
+    /// the last one, there are no Spaces any more: each account's Space, the one shown and the
+    /// muted ones are cleared. Whether it was removed.
     pub fn remove_space(&mut self, id: &str) -> bool {
-        if self.spaces.len() < 2 || self.space(id).is_none() {
+        if self.space(id).is_none() {
             return false;
         }
         self.pin_spaces();
         self.spaces.retain(|s| s.id != id);
         self.muted_spaces.remove(id);
         self.unbadged_spaces.remove(id);
-        if self.spaces.len() < 2 {
+        let Some(first) = self.spaces.first().map(|s| s.id.clone()) else {
             self.clear_spaces();
             return true;
-        }
-        let first = self.spaces[0].id.clone();
+        };
         for account in &mut self.accounts {
             if account.space.as_deref() == Some(id) {
                 account.space = Some(first.clone());
@@ -1861,14 +2208,10 @@ impl Settings {
     }
 
     /// Keeps the Spaces to what is consistent: each id once, accounts' Spaces, the one shown
-    /// and the muted and unbadged ones among them, and no Spaces at all with fewer than two.
+    /// and the muted and unbadged ones among them.
     pub(crate) fn migrate_spaces(&mut self) {
         let mut seen = std::collections::BTreeSet::new();
         self.spaces.retain(|s| seen.insert(s.id.clone()));
-        if self.spaces.len() < 2 {
-            self.clear_spaces();
-            return;
-        }
         let ids: std::collections::BTreeSet<String> =
             self.spaces.iter().map(|s| s.id.clone()).collect();
         for account in &mut self.accounts {
@@ -2203,14 +2546,7 @@ impl Settings {
     /// only when it is an address (`mail::is_address`) and once, case aside, in the order
     /// given. None leaves the account out. Returns whether it changed.
     pub fn set_always_bcc_of(&mut self, account: &str, addresses: &[String]) -> bool {
-        let mut kept: Vec<String> = Vec::new();
-        for address in addresses.iter().map(|a| a.trim()) {
-            if crate::mail::is_address(address)
-                && !kept.iter().any(|k| k.eq_ignore_ascii_case(address))
-            {
-                kept.push(address.to_string());
-            }
-        }
+        let kept = each_address_once(addresses);
         if kept.as_slice() == self.always_bcc_of(account) {
             return false;
         }
@@ -2360,14 +2696,24 @@ fn path() -> Option<PathBuf> {
 
 /// The saved settings, or the defaults.
 pub fn load() -> Settings {
-    let mut settings: Settings = path()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| from_file(&bytes))
-        .unwrap_or_default();
+    load_checked().0
+}
+
+/// `load`, and whether they were read from the file. When not (it is missing, damaged or
+/// locked), their accounts say nothing of which accounts were here.
+pub fn load_checked() -> (Settings, bool) {
+    let file = path().and_then(|path| std::fs::read(path).ok());
+    let (mut settings, read) = of_file(file.as_deref());
     settings.migrate();
     #[cfg(not(test))]
     crate::private_net::set_route(settings.picture_route());
-    settings
+    (settings, read)
+}
+
+fn of_file(bytes: Option<&[u8]>) -> (Settings, bool) {
+    let settings = bytes.and_then(from_file);
+    let read = settings.is_some();
+    (settings.unwrap_or_default(), read)
 }
 
 /// Saves the settings on a writer thread and returns at once. Changes that come faster than
@@ -2626,6 +2972,168 @@ mod tests {
     }
 
     #[test]
+    fn a_template_is_saved_cleaned_and_replaced_by_name() {
+        let mut s = Settings::default();
+        let id = s
+            .save_template(
+                "  Thanks \n for   writing ",
+                "Untitled",
+                " Re:  hello ",
+                "<p onclick=\"x()\">Hi <b>there</b><script>bad()</script></p>",
+            )
+            .unwrap();
+        let t = s.template(&id).unwrap();
+        assert_eq!(t.name, "Thanks for writing");
+        assert_eq!(t.subject, "Re: hello");
+        assert!(t.html.contains("<b>there</b>"));
+        assert!(!t.html.contains("script") && !t.html.contains("onclick"));
+        // The same name, any case: replaced in place, same id.
+        s.save_template("Other", "Untitled", "", "<p>B</p>")
+            .unwrap();
+        let again = s
+            .save_template("THANKS FOR WRITING", "Untitled", "", "<p>New</p>")
+            .unwrap();
+        assert_eq!(again, id);
+        assert_eq!(s.templates.len(), 2);
+        assert_eq!(s.templates[0].name, "THANKS FOR WRITING");
+        assert!(s.templates[0].html.contains("New"));
+        assert_eq!(s.templates[0].subject, "");
+    }
+
+    #[test]
+    fn a_template_needs_something_written_and_room() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.save_template("A", "Untitled", "Subject", "<p> <br></p>"),
+            Err(TemplateError::Empty)
+        );
+        // A picture alone is something.
+        let picture = "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">";
+        assert!(s.save_template("", "Untitled", "", picture).is_ok());
+        assert_eq!(s.templates[0].name, "Untitled");
+        assert!(s.templates[0].html.contains("data:image/png;base64,"));
+        // More than cleaning reads is too large, not empty.
+        assert_eq!(
+            s.save_template(
+                "Huge",
+                "Untitled",
+                "",
+                &"x".repeat(4 * MAX_TEMPLATE_BYTES + 1)
+            ),
+            Err(TemplateError::TooLarge)
+        );
+        // A picture too large to keep is said, not left out of a template saved without it.
+        let photo = format!(
+            "<p>Hello</p><img src=\"data:image/png;base64,iVBORw0KGgo{}\">",
+            "A".repeat(5 * MAX_TEMPLATE_BYTES / 2)
+        );
+        assert_eq!(
+            s.save_template("Photo", "Untitled", "", &photo),
+            Err(TemplateError::TooLarge)
+        );
+        let long = "s".repeat(MAX_TEMPLATE_SUBJECT + 1);
+        let id = s
+            .save_template("Long", "Untitled", &long, "<p>x</p>")
+            .unwrap();
+        assert_eq!(s.template(&id).unwrap().subject.len(), MAX_TEMPLATE_SUBJECT);
+        let big = format!("<p>{}</p>", "x".repeat(MAX_TEMPLATE_BYTES));
+        assert_eq!(
+            s.save_template("Big", "Untitled", "", &big),
+            Err(TemplateError::TooLarge)
+        );
+        let half = format!("<p>{}</p>", "y".repeat(MAX_TEMPLATE_BYTES - 100));
+        s.save_template("H1", "Untitled", "", &half).unwrap();
+        s.save_template("H2", "Untitled", "", &half).unwrap();
+        assert_eq!(
+            s.save_template("H3", "Untitled", "", &half),
+            Err(TemplateError::NoRoom)
+        );
+        // Replacing one is measured without the one it replaces.
+        assert!(s.save_template("H2", "Untitled", "", &half).is_ok());
+        let mut s = Settings::default();
+        for n in 0..MAX_TEMPLATES {
+            s.save_template(&format!("T{n}"), "Untitled", "", "<p>x</p>")
+                .unwrap();
+        }
+        assert_eq!(
+            s.save_template("One more", "Untitled", "", "<p>x</p>"),
+            Err(TemplateError::Full)
+        );
+        assert!(s.save_template("T3", "Untitled", "", "<p>y</p>").is_ok());
+    }
+
+    #[test]
+    fn templates_rename_delete_and_come_back() {
+        let mut s = Settings::default();
+        let a = s.save_template("A", "Untitled", "", "<p>a</p>").unwrap();
+        let b = s.save_template("B", "Untitled", "", "<p>b</p>").unwrap();
+        assert_eq!(s.rename_template(&a, "b"), Err(TemplateError::NameTaken));
+        assert_eq!(s.rename_template(&a, "   "), Ok(()));
+        assert_eq!(s.template(&a).unwrap().name, "A");
+        assert_eq!(s.rename_template(&a, "a"), Ok(()));
+        assert_eq!(s.template(&a).unwrap().name, "a");
+        let (at, gone) = s.delete_template(&a).unwrap();
+        assert_eq!((at, s.templates.len()), (0, 1));
+        assert_eq!(s.restore_template(at, gone.clone()), Ok(()));
+        assert_eq!(s.templates[0].id, a);
+        assert_eq!(s.templates[1].id, b);
+        // Not back when one of its name was made meanwhile.
+        let (at, gone) = s.delete_template(&a).unwrap();
+        s.save_template("A", "Untitled", "", "<p>new</p>").unwrap();
+        assert_eq!(s.restore_template(at, gone), Err(TemplateError::NameTaken));
+        assert_eq!(s.templates.len(), 2);
+        assert!(s.delete_template("nope").is_none());
+    }
+
+    #[test]
+    fn templates_are_left_out_until_there_are_some_and_old_files_read() {
+        let s = Settings::default();
+        assert!(!serde_json::to_string(&s).unwrap().contains("templates"));
+        let read: Settings = serde_json::from_str("{}").unwrap();
+        assert!(read.templates.is_empty());
+        let mut s = Settings::default();
+        s.save_template("A", "Untitled", "S", "<p>a</p>").unwrap();
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.templates, s.templates);
+    }
+
+    #[test]
+    fn a_templates_recipients_are_kept_apart_from_its_text() {
+        let mut s = Settings::default();
+        let id = s.save_template("A", "Untitled", "", "<p>a</p>").unwrap();
+        assert!(!serde_json::to_string(&s).unwrap().contains("\"cc\""));
+        let list = |typed: &[&str]| typed.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let to = list(&[" sam@example.com", "SAM@example.com", "", "not one"]);
+        let cc = list(&["ann@example.com", "bob@example.com"]);
+        let bcc = list(&["log@example.com"]);
+        assert!(s.set_template_recipients(&id, &to, &cc, &bcc));
+        assert!(!s.set_template_recipients(&id, &to, &cc, &bcc), "the same");
+        assert!(!s.set_template_recipients("nope", &to, &cc, &bcc));
+        // The composer saves none: those the template has stay as it is replaced.
+        s.save_template("a", "Untitled", "", "<p>new</p>").unwrap();
+        let kept = s.template(&id).unwrap();
+        assert_eq!(kept.to, ["sam@example.com"]);
+        assert_eq!((&kept.cc, &kept.bcc), (&cc, &bcc));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.templates, s.templates);
+        // As saved before templates had recipients.
+        let old: Template =
+            serde_json::from_str(r#"{"id":"1","name":"A","subject":"","html":"<p>a</p>"}"#)
+                .unwrap();
+        assert!(old.to.is_empty() && old.cc.is_empty() && old.bcc.is_empty());
+        assert!(s.set_template_recipients(&id, &[], &[], &[]));
+        assert!(s.template(&id).unwrap().to.is_empty());
+    }
+
+    #[test]
+    fn settings_that_were_not_read_say_so() {
+        let file = to_file(&Settings::default()).unwrap();
+        assert!(of_file(Some(&file)).1);
+        assert!(!of_file(Some(b"{\"accounts\": 3")).1);
+        assert!(!of_file(None).1);
+    }
+
+    #[test]
     fn a_gmail_account_is_sorted_only_once_turned_on() {
         let account = |json: &str| serde_json::from_str::<AccountRef>(json).unwrap();
         let gmail = account(r#"{"id":"a","email":"me@example.com"}"#);
@@ -2871,7 +3379,15 @@ mod tests {
         assert_eq!(settings.active_space_id(), work);
         assert_eq!(settings.spaces.len(), 2);
         assert!(settings.remove_space(&work));
-        // Down to one: no Spaces.
+        // Down to one: it stays, with every account.
+        assert!(settings.spaces_on());
+        assert_eq!(settings.spaces.len(), 1);
+        assert_eq!(settings.active_space_id(), side);
+        assert_eq!(ids(settings.space_accounts()), ["a", "b", "c"]);
+        settings.mute_space(&side, true);
+        settings.hide_space_from_badge(&side, true);
+        // The last one removed: no Spaces.
+        assert!(settings.remove_space(&side));
         assert!(settings.spaces.is_empty());
         assert!(settings.active_space.is_empty());
         assert!(settings.muted_spaces.is_empty());
@@ -2963,6 +3479,22 @@ mod tests {
     }
 
     #[test]
+    fn muted_labels_are_kept_per_account_and_go_with_it() {
+        let mut settings = three();
+        assert!(settings.mute_label("b", "Label_news", true));
+        assert!(!settings.mute_label("b", "Label_news", true), "once");
+        assert!(settings.is_label_muted("b", "Label_news"));
+        assert!(!settings.is_label_muted("a", "Label_news"));
+        let back = from_file(&to_file(&settings).unwrap()).unwrap();
+        assert_eq!(back.muted_labels_of("b"), ["Label_news".to_string()].into());
+        assert!(settings.mute_label("b", "Label_news", false));
+        assert!(settings.muted_labels.is_empty());
+        settings.mute_label("b", "Label_news", true);
+        crate::accounts::remove(&mut settings, "b");
+        assert!(settings.muted_labels.is_empty());
+    }
+
+    #[test]
     fn a_space_off_the_badge_still_notifies_and_a_muted_one_is_off_it_too() {
         let mut settings = three();
         assert!(
@@ -3027,7 +3559,31 @@ mod tests {
     }
 
     #[test]
-    fn migrating_drops_what_names_no_space_and_a_lone_space() {
+    fn making_the_first_space_keeps_a_companion_only_for_accounts_left_out() {
+        // Some left out: they are in Personal, with a house.
+        let mut settings = three();
+        let work = settings.make_space("Personal", "Work", None, None, &["b".into()]);
+        assert_eq!(settings.spaces.len(), 2);
+        assert_eq!(settings.spaces[0].name, "Personal");
+        assert_eq!(settings.spaces[0].icon.as_deref(), Some("house"));
+        assert_eq!(settings.spaces[1].id, work);
+        assert_eq!(ids(settings.accounts_in_space(&work)), ["b"]);
+        // Not the first: the others stay as they are, even one left with no account.
+        let all = ["a".to_string(), "b".into(), "c".into()];
+        let side = settings.make_space("Personal", "Side", None, None, &all);
+        assert_eq!(settings.spaces.len(), 3);
+        assert_eq!(ids(settings.accounts_in_space(&side)), ["a", "b", "c"]);
+
+        // Every account in it: it stands alone, and is the one shown.
+        let mut settings = three();
+        let work = settings.make_space("Personal", "Work", None, None, &all);
+        assert_eq!(settings.spaces.len(), 1);
+        assert_eq!(settings.active_space_id(), work);
+        assert_eq!(ids(settings.space_accounts()), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn migrating_drops_what_names_no_space_and_keeps_a_lone_space() {
         let mut settings = three();
         let work = settings.add_space("Personal", "Work", None, None);
         settings.accounts[1].space = Some("gone".into());
@@ -3043,10 +3599,19 @@ mod tests {
         assert_eq!(settings.muted_spaces, [work.clone()].into());
         assert_eq!(settings.unbadged_spaces, [work].into());
 
-        // One Space alone is none (a file edited by hand, or an older version's removal).
+        // One Space alone stays, holding every account.
         settings.spaces.truncate(1);
+        let lone = settings.spaces.clone();
         settings.migrate();
-        assert!(settings.spaces.is_empty());
+        assert_eq!(settings.spaces, lone);
+        assert_eq!(ids(settings.space_accounts()), ["a", "b", "c"]);
+        assert!(settings.muted_spaces.is_empty());
+        assert!(settings.unbadged_spaces.is_empty());
+
+        // None: nothing of them is left.
+        settings.spaces.clear();
+        settings.migrate();
+        assert!(settings.active_space.is_empty());
         assert!(settings.muted_spaces.is_empty());
         assert!(settings.unbadged_spaces.is_empty());
         assert!(settings.accounts.iter().all(|a| a.space.is_none()));

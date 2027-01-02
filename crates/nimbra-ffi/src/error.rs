@@ -1,7 +1,7 @@
 //! The one error Swift sees. Core errors are made to be shown: they never carry a token,
 //! a password or a secret, and this keeps it that way (nothing is added to them).
 
-use nimbra_core::{gmail, mail, push, smtp};
+use nimbra_core::{gmail, mail, push, scheduled, smtp};
 
 use crate::security::{KeyImportProblem, ProtectionProblem};
 
@@ -228,11 +228,11 @@ impl From<anyhow::Error> for NimbraError {
         if mail::is_gone(&error) || error.is::<mail::DraftGone>() {
             return NimbraError::NotFound;
         }
-        if error
-            .chain()
-            .any(|cause| cause.is::<mail::RateLimited>() || cause.is::<mail::Busy>())
-        {
+        if mail::marked::<mail::RateLimited>(&error) || mail::marked::<mail::Busy>(&error) {
             return NimbraError::Busy;
+        }
+        if error.is::<scheduled::BeingSent>() {
+            return NimbraError::invalid(scheduled::BeingSent.to_string());
         }
         let message = format!("{error:#}");
         if error.chain().any(|cause| cause.is::<keyring_core::Error>()) {
@@ -259,6 +259,9 @@ mod tests {
         // So is a server with no room for the request.
         let waited = anyhow::Error::from(mail::Busy).context("listing the inbox");
         assert!(matches!(NimbraError::from(waited), NimbraError::Busy));
+        // And one said of another error, as over IMAP.
+        let ended = anyhow::anyhow!("BYE too many connections").context(mail::RateLimited);
+        assert!(matches!(NimbraError::from(ended), NimbraError::Busy));
         // Anything else stays as it was.
         assert!(matches!(
             NimbraError::from(anyhow::anyhow!("something else")),

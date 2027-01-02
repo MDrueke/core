@@ -122,6 +122,9 @@ pub(crate) struct Mailboxes {
     /// The shared account they are of (its `role` unset), for a shared account's client;
     /// `None` for the account's own.
     pub(crate) shared: Option<Shared>,
+    /// The account's own addresses, for `from:me` and the like (`Query::with_me`); none
+    /// for a shared account's.
+    pub(crate) me: Vec<String>,
 }
 
 impl Mailboxes {
@@ -132,7 +135,11 @@ impl Mailboxes {
             .map(|list| list.iter().filter_map(Mailbox::from_json).collect())
             .unwrap_or_default();
         all.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then(a.name.cmp(&b.name)));
-        Mailboxes { all, shared: None }
+        Mailboxes {
+            all,
+            shared: None,
+            me: Vec::new(),
+        }
     }
 
     /// With the mailboxes chosen in Settings doing their jobs (`settings::Mailboxes`): each
@@ -493,7 +500,9 @@ impl Mailboxes {
             | View::Important
             | View::Snoozed
             | View::Reminders
-            | View::Scheduled => None,
+            | View::Scheduled
+            | View::Screener
+            | View::Files => None,
         })
     }
 }
@@ -526,12 +535,21 @@ impl Mailboxes {
         };
         let one = |what: &What| -> Option<Value> {
             Some(match what {
-                What::Text(text) => json!({ "text": text }),
+                What::Text(text) | What::Word(text) => json!({ "text": text }),
                 What::From(v) => json!({ "from": v }),
                 What::To(v) => json!({ "to": v }),
                 What::Cc(v) => json!({ "cc": v }),
                 What::Bcc(v) => json!({ "bcc": v }),
                 What::Subject(v) => json!({ "subject": v }),
+                What::List(v) => json!({ "operator": "OR", "conditions": [
+                    { "header": ["List-Id", v] }, { "header": ["List-Id", v.replace('@', ".")] },
+                ]}),
+                What::DeliveredTo(v) => json!({ "operator": "OR", "conditions": [
+                    { "header": ["Delivered-To", v] }, { "header": ["X-Original-To", v] },
+                ]}),
+                // minSize is at least, LARGER more than.
+                What::Larger(n) => json!({ "minSize": n.saturating_add(1) }),
+                What::Smaller(n) => json!({ "maxSize": n }),
                 What::With(a) => json!({ "operator": "OR", "conditions": [
                     { "from": a }, { "to": a }, { "cc": a },
                 ]}),
@@ -557,6 +575,8 @@ impl Mailboxes {
                 What::Gmail(_) => return None,
             })
         };
+        let me: Vec<&str> = self.me.iter().map(String::as_str).collect();
+        let query = &query.with_me(&me);
         let mut conditions = Vec::new();
         'groups: for group in &query.groups {
             let mut either = Vec::new();
