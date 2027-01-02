@@ -7,6 +7,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Breaking
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 
+### Added
+
+- **Tags on an IMAP server that keeps none**, such as Exchange (no `\*` in the inbox's `PERMANENTFLAGS`). They are kept on this device, in the account's store, by each message's Message-ID, so they stay on it when it is moved, here or in another mail app, and when the index is made afresh. Rows, counts, `label:` searches and a tag's mailbox have them as they have a server's. `keeps_tags` is now true for such an account, and `tags_only_here` (`tagsOnlyHere` in Swift and Kotlin) says that its tags are on this device alone, for an app to say so. A settings backup has them, each with the Message-IDs it is on: `backup::export_with` takes each account's `FromStore` (its filters and tags; a list of filters still does), and after `add_filters` an app calls `Backup::add_tags`, then `tags_restored` on the connections open. Nothing changes for a server that keeps keywords. Asked for in [desktop#1878](https://github.com/nimbra-mail/desktop/discussions/1878). **Breaking** for code that builds an `AccountBackup` as a struct literal: add `tags: Vec::new()` or `..Default::default()`. Thanks, [wbonis](https://github.com/wbonis).
+
 ## [0.1.150] - 2027-01-02
 
 ### Added
