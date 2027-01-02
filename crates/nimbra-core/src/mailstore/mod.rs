@@ -9,7 +9,7 @@
 //!   changes waiting one behind the other share one), in the order handed over; reads use
 //!   a few connections of their own (WAL) and wait for the writes handed over before them.
 //!   The background fill's own writes go in a lane behind all others (`lanes`), which
-//!   neither reads nor other writes wait for.
+//!   neither reads nor other writes wait for, and the file is made smaller after both.
 //!   Everything here blocks: never on the main thread, except `write_soon`, `clear_soon`
 //!   and the others in `_soon`, which return at once.
 //! - `page` lists a mailbox from the store first and from the server only past what the
@@ -30,6 +30,7 @@ mod lists;
 mod near;
 mod network;
 mod overlap;
+mod packed;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -92,6 +93,15 @@ const CHECKPOINT_PAGES: i64 = 1_000;
 /// How many pieces of the search index are merged at a time (FTS5's `automerge`): its own.
 /// Kept in the file, so one made with another is set to this when opened.
 const SEARCH_AUTOMERGE: i64 = 4;
+/// How many bytes of new words the search index gathers in memory before it writes them as
+/// one piece (FTS5's `hashsize`, 1 MB of its own): with fewer pieces there is less to merge,
+/// and a search has fewer to look in. Kept in the file, as `SEARCH_AUTOMERGE` is.
+const SEARCH_HASH: i64 = 4 << 20;
+/// How many of a hundred entries of a piece of the search index are replaced or gone before
+/// it is written again without them (FTS5's `deletemerge`, 10 of its own). A first fill
+/// replaces every entry listing made, so a large mailbox's were written again at each tenth.
+/// Kept in the file, as `SEARCH_AUTOMERGE` is.
+const SEARCH_DELETE_MERGE: i64 = 50;
 /// The folder inside the record store, and the database in it.
 const FOLDER: &str = "mail";
 const FILE: &str = "mail.db";
@@ -289,7 +299,9 @@ impl MailStore {
         refetch_signed_sender(&mut connection)?;
         refetch_mislabelled_pictures(&mut connection)?;
         tidy(&mut connection)?;
-        set_automerge(&connection)?;
+        set_search(&connection, "automerge", 4, SEARCH_AUTOMERGE)?;
+        set_search(&connection, "hashsize", 1 << 20, SEARCH_HASH)?;
+        set_search(&connection, "deletemerge", 10, SEARCH_DELETE_MERGE)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
         }
@@ -503,11 +515,11 @@ impl MailStore {
         answer
     }
 
-    /// Waits until every write handed over so far is done, the fill's too, or `deadline`
+    /// Waits until every write handed over so far is done, of every lane, or `deadline`
     /// (quitting).
     pub fn flush(&self, deadline: Instant) -> bool {
-        // Both counted first: what comes while it waits is not waited for.
-        let asked = [Lane::Main, Lane::Fill].map(|lane| (lane, self.lanes.handed(lane)));
+        // All counted first: what comes while it waits is not waited for.
+        let asked = Lane::ALL.map(|lane| (lane, self.lanes.handed(lane)));
         asked.into_iter().all(|(lane, writes)| {
             let patience = deadline.saturating_duration_since(Instant::now());
             self.lanes.wait_for(lane, writes, patience)
@@ -566,14 +578,23 @@ impl MailStore {
                     "nimbra: clearing the mail database failed: {}",
                     error.root_cause()
                 );
-                return;
             }
-            // Outside a transaction, which VACUUM cannot run in. A reader still holding the
-            // log only keeps the checkpoint from emptying it this time.
+        }));
+        self.compact_soon();
+    }
+
+    /// Gives the space of what went back (`compact`), once no other write waits. Reads never
+    /// wait for it: only a write handed over while it runs does. Returns at once.
+    #[track_caller]
+    fn compact_soon(&self) {
+        // Outside a transaction, which VACUUM cannot run in. A reader still holding the
+        // log only keeps the checkpoint from emptying it this time.
+        let work: Work = Box::new(|connection| {
             if let Err(error) = compact(connection) {
                 eprintln!("nimbra: compacting the mail database failed: {error}");
             }
-        }));
+        });
+        self.queue(Lane::Space, Job::Alone(work));
     }
 
     /// What the database keeps: its threads, their messages, and the oldest thread's
@@ -647,7 +668,7 @@ impl MailStore {
             )?;
             for (rowid, data) in &unsettled {
                 // One that no longer reads shows none, rather than being read again each time.
-                let (files, invite) = serde_json::from_slice::<Content>(data)
+                let (files, invite) = packed::messages::<Content>(data)
                     .map_or((false, false), |content| content.attached());
                 put.execute(params![rowid, files, invite])?;
             }
@@ -1064,11 +1085,7 @@ impl MailStore {
             .cutoff_ms(now)
             .is_some_and(|cutoff| before.is_none_or(|before| cutoff > before))
         {
-            self.hand_over(Box::new(|connection| {
-                if let Err(error) = compact(connection) {
-                    eprintln!("nimbra: compacting the mail database failed: {error}");
-                }
-            }));
+            self.compact_soon();
         }
         Ok(())
     }
@@ -1364,20 +1381,18 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Has the search index merge as `SEARCH_AUTOMERGE` says, when the file has it otherwise.
-fn set_automerge(connection: &Connection) -> Result<()> {
+/// Sets an `option` of the search index to `wanted`, when the file has it otherwise. `own`
+/// is FTS5's, which a file where it was never set has.
+fn set_search(connection: &Connection, option: &str, own: i64, wanted: i64) -> Result<()> {
     let kept: Option<i64> = connection
-        .query_row(
-            "SELECT v FROM search_config WHERE k = 'automerge'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT v FROM search_config WHERE k = ?1", [option], |r| {
+            r.get(0)
+        })
         .optional()?;
-    // None: never set, FTS5's own.
-    if kept.unwrap_or(4) != SEARCH_AUTOMERGE {
+    if kept.unwrap_or(own) != wanted {
         connection.execute(
-            "INSERT INTO search (search, rank) VALUES ('automerge', ?1)",
-            [SEARCH_AUTOMERGE],
+            "INSERT INTO search (search, rank) VALUES (?1, ?2)",
+            params![option, wanted],
         )?;
     }
     Ok(())
@@ -1514,8 +1529,8 @@ fn migrate(connection: &mut Connection) -> Result<()> {
            thread INTEGER PRIMARY KEY REFERENCES threads (rowid) ON DELETE CASCADE,
            snippet TEXT NOT NULL,
            message_count INTEGER NOT NULL,
-           data BLOB NOT NULL,
-           html TEXT,
+           data BLOB NOT NULL, -- `packed`
+           html TEXT, -- only through 0.1.149
            bytes INTEGER NOT NULL,
            opened_ms INTEGER NOT NULL
          );
@@ -1614,11 +1629,13 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 /// NULL when not known), `message_id` (the latest message's Message-ID, from
 /// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON),
 /// `decrypted` (`Decrypted`, as JSON), `received_ms` (`Summary::received_ms`),
-/// `arrived_ms` (`Summary::arrived_ms`) and `proof` (`Summary::proof`, `proof_text`).
+/// `arrived_ms` (`Summary::arrived_ms`), `proof` (`Summary::proof`, `proof_text`) and
+/// `urgent` (`Summary::urgent`).
 /// Columns older versions do not name, so the database still opens in them. Rows kept
 /// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know; the Message-ID and people until the row is
-/// listed again, and the proof until then too. What was decrypted is filled in at once (`keep_decrypted`).
+/// listed again, and the proof and the importance until then too. What was decrypted is
+/// filled in at once (`keep_decrypted`).
 fn keep_columns(connection: &mut Connection) -> Result<()> {
     for (column, kind) in [
         ("attachments", "INTEGER"),
@@ -1629,6 +1646,7 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
         ("received_ms", "INTEGER"),
         ("arrived_ms", "INTEGER"),
         ("proof", "TEXT"),
+        ("urgent", "INTEGER"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -1885,7 +1903,7 @@ fn keep_decrypted(connection: &mut Connection) -> Result<()> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (rowid, data) in kept {
-        if let Ok(content) = serde_json::from_slice::<Content>(&data) {
+        if let Ok(content) = packed::messages::<Content>(&data) {
             put_decrypted(&tx, rowid, &content)?;
         }
     }
@@ -2677,7 +2695,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
     t.message_id, t.people, t.decrypted,
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
-    t.received_ms, t.arrived_ms, t.proof";
+    t.received_ms, t.arrived_ms, t.proof, t.urgent";
 
 /// What `MailStore::kept` asks: how many conversations, their messages, the oldest's time.
 fn kept_sql() -> String {
@@ -2710,17 +2728,23 @@ fn newest_found(
     );
     let (words, named) = match matching {
         Found::Words { words, named } => (words, named),
-        // Without words, the rows with files or an invitation, or with neither.
-        Found::Files(files) => {
-            let files = match files {
-                true => "(attachments = 1 OR invite = 1)",
-                false => "attachments = 0 AND invite = 0",
+        // Without words, the rows their own columns keep. Filters carry their own dates
+        // and labels in SQL, so only the unfiltered scan is cached.
+        Found::Rows(only) => {
+            let take = |stmt: &mut rusqlite::Statement<'_>| -> Result<Vec<i64>> {
+                Ok(stmt
+                    .query_map(params![mail::SHARED, past.0, past.1], |row| row.get(0))?
+                    .take(most)
+                    .collect::<rusqlite::Result<_>>()?)
             };
-            return Ok(db
-                .prepare_cached(&newest_first_sql(&format!("{files} AND {listed}")))?
-                .query_map(params![mail::SHARED, past.0, past.1], |row| row.get(0))?
-                .take(most)
-                .collect::<rusqlite::Result<_>>()?);
+            if only.is_empty() {
+                let mut stmt = db.prepare_cached(&newest_first_sql(&listed))?;
+                return take(&mut stmt);
+            }
+            let filtered = only
+                .iter()
+                .fold(listed, |all, sql| format!("{sql} AND {all}"));
+            return take(&mut db.prepare(&newest_first_sql(&filtered))?);
         }
     };
     let mut found = db
@@ -2859,6 +2883,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             },
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
             has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
+            urgent: row.get::<_, Option<bool>>(31)?.unwrap_or(false),
             people: Vec::new(),
             shapes: Vec::new(),
         },
@@ -2904,7 +2929,7 @@ fn read_row(
     if let Some((snippet, count, data, html)) = content
         && snippet == kept.summary.snippet
         && count as usize == kept.summary.message_count
-        && let Ok(content) = serde_json::from_slice::<Content>(&data)
+        && let Ok((content, html)) = packed::with_html::<Content>(&data, html)
         && content.filed_as(&kept.summary.message_labels)
     {
         let listed_in = listed.listed_in;
@@ -2981,7 +3006,7 @@ fn previewed_again(tx: &Transaction, summary: &Summary) -> Result<bool> {
     if done_label(tx)?.as_deref() != Some("ARCHIVE") {
         return Ok(false);
     }
-    let Ok(kept) = serde_json::from_slice::<Content>(&kept) else {
+    let Ok(kept) = packed::messages::<Content>(&kept) else {
         return Ok(false);
     };
     let headers = std::iter::once(&kept.header)
@@ -3003,6 +3028,21 @@ fn previewed_again(tx: &Transaction, summary: &Summary) -> Result<bool> {
 /// (`index`, `Content::text_into`) indexes the kept threads again once, as
 /// `QUOTES_INDEXED` does.
 fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str)>) -> Result<i64> {
+    let (rowid, out_of_date) = put_row(tx, summary, recipient)?;
+    if out_of_date {
+        index(tx, rowid)?;
+    }
+    Ok(rowid)
+}
+
+/// `put_thread`, but for the search entry: the row's id, and whether its entry is to be made
+/// again (`index`). Statements here open savepoints, and at each one the search index writes
+/// the words it was still gathering, so many rows go faster with their entries after them all.
+fn put_row(
+    tx: &Transaction,
+    summary: &Summary,
+    recipient: Option<(&str, &str)>,
+) -> Result<(i64, bool)> {
     let before = indexed_of(tx, &summary.id)?;
     let previewed_again = previewed_again(tx, summary)?;
     if previewed_again {
@@ -3033,13 +3073,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite, message_id, people, received_ms, arrived_ms, proof)
+           invite, message_id, people, received_ms, arrived_ms, proof, urgent)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19, ?20, ?21, ?22, ?23, ?25)
+           ?19, ?20, ?21, ?22, ?23, ?25, ?26)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
-           proof = excluded.proof,
+           proof = excluded.proof, urgent = excluded.urgent,
            recipient = coalesce(excluded.recipient, recipient),
            recipient_address = coalesce(excluded.recipient_address, recipient_address),
            subject = excluded.subject, snippet = excluded.snippet,
@@ -3106,6 +3146,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             summary.arrived_ms,
             previewed_again,
             proof_text(summary.proof),
+            summary.urgent,
         ],
         |row| row.get(0),
     )?;
@@ -3142,10 +3183,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             .optional()?
             .is_none())
     };
-    if changed || before.is_none() || before != indexed_of(tx, &summary.id)? || unindexed()? {
-        index(tx, rowid)?;
-    }
-    Ok(rowid)
+    let out_of_date =
+        changed || before.is_none() || before != indexed_of(tx, &summary.id)? || unindexed()?;
+    Ok((rowid, out_of_date))
 }
 
 /// Lists a kept thread in every kept mailbox it belongs in, and in none it does not.
@@ -3264,8 +3304,8 @@ fn index(tx: &Transaction, rowid: i64) -> Result<()> {
             Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?))
         })?;
     let words = data
-        .and_then(|data| serde_json::from_slice::<Content>(&data).ok())
-        .map(|content| Words::of(&content, html.as_deref()))
+        .and_then(|data| packed::with_html::<Content>(&data, html).ok())
+        .map(|(content, html)| Words::of(&content, html.as_deref()))
         .unwrap_or_default();
     put_entry(tx, rowid, row, &words)
 }
@@ -3348,36 +3388,28 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
     let Some(target) = target(tx, id)? else {
         return Ok(false);
     };
-    let data = serde_json::to_vec(content)?;
-    put_data(
-        tx,
-        id,
-        target,
-        content,
-        &data,
-        html,
-        &Words::of(content, html),
-    )?;
+    let data = packed::pack(&serde_json::to_vec(content)?, html)?;
+    let words = Words::of(content, html);
+    put_data(tx, id, target, content, &data, &words)?;
     Ok(true)
 }
 
-/// Keeps a thread's messages beside its row: `data` is `content` as it is kept.
+/// Keeps a thread's messages beside its row: `data` is `content` and its HTML as they are
+/// kept (`packed`).
 fn put_data(
     tx: &Transaction,
     id: &str,
     target: Target,
     content: &Content,
     data: &[u8],
-    html: Option<&str>,
     words: &Words,
 ) -> Result<()> {
     let rowid = target.rowid;
-    let bytes = data.len() + html.map_or(0, str::len);
     tx.prepare_cached(
-        "INSERT INTO contents (thread, snippet, message_count, data, html, bytes, opened_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO contents (thread, snippet, message_count, data, bytes, opened_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (thread) DO UPDATE SET snippet = excluded.snippet,
-           message_count = excluded.message_count, data = excluded.data, html = excluded.html,
+           message_count = excluded.message_count, data = excluded.data, html = NULL,
            bytes = excluded.bytes, opened_ms = excluded.opened_ms",
     )?
     .execute(params![
@@ -3385,8 +3417,7 @@ fn put_data(
         target.snippet,
         target.message_count,
         data,
-        html,
-        bytes as i64,
+        data.len() as i64,
         now_ms()
     ])?;
     answers::forget(tx, rowid)?;
@@ -3610,8 +3641,9 @@ impl Content {
 
 /// Whether the kept mail can answer a search (`MailStore::search`): it has words to look up
 /// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
-/// it could only guess at (a word in an `OR` with other kinds of words). People and subjects
-/// may be in an `OR` with each other.
+/// it could only guess at (a word in an `OR` with other kinds of words), or no words and
+/// only what each row says (`is:`, `in:`, `has:attachment`, `before:`, `after:`). People and
+/// subjects may be in an `OR` with each other.
 pub fn can_search(query: &Query) -> bool {
     kept_query(query).is_some()
 }
@@ -3630,7 +3662,9 @@ pub fn answers_whole(query: &Query) -> bool {
             place,
             Place::Inbox | Place::Sent | Place::Drafts | Place::Named(_)
         ),
-        What::From(_)
+        What::Text(_)
+        | What::Word(_)
+        | What::From(_)
         | What::To(_)
         | What::Cc(_)
         | What::With(_)
@@ -3641,15 +3675,16 @@ pub fn answers_whole(query: &Query) -> bool {
         | What::Attachment => true,
         _ => false,
     };
-    kept_query(query)
-        .is_some_and(|(_, rest)| rest.groups.iter().all(|group| group.0.iter().all(settled)))
+    can_search(query) && query.terms().all(settled)
 }
 
 /// What the kept mail is asked for a search: its words as `fts_query` has them, and the
-/// rest for each row; with no words, a search for files attached (`has:attachment`) or
-/// none reads the rows that say so, newest first, the rest settled by each. `None` when the
-/// kept mail cannot answer it.
+/// rest for each row; with no words, a search of what each row settles alone (`is:`,
+/// `in:`, `has:attachment`, `before:`, `after:`) reads the rows, newest first, only those
+/// its own columns keep where a part says it in SQL, the rest settled by each. `None` when
+/// the kept mail cannot answer it.
 fn kept_query(query: &Query) -> Option<(Found, Query)> {
+    use crate::query::{Flag, Place};
     if let Some((matching, rest)) = fts_query(query, &near::Near::default()) {
         let words = Found::Words {
             words: matching,
@@ -3657,32 +3692,96 @@ fn kept_query(query: &Query) -> Option<(Found, Query)> {
         };
         return Some((words, rest));
     }
-    let (at, files) =
-        query
-            .groups
-            .iter()
-            .enumerate()
-            .find_map(|(at, group)| match group.0.as_slice() {
-                [
-                    Term {
-                        not,
-                        what: What::Attachment,
-                    },
-                ] => Some((at, !not)),
-                _ => None,
-            })?;
+    // Anything else needs words to find its rows, or its messages to settle each, but
+    // beside files attached, which are few.
+    let settled = |term: &Term| match &term.what {
+        What::In(place) => !matches!(place, Place::Done),
+        What::Is(_) | What::Attachment | What::Since(_) | What::Before(_) => true,
+        _ => false,
+    };
+    let files = query.groups.iter().any(|group| {
+        matches!(
+            group.0.as_slice(),
+            [Term {
+                what: What::Attachment,
+                ..
+            }]
+        )
+    });
     let words = query
         .terms()
         .any(|term| matches!(term.what, What::Text(_) | What::Word(_) | What::With(_)));
-    (!words && query.groups.len() <= SEARCH_WORDS).then(|| {
-        let mut rest = query.clone();
-        rest.groups.remove(at);
-        (Found::Files(files), rest)
-    })
+    // `in:anywhere` alone says where to look, not what to find.
+    let anything = query
+        .terms()
+        .any(|term| !matches!(term.what, What::In(Place::Anywhere)));
+    if query.groups.len() > SEARCH_WORDS
+        || words
+        || !anything
+        || !(files || query.terms().all(settled))
+    {
+        return None;
+    }
+    let today = crate::query::today();
+    let midnight = |when: &crate::query::When| {
+        when.day(today)
+            .map(|day| crate::query::midnight(day).saturating_mul(1000))
+    };
+    // A part alone in its group, as SQL on the row's own columns, said as `Query::matches`
+    // says it.
+    let sql = |term: &Term| -> Option<String> {
+        let (yes, no) = match &term.what {
+            What::Is(Flag::Unread) => ("unread = 1".into(), "unread = 0".into()),
+            What::Is(Flag::Read) => ("unread = 0".into(), "unread = 1".into()),
+            What::Is(Flag::Starred) => ("starred = 1".into(), "starred = 0".into()),
+            What::Attachment => (
+                "(attachments = 1 OR invite = 1)".into(),
+                "attachments = 0 AND invite = 0".into(),
+            ),
+            What::In(place) => {
+                let label = match place {
+                    Place::Inbox => "INBOX",
+                    Place::Sent => "SENT",
+                    Place::Drafts => "DRAFT",
+                    Place::Trash => "TRASH",
+                    Place::Spam => "SPAM",
+                    _ => return None,
+                };
+                let has =
+                    format!("EXISTS (SELECT 1 FROM json_each(labels) WHERE value = '{label}')");
+                (has.clone(), format!("NOT {has}"))
+            }
+            What::Since(when) => {
+                let at = midnight(when)?;
+                (
+                    format!("timestamp_ms >= {at}"),
+                    format!("timestamp_ms < {at}"),
+                )
+            }
+            What::Before(when) => {
+                let at = midnight(when)?;
+                (
+                    format!("timestamp_ms < {at}"),
+                    format!("timestamp_ms >= {at}"),
+                )
+            }
+            _ => return None,
+        };
+        Some(if term.not { no } else { yes })
+    };
+    let mut only = Vec::new();
+    let mut rest = Query::default();
+    for group in &query.groups {
+        match group.0.as_slice() {
+            [term] if let Some(sql) = sql(term) => only.push(sql),
+            _ => rest.groups.push(group.clone()),
+        }
+    }
+    Some((Found::Rows(only), rest))
 }
 
 /// What the kept mail reads for a search (`kept_query`): the rows its words find, or with
-/// none, those with files attached (or without).
+/// none, every row its SQL conditions keep.
 #[derive(Clone)]
 enum Found {
     /// An FTS5 query, and rows found beside it by the names of their files (`near`).
@@ -3690,7 +3789,7 @@ enum Found {
         words: String,
         named: Vec<i64>,
     },
-    Files(bool),
+    Rows(Vec<String>),
 }
 
 /// An address without its last part, all the index is asked for: words starting as its end

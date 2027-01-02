@@ -1530,7 +1530,11 @@ impl Engine {
         }
     }
 
-    /// Deletes a label; the mail stays. Network.
+    /// Deletes a label. The mail it was on stays, except in an IMAP folder: the server
+    /// deletes the folder with the messages in it, for good, and they do not go to Trash.
+    /// Warn before, or move them out first. Gmail and Proton Mail over IMAP keep them in All
+    /// Mail. An IMAP tag is only taken off its messages, and JMAP files what the label alone
+    /// held in Archive. Network.
     pub fn delete_label(&self, account_id: String, label_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_label(&label_id)?;
@@ -3318,6 +3322,7 @@ pub(crate) mod tests {
             from: None,
             reply_to: None,
             protection: None,
+            urgent: false,
         };
         // Undo before it leaves: nothing goes.
         let undone = engine
@@ -3396,6 +3401,7 @@ pub(crate) mod tests {
             from: None,
             reply_to: None,
             protection: None,
+            urgent: false,
         };
         assert_eq!(engine.file_sent_copies(id.clone()).unwrap(), None);
         // Filed by the provider.
@@ -3457,6 +3463,7 @@ pub(crate) mod tests {
             from: None,
             reply_to: None,
             protection: None,
+            urgent: false,
         };
         let sent = engine
             .schedule_send(id.clone(), message("Sent"), None, 1)
@@ -3667,6 +3674,7 @@ pub(crate) mod tests {
             }),
             reply_to: None,
             protection: None,
+            urgent: false,
         };
         let sent = engine.outgoing(&id, &message(Some("team@example.com")));
         assert_eq!(sent.reply_to.unwrap().address, "desk@example.com");
@@ -5036,6 +5044,7 @@ pub(crate) mod tests {
                     from: None,
                     reply_to: None,
                     protection: None,
+                    urgent: false,
                 },
             )
             .unwrap();
