@@ -11,6 +11,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Gmail over IMAP answers sooner.** Gmail's servers move every folder's HIGHESTMODSEQ with any change in the account, so one message read or moved opened every indexed folder and read the flags of all its messages again, on the connection actions wait for: 10 to 30 seconds on a large account. The flags are no longer read whole there: each CHANGEDSINCE answer is asked for again for two minutes, so a change it left out still comes. A folder where only HIGHESTMODSEQ moved waits for its look every five minutes, except the Inbox, All Mail and the one open. What the Inbox or All Mail says changed goes to the message's copies in the other folders at once. Measured and reported by [rafaeliribarrem](https://github.com/rafaeliribarrem) in [#440](https://github.com/nimbra-mail/core/issues/440). Thanks, [sb4m](https://github.com/sb4m).
 - **A large mailbox over IMAP takes about half the memory.** The index has an entry for every message, each with its own copy of its sender, its recipients, its domain and its labels, though most messages share them with thousands of others. Each is now kept once (`imap_mail::alike`). An index of 273,000 messages takes 160 MB instead of 317. What is on disk is unchanged. Thanks, [sb4m](https://github.com/sb4m).
 
+### Fixed
+
+- **A search with no words is answered from the kept mail.** `is:unread`, `is:starred`, `in:inbox`, `in:<label>`, `before:` and `after:`, alone or together, found nothing offline: `kept_query` needed a word to look up. Rows are now read newest first, narrowed in SQL where one part says it, and settled each by its own columns; the messages are never read for them. `can_search` and `answers_whole` say yes for them. `in:done`, `filename:` and the like still need a word. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.149] - 2027-01-01
 
 ### Fixed
