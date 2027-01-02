@@ -463,6 +463,9 @@ struct Entry {
     /// indexed before it was read, until `reshape` reads it (in the inbox alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shape: Option<crate::sorting::Shape>,
+    /// Of high importance (`mail::urgent`). False for one indexed before it was read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    urgent: bool,
     /// Its size as the server says it (RFC822.SIZE), which may be an estimate. `None` for
     /// one indexed before it was kept, until the fill asks for it (`Client::threads`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6054,6 +6057,7 @@ impl Client {
                             Vec::new()
                         },
                         shape: Some(headers.shape),
+                        urgent: headers.urgent,
                         size: fetch.size,
                         gmail_thread: None,
                     },
@@ -13997,6 +14001,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .collect(),
         has_attachments,
         has_invite,
+        urgent: latest.is_some_and(|m| m.urgent),
         people,
         shapes: messages.iter().map(|m| m.shape).collect(),
     }
@@ -17735,6 +17740,7 @@ mod tests {
             preview_due: None,
             keywords: Vec::new(),
             shape: None,
+            urgent: false,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
@@ -17848,6 +17854,7 @@ mod tests {
             preview_due: None,
             keywords: Vec::new(),
             shape: None,
+            urgent: false,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
@@ -20411,6 +20418,7 @@ mod tests {
             preview_due: None,
             keywords: Vec::new(),
             shape: None,
+            urgent: false,
         }
     }
 

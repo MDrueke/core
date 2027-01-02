@@ -9856,6 +9856,10 @@ public struct DraftMessage: Equatable, Hashable {
      * neither.
      */
     public var protection: MessageProtection?
+    /**
+     * Saved as of high importance, to send it so (`OutgoingMessage::urgent`).
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9879,7 +9883,10 @@ public struct DraftMessage: Equatable, Hashable {
         /**
          * The signing and encryption it was saved asking for, to send it with; `None` for
          * neither.
-         */protection: MessageProtection? = nil) {
+         */protection: MessageProtection? = nil, 
+        /**
+         * Saved as of high importance, to send it so (`OutgoingMessage::urgent`).
+         */urgent: Bool = false) {
         self.id = id
         self.threadId = threadId
         self.to = to
@@ -9893,6 +9900,7 @@ public struct DraftMessage: Equatable, Hashable {
         self.reply = reply
         self.from = from
         self.protection = protection
+        self.urgent = urgent
     }
 
     
@@ -9923,7 +9931,8 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
                 attachments: FfiConverterSequenceTypeAttachmentInfo.read(from: &buf), 
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
                 from: FfiConverterOptionTypePerson.read(from: &buf), 
-                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -9941,6 +9950,7 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypeReplyRef.write(value.reply, into: &buf)
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
         FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 
@@ -12564,6 +12574,10 @@ public struct OutgoingMessage: Equatable, Hashable {
      * encrypted to the sender alone.
      */
     public var protection: MessageProtection?
+    /**
+     * Of high importance, which the recipient's app marks.
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -12588,7 +12602,10 @@ public struct OutgoingMessage: Equatable, Hashable {
          * which the account can, and its default). `None`: neither. Sending refuses what
          * cannot be done (`NimbraError::Protection`); a draft asking to be encrypted is saved
          * encrypted to the sender alone.
-         */protection: MessageProtection? = nil) {
+         */protection: MessageProtection? = nil, 
+        /**
+         * Of high importance, which the recipient's app marks.
+         */urgent: Bool = false) {
         self.to = to
         self.cc = cc
         self.bcc = bcc
@@ -12601,6 +12618,7 @@ public struct OutgoingMessage: Equatable, Hashable {
         self.from = from
         self.replyTo = replyTo
         self.protection = protection
+        self.urgent = urgent
     }
 
     
@@ -12630,7 +12648,8 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
                 from: FfiConverterOptionTypePerson.read(from: &buf), 
                 replyTo: FfiConverterOptionTypePerson.read(from: &buf), 
-                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -12647,6 +12666,7 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
         FfiConverterOptionTypePerson.write(value.replyTo, into: &buf)
         FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 
@@ -15719,6 +15739,11 @@ public struct ThreadRow: Equatable, Hashable {
      * for `Engine::sender_groups`. Empty for a row kept before it was.
      */
     public var writtenTo: [String]
+    /**
+     * The latest message's sender marked it as of high importance. False for a row kept
+     * before it was read.
+     */
+    public var urgent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15792,7 +15817,11 @@ public struct ThreadRow: Equatable, Hashable {
         /**
          * The address of everyone any of its messages was written to (To and Cc), at most 10,
          * for `Engine::sender_groups`. Empty for a row kept before it was.
-         */writtenTo: [String] = []) {
+         */writtenTo: [String] = [], 
+        /**
+         * The latest message's sender marked it as of high importance. False for a row kept
+         * before it was read.
+         */urgent: Bool = false) {
         self.id = id
         self.accountId = accountId
         self.sender = sender
@@ -15817,6 +15846,7 @@ public struct ThreadRow: Equatable, Hashable {
         self.latestMessageId = latestMessageId
         self.copies = copies
         self.writtenTo = writtenTo
+        self.urgent = urgent
     }
 
     
@@ -15858,7 +15888,8 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
                 messageKey: FfiConverterOptionString.read(from: &buf), 
                 latestMessageId: FfiConverterOptionString.read(from: &buf), 
                 copies: FfiConverterSequenceTypeRowCopy.read(from: &buf), 
-                writtenTo: FfiConverterSequenceString.read(from: &buf)
+                writtenTo: FfiConverterSequenceString.read(from: &buf), 
+                urgent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -15887,6 +15918,7 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.latestMessageId, into: &buf)
         FfiConverterSequenceTypeRowCopy.write(value.copies, into: &buf)
         FfiConverterSequenceString.write(value.writtenTo, into: &buf)
+        FfiConverterBool.write(value.urgent, into: &buf)
     }
 }
 

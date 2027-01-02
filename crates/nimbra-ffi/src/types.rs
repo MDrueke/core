@@ -514,6 +514,10 @@ pub struct ThreadRow {
     /// for `Engine::sender_groups`. Empty for a row kept before it was.
     #[uniffi(default = [])]
     pub written_to: Vec<String>,
+    /// The latest message's sender marked it as of high importance. False for a row kept
+    /// before it was read.
+    #[uniffi(default = false)]
+    pub urgent: bool,
 }
 
 /// What `attachment_facts` found of one row: files other than an invitation
@@ -871,6 +875,9 @@ pub struct OutgoingMessage {
     /// encrypted to the sender alone.
     #[uniffi(default = None)]
     pub protection: Option<crate::security::MessageProtection>,
+    /// Of high importance, which the recipient's app marks.
+    #[uniffi(default = false)]
+    pub urgent: bool,
 }
 
 /// How a wait for changes ended (`ChangeWatch::wait`).
@@ -955,6 +962,9 @@ pub struct DraftMessage {
     /// neither.
     #[uniffi(default = None)]
     pub protection: Option<crate::security::MessageProtection>,
+    /// Saved as of high importance, to send it so (`OutgoingMessage::urgent`).
+    #[uniffi(default = false)]
+    pub urgent: bool,
 }
 
 /// Where a draft is once saved (`save_draft`). Gmail gives a draft a new message at every
@@ -1674,6 +1684,7 @@ impl From<&listing::Row> for ThreadRow {
             authenticity: row.authenticity.into(),
             has_attachments: row.has_attachments,
             has_invite: row.has_invite,
+            urgent: row.urgent,
             draft: latest_is_draft(row),
             senders: row.cast.senders.iter().map(Person::from).collect(),
             recipients: row.cast.recipients.iter().map(Person::from).collect(),
@@ -2042,6 +2053,7 @@ impl From<&OutgoingMessage> for mail::Outgoing {
                 address: to.address.clone(),
             }),
             protection: message.protection.map(Into::into).unwrap_or_default(),
+            urgent: message.urgent,
         }
     }
 }
@@ -2075,6 +2087,7 @@ impl From<&mail::Outgoing> for OutgoingMessage {
             protection: Some(message.protection)
                 .filter(|protection| protection.any())
                 .map(Into::into),
+            urgent: message.urgent,
         }
     }
 }
@@ -2101,6 +2114,7 @@ impl From<mail::Draft> for DraftMessage {
             protection: Some(draft.protection)
                 .filter(|protection| protection.any())
                 .map(Into::into),
+            urgent: draft.urgent,
         }
     }
 }
@@ -2341,5 +2355,54 @@ mod tests {
         preferences.undo_send_seconds = 600;
         preferences.apply_to(&mut kept);
         assert_eq!((kept.check_every, kept.undo_send), (10, 60));
+    }
+
+    #[test]
+    fn high_importance_round_trips_through_ffi_types() {
+        let row = listing::Row {
+            id: Some("t1".into()),
+            urgent: true,
+            ..Default::default()
+        };
+        assert!(ThreadRow::from(&row).urgent);
+        assert!(!ThreadRow::from(&listing::Row::default()).urgent);
+
+        let outgoing = OutgoingMessage {
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Alert".into(),
+            body: "Now".into(),
+            html: None,
+            files: Vec::new(),
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+            protection: None,
+            urgent: true,
+        };
+        let core = mail::Outgoing::from(&outgoing);
+        assert!(core.urgent);
+        assert!(OutgoingMessage::from(&core).urgent);
+        assert!(!OutgoingMessage::from(&mail::Outgoing::default()).urgent);
+
+        let draft = mail::Draft {
+            id: "d1".into(),
+            thread_id: "t1".into(),
+            from: None,
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            attachments: Vec::new(),
+            subject: "Alert".into(),
+            body: "Now".into(),
+            quoted: None,
+            html: None,
+            reply: None,
+            protection: Default::default(),
+            urgent: true,
+        };
+        assert!(DraftMessage::from(draft).urgent);
     }
 }
