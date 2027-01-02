@@ -9,6 +9,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`Settings::html_renderer`, the engine that draws HTML emails in the desktop app's original view** ([desktop#898](https://github.com/nimbra-mail/desktop/discussions/898)). A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). `HtmlRenderer::Default` (the default, and what an unknown name reads as) leaves the engine to the app, per platform and version; `WebView` and `Blitz` are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own.
 - **`Settings::composer_editor`, the editor that writes messages in the desktop app's composer** ([desktop#1068](https://github.com/nimbra-mail/desktop/discussions/1068)). A new public field, like `html_renderer`: `ComposerEditor::Default` (the default, and what an unknown name reads as) leaves the editor to the app; `WebView` (an editing page in the platform's web view) and `Native` (the app's own editor, with no web view) are the user's own choice. Kept in backups; a backup made on iOS or Android leaves it out.
 
+### Changed
+
+- **An IMAP change no longer waits for a whole look at the account.** A look for new mail held the account's connection until every folder due was read, and deleting, marking or moving mail reached the server only after it. The connection is now let go between two folders and given in the order it was asked for, so a change, or a message opened in a shared mailbox, waits for one folder at most. Thanks, [sb4m](https://github.com/sb4m).
+
 ## [0.1.149] - 2027-01-01
 
 ### Fixed
